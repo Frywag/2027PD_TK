@@ -1,0 +1,25 @@
+# 运行产物：货盘解析、搜索结果、达人明细、报告 —— 一律不入库、不随包分发
+output/
+out/
+run/
+*.log
+
+# 业务数据
+*.xlsx
+*.xls
+*.csv
+*.zip
+!config/*.json
+
+# 报告的图片缓存
+_imgcache/
+_src/
+
+# 本机覆盖配置
+config/*.local.json
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
