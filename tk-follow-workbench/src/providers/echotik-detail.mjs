@@ -2,7 +2,8 @@
 // 页面逻辑照搬用户团队的「EchoTik 网页采集工具包」（echotik_ui_collect.mjs，2026-12-02）：只用页面上看得见的东西——
 // 概览的日历区间、「日销量趋势」图逐日的提示框、评论表每页 50 条按星级从低到高——选择器、等待、核验规则和报错原文都没改。
 // 跟工具包不同的地方只有这些（都是接进工作台必须改的）：
-//  - 日期区间是参数（工具包写死 2026-03-01 至 2026-08-30）；趋势图“已刷新”的判断改成“图里没有区间外的日期”；
+//  - 日期区间是参数（工具包写死 2026-03-01 至 2026-08-30）；趋势图“已刷新”的判断改成“图里没有区间外的日期，且跟改区间之前不一样”，
+//    概览要等「销量增长」跟改区间之前不一样（或 5 秒没变）才收——区间可调以后旧图、旧数字也可能“看着对”，见 setRange 上面的说明；
 //  - 目标商品和每款已经完整的数据集由服务端给，Ego 里不开数据库：每采完一款打印一行 __EGO_ITEM__ + JSON，服务端当场一个事务落库；
 //  - 停止标记文件由服务端写（取消任务时）；任务空间按编号（工具包的 --space）或按名称（工作台每个人自己的采集窗口）；
 //  - 只有人点了开始/继续的那一批才收回窗口（claim / takeOver），之后的批次发现人在用就停下，不抢；
@@ -233,9 +234,36 @@ export async function echotikDetailMain(CONFIG) {
     await p.waitForSelector(selected, { timeout: 6000 });
   }
 
+  // 改区间之前「日销量趋势」图里的文字（坐标轴日期、刻度）。工具包写死区间，靠“图里不再出现 2026-11-（页面默认显示的近 30 天）”
+  // 判断图已经换成所选区间；区间可调以后，所选区间可能包住页面默认的那几天，旧图同样“没有区间外的日期”，
+  // 会在旧图上逐日读、缺一大段。所以改了区间时还要等图跟改之前不一样（readChart）。
+  let chartBefore = null;
+  const chartText = () => p.evaluate(() => [...document.querySelectorAll('.recharts-wrapper')].find(e => e.textContent.includes('日销量趋势'))?.querySelector('svg.recharts-surface')?.textContent ?? null);
+  // 同理，改区间之前概览卡片上的「销量增长」。工具包看到区间文字换了、有销量就收；页面要是先换文字、数字晚到，
+  // 会把默认区间的数字当成所选区间存成 complete。所以改了区间时销量要跟改之前不一样才收；一直一样（比如两个区间都是 0）等满 5 秒再收。
+  let overviewBefore = null;
+  const SAME_SALES_MS = 5000;
+  const readCard = startLabel => {
+    const card = document.querySelector('[class*="DateSelect_container__"]')?.closest('[class*="EchoCard_container"]');
+    const lines = card?.innerText.split('\n').map(s => s.trim()).filter(Boolean) ?? [];
+    const metric = key => { const i = lines.indexOf(key); return i > 0 ? lines[i - 1] : null; };
+    const field = name => [...document.querySelectorAll('p')].find(e => !e.children.length && e.innerText.trim() === `${name}：`)?.nextElementSibling?.innerText ?? null;
+    const gmv = lines.indexOf('销售额增长（预估）');
+    return {
+      date: lines.find(l => l.startsWith(startLabel) && /^\d{4}\/\d{2}\/\d{2}\s*-/.test(l)), sales: metric('销量增长'),
+      gmv: gmv > 1 ? lines.slice(gmv - 2, gmv).join('；') : null,
+      creators: metric('新增达人数'), videos: metric('新增视频数'), lives: metric('新增直播数'),
+      price: field('价格区间'), shipping: field('运费'), commission: field('佣金率'), description: field('商品描述'),
+      promotion: field('主要带货方式'), age: field('预估上架时间'), sku: field('规格'),
+      reviewCount: field('评论数'), title: document.querySelector('h1')?.innerText,
+    };
+  };
+
   async function setRange() {
     const shown = () => p.evaluate(sel => document.querySelector(sel)?.innerText, rangePicker);
     if (await shown() === rangeLabel) return;
+    chartBefore = await chartText();
+    overviewBefore = await p.evaluate(readCard, rangeLabel.slice(0, 10));
     await p.click(rangePicker, { label: '打开概览日期选择器' });
     const calendars = ['一月','二月','三月','四月','五月','六月','七月','八月','九月','十月','十一月','十二月'];
     async function selectDate(year, month, date) {
@@ -268,32 +296,24 @@ export async function echotikDetailMain(CONFIG) {
   }
 
   async function readOverview() {
+    chartBefore = null;
+    overviewBefore = null;
     await activate('概览');
     await setRange();
-    return wait(() => p.evaluate(startLabel => {
-      const card = document.querySelector('[class*="DateSelect_container__"]')?.closest('[class*="EchoCard_container"]');
-      const lines = card?.innerText.split('\n').map(s => s.trim()).filter(Boolean) ?? [];
-      const metric = key => { const i = lines.indexOf(key); return i > 0 ? lines[i - 1] : null; };
-      const field = name => [...document.querySelectorAll('p')].find(e => !e.children.length && e.innerText.trim() === `${name}：`)?.nextElementSibling?.innerText ?? null;
-      const gmv = lines.indexOf('销售额增长（预估）');
-      return {
-        date: lines.find(l => l.startsWith(startLabel) && /^\d{4}\/\d{2}\/\d{2}\s*-/.test(l)), sales: metric('销量增长'),
-        gmv: gmv > 1 ? lines.slice(gmv - 2, gmv).join('；') : null,
-        creators: metric('新增达人数'), videos: metric('新增视频数'), lives: metric('新增直播数'),
-        price: field('价格区间'), shipping: field('运费'), commission: field('佣金率'), description: field('商品描述'),
-        promotion: field('主要带货方式'), age: field('预估上架时间'), sku: field('规格'),
-        reviewCount: field('评论数'), title: document.querySelector('h1')?.innerText,
-      };
-    }, rangeLabel.slice(0, 10)), d => d.date === rangeLabel && d.sales !== null, 'overview metric after date change');
+    const since = Date.now();
+    return wait(() => p.evaluate(readCard, rangeLabel.slice(0, 10)), d => d.date === rangeLabel && d.sales !== null &&
+      (!overviewBefore || d.sales !== overviewBefore.sales || Date.now() - since >= SAME_SALES_MS), 'overview metric after date change');
   }
 
   async function readChart() {
-    // 工具包判断“图已经换成所选区间”用的是图里不再出现 2026-11-；这里推广为：图里没有区间外的日期
-    const chart = () => p.evaluate(({ start, end }) => {
+    // 工具包判断“图已经换成所选区间”用的是图里不再出现 2026-11-；这里推广为：图里没有区间外的日期，
+    // 而且这一款刚改过区间的话，图要跟改之前不一样（见 chartBefore）
+    const chart = () => p.evaluate(({ start, end, before }) => {
       const c = [...document.querySelectorAll('.recharts-wrapper')].find(e => e.textContent.includes('日销量趋势'));
       const s = c?.querySelector('svg.recharts-surface');
-      return !!s?.querySelector('clipPath rect') && (s.textContent.match(/\d{4}-\d{2}-\d{2}/g) ?? []).every(d => d >= start && d <= end);
-    }, { start, end });
+      return !!s?.querySelector('clipPath rect') && (before == null || s.textContent !== before) &&
+        (s.textContent.match(/\d{4}-\d{2}-\d{2}/g) ?? []).every(d => d >= start && d <= end);
+    }, { start, end, before: chartBefore });
     await wait(chart, Boolean, 'chart refreshed for selected range');
     const readChunk = (from, to, fast) => p.evaluate(async ({ from, to, dates, fast }) => {
         const c = [...document.querySelectorAll('.recharts-wrapper')].find(e => e.textContent.includes('日销量趋势'));

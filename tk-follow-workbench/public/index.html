@@ -5,25 +5,30 @@
 <title>流程看板 · 后手跟款工作台</title>
 <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
 <script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 步骤 2 卡片上的详情页覆盖行 */
+.detail-cov{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:inherit;border-radius:10px;padding:6px 8px;margin:0 -8px;transition:background-color .15s ease}
+.detail-cov:hover{background:var(--fill-soft);text-decoration:none}
+#projectBar>#picker{min-width:0;max-width:100%}
+</style>
 </head>
 <body>
 <main>
-  <div class="row" style="margin-bottom:6px">
-    <div class="grow"><h1>后手跟随爆款 · 流程看板</h1>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">流程看板</p><h1>后手跟随爆款</h1>
       <p class="lead">确定性来自 TikTok 已验证的爆款：品牌设计语言 → Echotik 榜单 top1000 → 人群×场景格子 → 8 轮漏斗 → 竞品定价 → TK 素材 → 溶图 → 卖点文案。每一步的状态都从数据里算出来，后台任务实时推送。</p></div>
-  </div>
-  <section class="block" id="projectBar">
-    <div class="row"><div id="picker"></div>
+  </header>
+  <section class="toolbar raised" id="projectBar">
+    <div id="picker"></div>
       <button class="btn" id="btnSettings">项目设置</button>
       <button class="btn" id="btnNew">新建项目</button>
       <span class="grow"></span>
       <button class="btn primary" id="btnChainA" title="筛选 top1000 → 打标 → 归格 → 漏斗，到人工复核停下">一键推进：筛选 → 漏斗</button>
       <button class="btn" id="btnChainB" title="以图搜款补竞品 → 整理素材 → 文案草稿">选品后推进：竞品 → 素材 → 文案</button>
-    </div>
   </section>
   <section id="onboard" class="block hidden"></section>
   <section class="steps" id="steps"></section>
-  <div class="grid2" style="margin-top:14px">
+  <div class="grid2">
     <section class="block"><header><div><h2>这个项目的后台任务</h2><p>采集、打标、漏斗、生图都在主机上跑；关掉网页不影响。</p></div><a href="/jobs.html" class="btn small">全部任务</a></header><div id="jobs" class="col"></div></section>
     <section class="block"><header><div><h2>动态</h2><p>谁在什么时候做了什么。</p></div></header><div id="events" class="feed"></div></section>
   </div>
@@ -59,7 +64,7 @@ function renderEmpty() {
 
 const QUICK = {
   brands: [['算设计语言', () => TK.runJob('brand.language', { params: { brandIds: project.brandIds } })]],
-  echotik: [['筛选 top1000', () => TK.runJob('products.filter')], ['打标', () => TK.runJob('products.tag')]],
+  echotik: [['筛选 top1000', () => TK.runJob('products.filter')], ['打标', () => TK.runJob('products.tag')], ['采详情', collectDetail]],
   grid: [['重新归格', () => TK.runJob('grid.assign')]],
   funnel: [['跑漏斗', () => TK.runJob('funnel.run')]],
   competitors: [['以图搜款补竞品', () => TK.runJob('competitors.collect')]],
@@ -68,14 +73,32 @@ const QUICK = {
   copy: [['生成文案草稿', () => TK.runJob('copy.generate')]],
 };
 
+/** 步骤 2：对漏斗候选（走到需求证据的款）采详情页，区间用项目默认；没跑过漏斗时接口会说先跑步骤 4。 */
+async function collectDetail() {
+  const r = await api(`/api/projects/${project.id}/echotik/detail`, { method: 'POST', body: { target: 'funnel', chain: true } });
+  if (r.job.status === 'blocked') toast('同样的采集任务停在“待人工处理”，处理完点“已处理，继续”', { error: true });
+  else toast(`已排队采详情：${r.queued} 款${r.alreadyComplete ? `（${r.alreadyComplete} 款已采齐跳过）` : ''}，采完重跑漏斗`);
+}
+const DETAIL_KEYS = ['已采详情', '详情待补'];
+/** 步骤 2 卡片上的详情页覆盖：三项齐的款数、没采齐的款数（项目默认区间）。 */
+function detailLine(s) {
+  if (s.key !== 'echotik' || !('已采详情' in (s.metrics || {}))) return null;
+  const full = parseInt(s.metrics['已采详情'], 10) || 0;
+  const partial = Number(s.metrics['详情待补']) || 0;
+  const range = project.params?.echotikDetail;
+  return h('a.detail-cov', { href: `/products.html?project=${project.id}#detail`, title: range ? `区间 ${range.start} 至 ${range.end}` : '' },
+    h('span.small.muted', '详情页'), h('span.tag.green', `三项齐 ${full} 款`), partial ? h('span.tag.orange', `待补 ${partial}`) : null, !full && !partial ? h('span.small.muted', '还没采') : null);
+}
+
 function renderSteps(steps, brands) {
   document.getElementById('onboard').classList.add('hidden');
   const box = document.getElementById('steps');
   box.replaceChildren(...steps.map((s) => h(`div.step.${s.state}`,
-    h('div.row', h('span.no', `步骤 ${s.no}`), h(`span.state.${s.state}.right`, TK.STATE[s.state] || s.state)),
+    h('div.row', h('span.no', h('small', '步骤'), s.no), h(`span.state.${s.state}.right`, TK.STATE[s.state] || s.state)),
     h('h3', s.title),
     h('div.goal', s.goal),
-    h('div.metrics', Object.entries(s.metrics || {}).map(([k, v]) => h('span.tag', `${k} ${v}`))),
+    h('div.metrics', Object.entries(s.metrics || {}).filter(([k]) => s.key !== 'echotik' || !DETAIL_KEYS.includes(k)).map(([k, v]) => h('span.tag', `${k} ${v}`))),
+    detailLine(s),
     ...(s.hints || []).slice(0, 2).map((t) => h('div.hint', t)),
     s.runningJob ? TK.jobLine(s.runningJob) : null,
     s.blockedJob ? h('div.row', h('button.btn.small.primary', { onclick: act(null, async () => { await api(`/api/jobs/${s.blockedJob.id}/resume`, { method: 'POST' }); toast('已重新排队'); load(); }) }, '已处理，继续'), h('a.small', { href: `/jobs.html?id=${s.blockedJob.id}` }, '看日志')) : null,

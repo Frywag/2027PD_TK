@@ -5,14 +5,24 @@
 <title>打样名单 · 后手跟款工作台</title>
 <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
 <script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 本页专用：卖点文案页里“采到的 TK 评论”小卡 */
+.tkrev{background:var(--inset);border-radius:14px;padding:14px 18px;margin:0 0 12px}
+.tkrev .row{gap:6px 12px}
+.tkrev ol{margin:10px 0 0;padding-left:1.4em;font-size:13px;line-height:1.55}
+.tkrev li{margin:4px 0}
+</style>
 </head>
 <body>
 <main>
-  <div class="row"><h1 class="grow">打样名单 · 步骤 5 竞品定价 · 6 TK 素材 · 8 卖点文案</h1><div id="picker"></div></div>
-  <p class="lead">漏斗选出的款在这里补竞品数据和定价、整理 TK 图片视频和链接、写卖点文案，最后打包交给产品部和图片视频同事。溶图在「7 溶图」页。</p>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">步骤 5 竞品定价 · 6 TK 素材 · 8 卖点文案</p><h1>打样名单</h1>
+      <p class="lead">漏斗选出的款在这里补竞品数据和定价、整理 TK 图片视频和链接、写卖点文案，最后打包交给产品部和图片视频同事。溶图在「7 溶图」页。</p></div>
+    <div class="actions"><div id="picker"></div></div>
+  </header>
   <div class="split">
-    <section class="block" style="padding:0">
-      <div class="row" style="padding:10px 12px;border-bottom:1px solid var(--line)"><b class="grow" id="listTitle">打样名单</b>
+    <section class="block flush">
+      <div class="toolbar"><b class="grow" id="listTitle">打样名单</b>
         <button class="btn small" id="btnComp" title="对全部款以图搜款补竞品">补竞品</button><button class="btn small" id="btnAssets">整理素材</button><button class="btn small" id="btnCopy">写文案</button></div>
       <div id="list"></div>
     </section>
@@ -88,7 +98,7 @@ function pricingTab() {
       comp.collectedAt ? h('span.small.muted', `来源 ${comp.source} · ${TK.time(comp.collectedAt)}`) : null),
     st.n ? h('div.grid4', [['相似款', st.n], ['到手价 P25 / P50 / P75', `$${st.landedP25} / $${st.landedP50} / $${st.landedP75}`], ['锚点（销量第一）', st.anchor ? `$${st.anchor.landed} · ${TK.compact(st.anchor.sales)} 件` : '–'], ['低于 $15 的卖家', `${st.cheapSellers}${st.crowded ? '（价格空间被挤压）' : ''}`]].map(([k, v]) => h('div.stat', h('b', v), h('span', k)))) : h('div.empty', '还没有竞品数据'),
     form,
-    d ? h('div.block', { style: { background: 'var(--soft)' } }, h('div.row', h('b', `售价 $${d.price}`), h('span', `${{ P001: 'P001', echotik: 'Echotik', tk: 'TK 旧公式' }[d.formula]} 采购价上限 ¥${d.limitCny}`), d.go == null ? h('span.tag', '填“做好一件的成本”给出 Go/No-Go') : h(`span.tag.${d.go ? 'green' : 'red'}`, d.go ? 'Go' : 'No-Go')),
+    d ? h('div.block', h('div.row', h('b', `售价 $${d.price}`), h('span', `${{ P001: 'P001', echotik: 'Echotik', tk: 'TK 旧公式' }[d.formula]} 采购价上限 ¥${d.limitCny}`), d.go == null ? h('span.tag', '填“做好一件的成本”给出 Go/No-Go') : h(`span.tag.${d.go ? 'green' : 'red'}`, d.go ? 'Go' : 'No-Go')),
       h('dl.kv', { style: { marginTop: '8px' } }, h('dt', 'P001'), h('dd', `采购价 ≤ ¥${d.p001.purchaseCny}（${d.p001.formula}）`), h('dt', 'Echotik C_max'), h('dd', `$${d.echotik.cmaxUsd} ≈ ¥${d.echotik.cmaxCny}`), h('dt', 'TK 旧公式'), h('dd', d.tk.map((x) => `退货 ${x.returnRate * 100}%：$${x.cmaxUsd}`).join('；')))) : null,
     comp.rows?.length ? h('div.table-wrap', h('table.data', h('thead', h('tr', h('th', ''), h('th', '相似款'), h('th.num', '售价'), h('th.num', '运费'), h('th.num', '销量'), h('th.num', 'GMV'))),
       h('tbody', comp.rows.slice(0, 40).map((c) => h('tr', h('td', TK.img(c.cover)), h('td', h('a', { href: c.url, target: '_blank', rel: 'noreferrer' }, (c.title || c.id).slice(0, 70)), h('div.small.muted', c.shop || '')), h('td.num', TK.money(c.price)), h('td.num', TK.money(c.shipping)), h('td.num', TK.compact(c.sales)), h('td.num', TK.money(c.gmv))))))) : null);
@@ -103,7 +113,8 @@ function assetsTab() {
   const refs = s.fusion?.brandRefs || [];
   return h('div.col',
     h('div.row', h('button.btn.primary', { onclick: act(null, () => TK.runJob('assets.collect', { params: { selectionIds: [s.id] } })) }, '从 Echotik 整理图片视频'),
-      h('label.btn', '上传图片/视频', h('select', { id: 'upKind', onclick: (e) => e.stopPropagation(), style: { width: 'auto', marginLeft: '6px' } }, Object.entries(groups).filter(([k]) => k !== 'link').map(([k, l]) => h('option', { value: k }, l))),
+      h('select', { id: 'upKind', 'aria-label': '上传的类型', style: { width: 'auto' } }, Object.entries(groups).filter(([k]) => k !== 'link').map(([k, l]) => h('option', { value: k }, l))),
+      h('label.btn', '上传图片/视频',
         h('input.hidden', { type: 'file', multiple: true, accept: 'image/*,video/mp4,video/quicktime', onchange: act(null, async (e) => { const fd = new FormData(); fd.append('kind', document.getElementById('upKind').value); for (const f of e.target.files) fd.append('file', /^image\//.test(f.type) ? await TK.shrinkImage(f, { maxSide: 2400, quality: 0.9 }) : f); await api(`/api/selections/${s.id}/assets`, { method: 'POST', form: fd }); toast('已上传'); loadDetail(); }) })),
       h('button.btn', { onclick: () => addLink() }, '加链接')),
     h('div', h('h3', '大牌参考链接（溶图必填）'), brandRefsEditor(refs)),
@@ -147,10 +158,10 @@ function copyTab() {
     h('div.row', h('button.btn.primary', { onclick: act(null, () => TK.runJob('copy.generate', { params: { selectionIds: [ctx.selection.id], force: true } })) }, meta.generatedAt ? '让大模型重写' : '让大模型写初稿'),
       h('button.btn', { onclick: act(null, async () => { const r = await api(`/api/selections/${ctx.selection.id}/copy`, { method: 'PUT', body: { dossier: { sellingPoints: sp, reviews: d.reviews, sizeChart: d.sizeChart, opsPack: d.opsPack, notes: d.notes } } }); toast(r.warnings.length ? `已保存，${r.warnings.length} 条合规提醒` : '已保存', { error: r.warnings.length > 0 }); loadDetail(); }) }, '保存'),
       meta.source ? h('span.small.muted', `${meta.source === 'template' ? '模板草稿' : '大模型生成'} · ${TK.time(meta.generatedAt)}`) : null),
-    meta.warnings?.length ? h('div.block', { style: { background: 'var(--red2)' } }, h('b', '合规提醒'), h('ul', meta.warnings.map((w) => h('li', w.message)))) : null,
+    meta.warnings?.length ? h('div.notice.red', h('b', '合规提醒'), h('ul', { style: { margin: '6px 0 0' } }, meta.warnings.map((w) => h('li', w.message)))) : null,
     h('div.grid2', h('div', kvBlock('一 基本信息（自动）', auto.basic), kvBlock('二 销售数据（自动）', auto.sales), kvBlock('三 入选依据（自动）', auto.basis)), h('div', kvBlock('四 设计语言（自动）', auto.language), kvBlock('五 官网对照（来自大牌参考链接）', auto.brandRef), kvBlock('八 方法论预筛（来自漏斗）', auto.methodology))),
     h('h3', '一句话定位'), h('div.grid2', text(sp.positioning, 'cn', '中文'), text(sp.positioning, 'en', 'English')),
-    h('h3', '七 TK 评论'), h('div.grid3', text(d.reviews, '评论口径', '例如：1270 条评论，4.5 分'), text(d.reviews, '好评共性'), text(d.reviews, '小毛病')),
+    h('h3', '七 TK 评论'), tkReviews(d), h('div.grid3', h('label.field', h('span', '评论口径'), text(d.reviews, '评论口径', '例如：1270 条评论，4.5 分', 3)), h('label.field', h('span', '好评共性'), text(d.reviews, '好评共性', '', 3)), h('label.field', h('span', '小毛病'), text(d.reviews, '小毛病', '', 3))),
     h('h3', '证据矩阵'), table(sp.evidence = sp.evidence || [], ['卖点', 'TK标题', '好评', '差评', '品牌怎么说', '我们怎么用']),
     h('h3', '卖点优先级'), table(sp.priorities = sp.priorities || [], ['优先级', '卖点中文', '英文短句', '证据', '能不能直接用']),
     h('h3', '主图 9 张'), table(sp.mainImages = sp.mainImages || [], ['图', '画面', '图上文字EN', '中文', '解决什么'], 9),
@@ -158,6 +169,29 @@ function copyTab() {
     h('h3', '尺码表'), table(d.sizeChart = d.sizeChart || [], ['尺码', '胸围cm', '腰围cm', '臀围cm', '胸围inch', '腰围inch', '臀围inch']),
     h('h3', 'TK 运营部要求的标准资料（12 项）'), table(d.opsPack = d.opsPack || [], ['序号', '名称', '详细', '备注']),
     h('h3', '文案禁区'), h('ul.small', (sp.forbidden || config.forbiddenRules).map((f) => h('li', f))));
+}
+
+/** 文案页“七 TK 评论”上方：Echotik 详情页评论首页（低星优先）采到的统计、痛点和低星原文，档案的评论栏就是用它补的空。 */
+function tkReviews(d) {
+  const p = ctx.product || {};
+  const rs = p.reviewStats || {};
+  const products = `/products.html?project=${ctx.selection.projectId}`;
+  if (rs.source !== 'echotik-ui') {
+    return h('div.notice.blue', h('b', '还没采到这款的 TK 评论首页。'), ' 采到后（低星优先，每页 50 条），评论口径、小毛病和低星原文会自动填进下面空着的栏。',
+      h('div.row', { style: { marginTop: '10px' } }, h('button.btn.small', { type: 'button', onclick: act(null, async () => {
+        const r = await api(`/api/projects/${ctx.selection.projectId}/echotik/detail`, { method: 'POST', body: { target: 'ids', ids: [p.id], chain: false } });
+        toast(r.job.status === 'blocked' ? '同样的采集任务停在“待人工处理”，到步骤 2 处理' : '已排队采这款的详情页', { error: r.job.status === 'blocked' });
+      }) }, '采这款详情'), h('a.btn.small.ghost', { href: `${products}#detail` }, '去步骤 2')));
+  }
+  const share = rs.total ? `${rs.badExact === false ? '≥' : ''}${Math.round(((Number(rs.bad) || 0) / rs.total) * 100)}%` : '';
+  const counts = Object.entries(rs.painCounts || {}).sort((a, b) => b[1] - a[1]);
+  const samples = (d.reviews?.低星原文?.length ? d.reviews.低星原文 : rs.lowStarSamples) || [];
+  return h('div.tkrev',
+    h('div.row.small', h('b', 'Echotik 详情页评论首页'), h('span', `实采 ${rs.sampleSize ?? 0} 条（低星优先）`), h('span', `1–2 星 ${rs.bad ?? 0} 条`), share ? h('span', `差评占比 ${share}`) : null, rs.avgRating != null ? h('span', `均分 ${rs.avgRating}`) : null, rs.capturedAt ? h('span.muted', `采集于 ${TK.time(rs.capturedAt)}`) : null, h('span.grow'), h('a', { href: `${products}&detail=${p.id}` }, '看全部评论')),
+    rs.badExact === false ? h('p.small', { style: { color: 'var(--orange-text)', margin: '6px 0 0' } }, '首页 50 条全是 1–2 星，实际差评更多：占比是下限。') : null,
+    counts.length ? h('div.chips', { style: { marginTop: '10px' } }, counts.map(([t, n]) => h('span.tag.orange', `${t} ${n}`))) : h('p.small.muted', { style: { margin: '8px 0 0' } }, rs.bad ? '低星评论没有命中常见痛点词，需要人工看原文。' : '首页没有 1–2 星评论。'),
+    samples.length ? h('ol', samples.map((t) => h('li', t))) : null,
+    h('p.small.muted', { style: { margin: '10px 0 0' } }, '下面三栏空着时按这些数据自动填，人工改过的不会被覆盖；低星原文随产品档案一起导出。'));
 }
 
 function supplyTab() {

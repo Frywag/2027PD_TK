@@ -5,23 +5,49 @@
 <title>8 轮漏斗 · 后手跟款工作台</title>
 <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
 <script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 本页专用：逐款留痕里的轮次列表、需求证据（2–5 月销量、评论）小卡 */
+.rounds>div{padding:10px 0}
+.rounds>div+div{border-top:1px solid var(--hairline)}
+.rounds .chips{margin-top:6px}
+.rounds .chips .tag{white-space:normal;line-height:1.45;padding-top:3px;padding-bottom:3px}
+.evidence{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0 4px}
+.ev{background:var(--surface);border-radius:14px;padding:14px 16px;box-shadow:var(--card-ring);min-width:0}
+.ev h4{margin:0 0 2px;font-size:13px;font-weight:600}
+.ev .src{font-size:12px;color:var(--text-2);margin:0 0 10px}
+.mbars{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;align-items:end;height:118px}
+.mbars>div{display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;min-width:0;font-size:12px;color:var(--text-2)}
+.mbars b{font-size:13px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+.mbars i{display:block;width:min(24px,60%);border-radius:4px 4px 0 0;background:var(--accent);min-height:2px;margin:3px 0 4px}
+.mbars .na i{background:transparent;border:1px dashed var(--separator);border-bottom:0;min-height:14px}
+.mbars .na b{color:var(--text-3);font-weight:500}
+.ev blockquote{margin:8px 0 0;padding:0 0 0 10px;border-left:2px solid var(--separator);font-size:12px;line-height:1.5;color:var(--text-2)}
+#table td:nth-child(5){white-space:nowrap}
+@media(max-width:760px){.evidence{grid-template-columns:minmax(0,1fr)}
+  /* 手机上表格横向滚动时，展开的详情贴在可见区域里，不用横着找 */
+  #table tr.detail>td>*{position:sticky;left:12px;max-width:calc(100vw - 2 * var(--gutter) - 64px)}}
+</style>
 </head>
 <body>
 <main>
-  <div class="row"><h1 class="grow">步骤 4 · 品牌语言比对 + 8 轮漏斗</h1><div id="picker"></div></div>
-  <p class="lead">① 用品牌语言和 top1000 逐款比对（总分 = 0.22 图案 + 0.20 面料 + 0.18 袖子 + 0.14 裙型 + 0.12 色彩 + 0.10 长度 + 0.04 领口；A ≥0.72 且有签名，B 0.62–0.72，C 0.50–0.62）→ ② 放进人群×场景格子 → ③ 按漏斗筛 → ④ 每个目标品牌重复一遍。每轮只给 强/中/弱，出局后不再往下看；需要人看的轮次可以逐项改。</p>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">步骤 4</p><h1>品牌语言比对 + 8 轮漏斗</h1>
+  <p class="lead">① 用品牌语言和 top1000 逐款比对（总分 = 0.22 图案 + 0.20 面料 + 0.18 袖子 + 0.14 裙型 + 0.12 色彩 + 0.10 长度 + 0.04 领口；A ≥0.72 且有签名，B 0.62–0.72，C 0.50–0.62）→ ② 放进人群×场景格子 → ③ 按漏斗筛 → ④ 每个目标品牌重复一遍。每轮只给 强/中/弱，出局后不再往下看；需要人看的轮次可以逐项改。</p></div>
+    <div class="actions"><div id="picker"></div></div>
+  </header>
   <section class="block">
     <header><div><h2>品牌</h2><p id="brandHint"></p></div><div class="row"><button class="btn primary" id="btnRun">重新比对 + 跑漏斗（全部品牌）</button></div></header>
     <div class="tabs" id="brandTabs"></div>
     <div class="grid2">
       <div id="bars"></div>
-      <div><h3>去向</h3><div class="chips" id="dest"></div><p class="small muted" style="margin-top:8px">稳妥款 = 平替/需求/能拍三项全强；可做款 = 有一项为中；待供应链审查 = 等成本、工艺、特殊面料、上身效果四项人工审查。</p></div>
+      <div><h3>去向</h3><div class="chips" id="dest"></div><p class="small muted" style="margin-top:12px">稳妥款 = 平替/需求/能拍三项全强；可做款 = 有一项为中；待供应链审查 = 等成本、工艺、特殊面料、上身效果四项人工审查。</p></div>
     </div>
   </section>
   <section class="block">
     <header><div><h2>逐款留痕</h2><p id="tableHint"></p></div>
       <div class="row"><label class="inline">去向<select id="destFilter"><option value="">全部</option><option>稳妥款</option><option>可做款</option><option>待供应链审查</option><option>保留</option><option>观察池</option><option>淘汰</option><option>出局</option></select></label>
         <button class="btn" id="btnAddAll">把筛出的稳妥/可做款加入打样名单</button></div></header>
+    <div id="detailGap"></div>
     <div class="table-wrap"><table class="data" id="table"><thead><tr><th></th><th>商品</th><th class="num">分</th><th>档</th><th>轮次</th><th>去向</th><th>原因</th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
 </main>
@@ -47,11 +73,12 @@ async function load() {
   const data = await api(`/api/projects/${pid}/funnel?brandId=${brandId}&destination=${encodeURIComponent(dest)}&limit=600`);
   rows = data.rows;
   const total = data.summary.total || 1;
-  document.getElementById('bars').replaceChildren(h('h3', '漏斗'), ...data.summary.rounds.map((r) => h('div', { style: { margin: '4px 0' } },
+  document.getElementById('bars').replaceChildren(h('h3', '漏斗'), ...data.summary.rounds.map((r) => h('div', { style: { margin: '8px 0' } },
     h('div.row.small', h('b', `${r.no} ${r.name}`), h('span.muted', `进 ${r.entered} · 过 ${r.passed}${r.failed ? ` · 出局 ${r.failed}` : ''}${r.pooled ? ` · 观察池 ${r.pooled}` : ''}${r.pending ? ` · 待人工 ${r.pending}` : ''}`)),
-    h('div.progress', h('i', { style: { width: `${Math.round((r.entered / total) * 100)}%`, background: 'var(--green)' } })))));
+    h('div.progress', h('i', { style: { width: `${Math.round((r.entered / total) * 100)}%` } })))));
   document.getElementById('dest').replaceChildren(...Object.entries(data.summary.destinations).map(([k, v]) => h(`span.tag.${TK.destTone(k)}`, { style: { cursor: 'pointer' }, onclick: () => { document.getElementById('destFilter').value = k; load(); } }, `${k} ${v}`)));
   document.getElementById('tableHint').textContent = `${data.total} 款${dest ? `（${dest}）` : ''}，按去向和分数排序`;
+  renderDetailGap();
   const tbody = document.querySelector('#table tbody');
   tbody.replaceChildren(...rows.map((r) => rowEl(r)));
 }
@@ -60,7 +87,7 @@ function rowEl(r) {
   const p = r.product || {};
   const tr = h('tr',
     h('td', TK.img(p.cover_url)),
-    h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || r.productId).slice(0, 80)), h('div.small.muted', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · ${p.grid ? `${p.grid.crowd}·${p.grid.scene}` : ''}`)),
+    h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || r.productId).slice(0, 80)), h('div.small.muted', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · ${p.grid ? `${p.grid.crowd}·${p.grid.scene}` : ''}`), lacksDetail(r) ? h('span.tag', { title: '走到了需求证据，但还没采详情页（区间销量、每日销量、评论首页）' }, '缺详情页数据') : null),
     h('td.num', r.match?.score ?? ''),
     h('td', r.match ? h(`span.tag.${TK.tierTone(r.match.tier)}`, r.match.tier) : ''),
     h('td', r.rounds.map((x) => h(`span.round-chip.${x.result}`, { title: `${x.name}：${x.reason || ''}` }, x.no))),
@@ -79,19 +106,65 @@ function toggle(tr, r) {
     const def = config.funnel.rounds.find((d) => d.key === x.key) || {};
     const checks = Object.entries(x.checks || {}).filter(([k]) => k !== 'vetoes');
     const editable = ['dupe', 'shootable', 'demand'].includes(x.key);
-    return h('div', { style: { padding: '6px 0', borderBottom: '1px dashed var(--line)' } },
+    return h('div',
       h('div.row', h(`span.round-chip.${x.result}`, x.no), h('b', x.name), x.grade ? h('span.tag', x.grade) : null, h('span.small', x.reason || ''), x.manual ? h('span.tag.violet', `人工 ${x.by || ''}`) : null, x.needsReview ? h('span.tag.orange', '建议人工确认') : null),
-      checks.length ? h('div.chips', { style: { marginTop: '4px' } }, checks.map(([name, c]) => h('span.tag', { title: c.detail || '' },
+      checks.length ? h('div.chips', checks.map(([name, c]) => h('span.tag', { title: c.detail || '' },
         `${name}：`, editable ? h('select', { style: { width: 'auto', padding: '0 2px', border: 0, background: 'transparent' }, onchange: act(null, async (e) => { await saveManual(r, x.key, { checks: { [name]: { grade: e.target.value, detail: `人工：${c.detail || ''}` } } }); }) }, grades.map((g) => h('option', { selected: (c.grade || c) === g }, g))) : (c.grade || c),
         c.detail ? h('span.muted', ` ${c.detail}`) : null))) : null,
       def.key === 'veto' && x.result === 'fail' ? h('button.btn.small', { onclick: act(null, () => saveManual(r, 'veto', { result: 'pass', note: '人工放行' })) }, '人工放行') : null,
       x.manual ? h('button.btn.small.ghost', { onclick: act(null, () => saveManual(r, x.key, { clear: true })) }, '撤销人工') : null);
   });
   const supply = r.manual?.supply?.checks || {};
-  const supplyBox = ['稳妥款', '可做款', '待供应链审查', '保留', '淘汰'].includes(r.destination) ? h('div', { style: { paddingTop: '6px' } }, h('b', '8 供应链审查：'),
+  const supplyBox = ['稳妥款', '可做款', '待供应链审查', '保留', '淘汰'].includes(r.destination) ? h('div.row', { style: { paddingTop: '10px' } }, h('b', '8 供应链审查'),
     ['成本', '工艺难度', '特殊面料', '上身效果'].map((name) => h('label.inline', { style: { marginLeft: '8px' } }, name, h('select', { style: { width: 'auto' }, onchange: act(null, async (e) => saveManual(r, 'supply', { checks: { [name]: e.target.value } })) }, ['', '通过', '不通过'].map((v) => h('option', { value: v, selected: supply[name] === v }, v || '待审')))))) : null;
-  const detail = h('tr.detail', h('td', { colspan: 8 }, h('div', roundsBox, supplyBox)));
+  const detail = h('tr.detail', h('td', { colspan: 8 }, h('div.rounds', roundsBox), evidenceBox(r), supplyBox));
   tr.after(detail);
+}
+
+// ---------- 需求证据：2–5 月销量（详情页每日销量合计成月，或导入的月销）和评论首页统计 ----------
+const lacksDetail = (r) => Number(r.reached) >= 5 && !r.product?.detail;
+const pad2 = (n) => String(n).padStart(2, '0');
+const detailUrl = (id) => `/products.html?project=${project.id}&detail=${id}`;
+async function collectDetail(body) {
+  const res = await api(`/api/projects/${project.id}/echotik/detail`, { method: 'POST', body: { chain: true, ...body } });
+  toast(res.job.status === 'blocked' ? '同样的采集任务停在“待人工处理”，到步骤 2 处理' : `已排队采详情：${res.queued} 款${res.alreadyComplete ? `（${res.alreadyComplete} 款已采齐跳过）` : ''}，采完自动重跑漏斗`, { error: res.job.status === 'blocked' });
+}
+function renderDetailGap() {
+  const missing = rows.filter(lacksDetail);
+  document.getElementById('detailGap').replaceChildren(missing.length ? h('div.notice.blue', h('b', `当前列表里 ${missing.length} 款走到了需求证据，还没采详情页。`), ' 第 5 轮的 2–5 月销量和第 4 轮的差评占比现在用的是导入的数据；采到区间销量、每日销量和低星评论后会重跑漏斗。',
+    h('div.row', { style: { marginTop: '10px' } }, h('button.btn.small.primary', { onclick: act(null, () => collectDetail({ target: 'funnel' })) }, '采漏斗候选的详情'), h('a.btn.small.ghost', { href: `/products.html?project=${project.id}#detail` }, '去步骤 2 选区间和对象'))) : '');
+}
+function springOf(monthly = {}) {
+  const keys = Object.keys(monthly || {}).filter((k) => /^\d{4}-\d{2}$/.test(k));
+  const year = [...new Set(keys.filter((k) => [2, 3, 4, 5].includes(Number(k.slice(5)))).map((k) => k.slice(0, 4)))].sort().at(-1);
+  if (!year) return null;
+  return { year, months: [2, 3, 4, 5].map((m) => { const k = `${year}-${pad2(m)}`; return { m, k, v: monthly[k] == null ? null : Number(monthly[k]) }; }) };
+}
+function evidenceBox(r) {
+  const p = r.product || {};
+  const d = p.detail;
+  const sp = springOf(p.monthly);
+  const inDetail = (k) => d?.range && d.range.start.slice(0, 7) <= k && d.range.end.slice(0, 7) >= k;
+  const fromDetail = sp ? sp.months.filter((x) => x.v != null && inDetail(x.k)).map((x) => `${x.m} 月`) : [];
+  const max = sp ? Math.max(1, ...sp.months.map((x) => x.v || 0)) : 1;
+  const demand = h('div.ev', h('h4', '2–5 月销量'),
+    h('p.src', !sp ? '没有月销数据' : `${sp.year} 年 · 合计 ${TK.num(sp.months.reduce((a, x) => a + (x.v || 0), 0))} 件 · ${fromDetail.length ? `${fromDetail.join('、')}来自详情页每日销量（${d.range.start.replaceAll('-', '/')} – ${d.range.end.replaceAll('-', '/')}${d.dailyComplete ? '' : `，只采到 ${d.dailyDays} 天`}）` : '来自导入的月销'}${sp.months.some((x) => x.v == null) ? '；没有的月份漏斗按 0 计' : ''}`),
+    sp ? h('div.mbars', { role: 'img', 'aria-label': sp.months.map((x) => `${x.m} 月 ${x.v == null ? '没有数据' : `${x.v} 件`}`).join('，') }, sp.months.map((x) => h(`div${x.v == null ? '.na' : ''}`, { title: x.v == null ? '没有这个月的数据' : `${x.k}：${x.v} 件${inDetail(x.k) ? '（详情页）' : '（导入）'}` },
+      h('b', x.v == null ? '缺' : TK.compact(x.v)), h('i', { style: x.v == null ? null : { height: `${Math.max(2, Math.round((x.v / max) * 72))}px` } }), `${x.m} 月`))) : null);
+  const rs = p.reviewStats || {};
+  const share = rs.total ? `${rs.badExact === false ? '≥' : ''}${Math.round(((Number(rs.bad) || 0) / rs.total) * 100)}%` : '';
+  const counts = rs.painCounts ? Object.entries(rs.painCounts).sort((a, b) => b[1] - a[1]) : (rs.painTags || []).map((t) => [t, null]);
+  const reviews = h('div.ev', h('h4', '评论'),
+    h('p.src', rs.source === 'echotik-ui' ? `详情页评论首页（低星优先）${rs.sampleSize ?? ''} 条${rs.capturedAt ? ` · ${TK.time(rs.capturedAt)}` : ''}` : rs.total != null ? '导入的评论统计' : '没有评论数据'),
+    rs.total != null || rs.bad != null ? h('div.row.small', h('b', share ? `差评占比 ${share}` : `差评 ${rs.bad ?? 0} 条`), rs.total != null ? h('span.muted', `1–2 星 ${rs.bad ?? 0} / 评论 ${TK.num(rs.total)}`) : null, rs.avgRating != null ? h('span.muted', `均分 ${rs.avgRating}`) : null) : null,
+    rs.badExact === false ? h('p.small', { style: { color: 'var(--orange-text)', margin: '4px 0 0' } }, '评论首页 50 条全是 1–2 星，实际只会更多：这是下限。') : null,
+    counts.length ? h('div.chips', { style: { marginTop: '8px' } }, counts.slice(0, 8).map(([t, n]) => h('span.tag.orange', n == null ? t : `${t} ${n}`))) : null,
+    (rs.lowStarSamples || []).slice(0, 2).map((t) => h('blockquote', t)));
+  const actions = h('div.row', { style: { marginTop: '10px' } },
+    d ? h('a.btn.small', { href: detailUrl(p.id) }, '看详情页数据') : null,
+    lacksDetail(r) ? [h('button.btn.small.primary', { onclick: act(null, () => collectDetail({ target: 'ids', ids: [p.id] })) }, '采这款详情'), h('a.btn.small.ghost', { href: `/products.html?project=${project.id}#detail` }, '去采详情')] : null,
+    !d && !lacksDetail(r) ? h('span.small.muted', '没走到需求证据的款不用采详情页') : null);
+  return h('div', h('div.evidence', demand, reviews), actions);
 }
 
 async function saveManual(r, round, patch) {
