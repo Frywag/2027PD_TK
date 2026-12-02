@@ -9,8 +9,9 @@ import { createAccounts, publicUser, sessionCookie, cookieValue, SESSION_COOKIE 
 import { createMonitor, createDiagLog, createNotifier } from './host/monitor.mjs';
 import { createJobRunner, JOB_STATUS } from './pipeline/jobs.mjs';
 import { registerHandlers, selectionContext, assetFile } from './pipeline/handlers.mjs';
-import { STEPS, CHAIN, JOB_STEP, projectSteps } from './pipeline/steps.mjs';
+import { STEPS, CHAIN, JOB_STEP, projectSteps, detailParamsFor, DETAIL_PARAM_DEFAULTS } from './pipeline/steps.mjs';
 import { createEgoAdapter } from './providers/ego-adapter.mjs';
+import { validateRange, metricInteger, DETAIL_DATASETS } from './providers/echotik-detail.mjs';
 import { createSeedream, computeSize, RATIOS, QUALITY_SIDE, SeedreamError } from './providers/seedream.mjs';
 import { createLlm } from './providers/llm.mjs';
 import { json, jsonBody, rawBody, parseMultipart, sendFile, serveStatic, HttpError, notFound, badRequest, contentDisposition, safeJoin } from './lib/http.mjs';
@@ -23,7 +24,7 @@ import { AXES, RULERS, EXTRA, flatAxes } from './domain/tagging.mjs';
 import { profileFromScoredRows, describeLanguage, scoreProduct, TIER } from './domain/matching.mjs';
 import { CROWDS, SCENES, STYLES, DRESS_CODES, ENVS, assignGrid } from './domain/grid.mjs';
 import { ROUNDS, DEFAULT_PARAMS as FUNNEL_DEFAULTS, evaluateProduct, funnelSummary } from './domain/funnel.mjs';
-import { parseProductFile, normalizeProduct } from './domain/products.mjs';
+import { parseProductFile, normalizeProduct, EXCEL_ID_REASON } from './domain/products.mjs';
 import { PRICING_DEFAULTS, TAIL_TIERS, pricingDecision, competitorStats } from './domain/pricing.mjs';
 import { PROMPT_TEMPLATES, fusionDefaults, fusionReadiness, fusionFileName } from './domain/fusion.mjs';
 import { buildDossier, complianceCheck, dossierXlsx, FORBIDDEN_RULES } from './domain/copywriting.mjs';
@@ -146,6 +147,7 @@ export function createApp(config, overrides = {}) {
     seedreamOptions: { ratios: Object.keys(RATIOS), qualities: Object.keys(QUALITY_SIDE) },
     promptTemplates: Object.fromEntries(Object.entries(PROMPT_TEMPLATES).map(([k, v]) => [k, v.label])),
     forbiddenRules: FORBIDDEN_RULES, jobStatus: JOB_STATUS, medianThreshold: store.getSetting('brands:medianThreshold', DEFAULT_MEDIAN_THRESHOLD),
+    echotikDetail: { defaults: DETAIL_PARAM_DEFAULTS, maxDays: config.echotik.detail.maxDays, batch: config.echotik.detail.batch, restMs: config.echotik.detail.restMs, targets: ['funnel', 'top', 'ids', 'selections'], datasets: DETAIL_DATASETS, statuses: ['complete', 'partial', 'not_collected', 'blocked_auth'] },
   }), { write: false });
   route('GET', '/api/host/status', async (ctx) => {
     if (ctx.query.get('check') === '1') await monitor.checkEgo({ force: true });
@@ -194,13 +196,13 @@ export function createApp(config, overrides = {}) {
   route('POST', '/api/projects', async (ctx) => {
     const body = await jsonBody(ctx.req);
     const brandIds = body.brandIds?.length ? body.brandIds : repo.listBrands().filter((b) => isTarget(b, threshold())).map((b) => b.id);
-    const project = repo.createProject({ ...body, brandIds, createdBy: actor(ctx) });
+    const project = repo.createProject({ ...body, brandIds, params: { echotikDetail: { ...DETAIL_PARAM_DEFAULTS }, ...(body.params || {}) }, createdBy: actor(ctx) });
     store.event('PROJECT_CREATED', project.name, { projectId: project.id, actor: actor(ctx) });
     return { project };
   });
   route('GET', '/api/projects/:id', (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
-    return { project, steps: projectSteps({ store, repo, project, threshold: threshold() }), brands: repo.listBrands().filter((b) => project.brandIds.includes(b.id)).map(brandSummary) };
+    return { project: { ...project, params: { ...project.params, echotikDetail: detailParamsFor(project) } }, steps: projectSteps({ store, repo, project, threshold: threshold() }), brands: repo.listBrands().filter((b) => project.brandIds.includes(b.id)).map(brandSummary) };
   }, { write: false });
   route('PUT', '/api/projects/:id', async (ctx) => {
     need(repo.getProject(ctx.params.id), '项目不存在');
@@ -305,10 +307,14 @@ export function createApp(config, overrides = {}) {
       }
     });
     if (ids.length) repo.addProjectCandidates(project.id, ids);
-    store.event('PRODUCTS_IMPORTED', `${file.filename}：${ids.length} 款${tagged ? `（带标签 ${tagged}）` : ''}${enriched ? `，补月销/差评 ${enriched}` : ''}`, { projectId: project.id, actor: actor(ctx) });
+    // 官方导出表：文件顺序就是榜单顺序，筛选和详情采集都按它排
+    const ordered = parsed.kind === 'echotik-export';
+    if (ordered && ids.length) repo.setCandidateListRanks(project.id, parsed.items.filter((i) => i.listRank != null).map((i) => [i.product.id, i.listRank]));
+    const rejected = { count: parsed.rejectedCount || 0, roundedIds: parsed.roundedIds || 0, examples: (parsed.rejected || []).slice(0, 5), hint: parsed.roundedIds ? EXCEL_ID_REASON : '' };
+    store.event('PRODUCTS_IMPORTED', `${file.filename}：${ids.length} 款${ordered ? '（官方导出，按文件顺序）' : ''}${tagged ? `（带标签 ${tagged}）` : ''}${enriched ? `，补月销/差评 ${enriched}` : ''}${rejected.count ? `，拒收 ${rejected.count} 行${rejected.roundedIds ? `（其中 ${rejected.roundedIds} 行商品 ID 被 Excel 存成了数字）` : ''}` : ''}`, { projectId: project.id, actor: actor(ctx), level: rejected.count ? 'WARN' : 'INFO' });
     let job = null;
     if (ids.length && body.fields.autoFilter !== '0') job = jobs.enqueue('products.filter', { projectId: project.id, params: { chain: body.fields.chain === '1' }, createdBy: actor(ctx) });
-    return { kind: parsed.kind, imported: ids.length, tagged, enriched, job };
+    return { kind: parsed.kind, ordered, imported: ids.length, tagged, enriched, rejected, job };
   });
   route('GET', '/api/projects/:id/products', (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
@@ -325,7 +331,7 @@ export function createApp(config, overrides = {}) {
     const matches = brandId ? new Map(repo.listMatches(project.id, { brandId }).map((m) => [m.productId, m])) : null;
     return {
       total, counts: repo.countProjectProducts(project.id),
-      products: list.slice(offset, offset + limit).map((p) => ({ ...compactProduct(p), rank: p.rank, included: p.included, filterReason: p.filterReason, match: matches?.get(p.id) ? { score: matches.get(p.id).score, tier: matches.get(p.id).tier } : null })),
+      products: list.slice(offset, offset + limit).map((p) => ({ ...compactProduct(p), rank: p.rank, listRank: p.listRank, included: p.included, filterReason: p.filterReason, match: matches?.get(p.id) ? { score: matches.get(p.id).score, tier: matches.get(p.id).tier } : null })),
     };
   }, { write: false });
   route('GET', '/api/products/:id', (ctx) => ({ product: need(repo.getProduct(ctx.params.id), '商品不存在') }), { write: false });
@@ -354,6 +360,147 @@ export function createApp(config, overrides = {}) {
     repo.setProductGrid(product.id, grid);
     return { product: repo.getProduct(product.id) };
   });
+
+  // ----- Echotik 详情页 UI 采集（步骤 2 第二段） -----
+  const DETAIL_TARGETS = { funnel: '漏斗走到需求证据的款', top: '排名前 N 款', ids: '指定商品', selections: '打样名单' };
+  function detailRangeFrom(project, start, end) {
+    const def = detailParamsFor(project);
+    try { return validateRange(start || def.start, end || def.end, { maxDays: config.echotik.detail.maxDays }); } catch (e) { throw badRequest(e.message); }
+  }
+  /** 采集对象 → 商品 ID（按项目排名；指定商品按给的顺序）。 */
+  function detailTargetIds(project, target, body) {
+    const ordered = () => repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    if (target === 'funnel') {
+      // 任一目标品牌在漏斗里走到第 5 轮「需求证据」（第 1–4 轮都通过，funnel.reached ≥ 5）：需求证据要用 2–5 月销量和差评
+      const brands = new Set(project.brandIds || []);
+      const reached = new Set(repo.listFunnel(project.id).filter((r) => (!brands.size || brands.has(r.brandId)) && Number(r.reached) >= 5).map((r) => r.productId));
+      if (!reached.size) throw badRequest('漏斗里还没有走到第 5 轮「需求证据」的款：先跑步骤 4 漏斗，或者改选“排名前 N 款”/“指定商品”');
+      return ordered().filter((p) => reached.has(p.id)).map((p) => p.id);
+    }
+    if (target === 'top') {
+      const n = Math.max(1, Math.min(1000, Number(body.top) || 50));
+      const kept = repo.listProjectProducts(project.id, { included: true, limit: n });
+      return (kept.length ? kept : ordered()).slice(0, n).map((p) => p.id);
+    }
+    if (target === 'ids') {
+      const ids = [...new Set((Array.isArray(body.ids) ? body.ids : String(body.ids || '').split(/[\s,，;；]+/)).map((x) => String(x).trim()).filter(Boolean))];
+      if (!ids.length) throw badRequest('请填要采的商品 ID');
+      const missing = ids.filter((id) => !repo.getProduct(id));
+      if (missing.length) throw badRequest(`这些商品不在库里，先导入：${missing.slice(0, 5).join('、')}${missing.length > 5 ? ` 等 ${missing.length} 个` : ''}`);
+      return ids;
+    }
+    if (target === 'selections') {
+      const ids = repo.listSelections(project.id).map((s) => s.productId);
+      if (!ids.length) throw badRequest('打样名单是空的');
+      return ids;
+    }
+    throw badRequest(`采集对象只能是 ${Object.keys(DETAIL_TARGETS).join(' / ')}`);
+  }
+  const coverageRow = (c = {}) => ({
+    statuses: Object.fromEntries(DETAIL_DATASETS.map((d) => [d, c[d]?.status || 'not_collected'])),
+    collected: Object.fromEntries(DETAIL_DATASETS.map((d) => [d, c[d]?.collected ?? 0])),
+    expected: Object.fromEntries(DETAIL_DATASETS.map((d) => [d, c[d]?.expected ?? null])),
+    errors: Object.fromEntries(DETAIL_DATASETS.map((d) => [d, c[d]?.lastError || ''])),
+    sortEvidence: c.reviews?.sortEvidence || '',
+    checkedAt: DETAIL_DATASETS.map((d) => c[d]?.checkedAt || '').sort().at(-1) || '',
+  });
+
+  route('POST', '/api/projects/:id/echotik/detail', async (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const body = await jsonBody(ctx.req);
+    const range = detailRangeFrom(project, body.start, body.end);
+    const target = body.target || 'funnel';
+    const ids = detailTargetIds(project, target, body);
+    const state = repo.detailState(ids, range);
+    const incomplete = ids.filter((id) => (state.get(id)?.complete.length || 0) < 3);
+    const limit = body.limit ? Math.max(1, Math.min(1000, Number(body.limit) || 1)) : null;
+    const chosen = limit ? incomplete.slice(0, limit) : incomplete.slice(0, 1000);
+    if (!chosen.length) throw badRequest(`这 ${ids.length} 款在 ${range.start} 至 ${range.end} 的概览、每日销量和评论都已经采齐`);
+    const hasSpace = body.spaceId != null && String(body.spaceId).trim() !== '';
+    if (hasSpace && !Number.isInteger(Number(body.spaceId))) throw badRequest('Ego 任务空间编号要是整数（Ego Lite 里 listTaskSpaces 看到的 id）');
+    const batch = Math.max(1, Math.min(50, Number(body.batch) || detailParamsFor(project).batch || config.echotik.detail.batch));
+    const params = { target, start: range.start, end: range.end, ids: chosen, batch, ...(hasSpace ? { spaceId: Number(body.spaceId) } : {}), chain: body.chain !== false };
+    const job = jobs.enqueue('echotik.detail', { projectId: project.id, params, createdBy: actor(ctx), total: chosen.length, dedupe: true, title: `Echotik 详情页采集：${DETAIL_TARGETS[target]} ${chosen.length} 款（${range.start} 至 ${range.end}）` });
+    store.event('JOB_REQUESTED', `${job.title}${hasSpace ? `，Ego 空间 ${params.spaceId}` : ''}`, { projectId: project.id, jobId: job.id, actor: actor(ctx) });
+    return { job: { ...job, params: { ...job.params, ids: undefined, idCount: chosen.length } }, range: { start: range.start, end: range.end, days: range.days }, targets: ids.length, alreadyComplete: ids.length - incomplete.length, queued: chosen.length };
+  });
+
+  route('GET', '/api/projects/:id/echotik/coverage', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const range = detailRangeFrom(project, ctx.query.get('start'), ctx.query.get('end'));
+    const products = repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    const cov = repo.detailCoverage(products.map((p) => p.id), range);
+    const counts = Object.fromEntries(DETAIL_DATASETS.map((d) => [d, { complete: 0, partial: 0, not_collected: 0, blocked_auth: 0 }]));
+    const summary = { products: products.length, full: 0, partial: 0, notCollected: 0 };
+    let rows = products.map((p) => {
+      const row = { id: p.id, title: p.title, cover_url: p.cover_url, rank: p.rank, listRank: p.listRank, included: p.included, ...coverageRow(cov.get(p.id)) };
+      for (const d of DETAIL_DATASETS) counts[d][row.statuses[d]] += 1;
+      const values = Object.values(row.statuses);
+      if (values.every((s) => s === 'complete')) { row.state = 'complete'; summary.full += 1; }
+      else if (values.some((s) => s !== 'not_collected')) { row.state = 'partial'; summary.partial += 1; }
+      else { row.state = 'not_collected'; summary.notCollected += 1; }
+      return row;
+    });
+    const filter = ctx.query.get('filter') || 'all';
+    if (filter === 'touched') rows = rows.filter((r) => r.state !== 'not_collected');
+    else if (['complete', 'partial', 'not_collected'].includes(filter)) rows = rows.filter((r) => r.state === filter);
+    const total = rows.length;
+    const offset = Number(ctx.query.get('offset')) || 0;
+    const limit = Math.min(2000, Number(ctx.query.get('limit')) || 500);
+    const job = store.listJobs({ projectId: project.id, type: 'echotik.detail', limit: 1 })[0] || null;
+    return {
+      range: { start: range.start, end: range.end, days: range.days, label: range.label }, defaults: detailParamsFor(project), counts, summary, total, rows: rows.slice(offset, offset + limit),
+      job: job && { id: job.id, status: job.status, title: job.title, progress: job.progress, total: job.total, message: job.message, error: job.error, createdAt: job.createdAt },
+    };
+  }, { write: false });
+
+  route('GET', '/api/products/:id/detail', (ctx) => {
+    const product = need(repo.getProduct(ctx.params.id), '商品不存在');
+    const ranges = repo.listDetailRanges(product.id);
+    const fallback = ranges[0] || DETAIL_PARAM_DEFAULTS;
+    let range;
+    try { range = validateRange(ctx.query.get('start') || fallback.start, ctx.query.get('end') || fallback.end, { maxDays: 3660 }); } catch (e) { throw badRequest(e.message); }
+    const daily = repo.listDailySales(product.id, range);
+    const cov = repo.detailCoverage([product.id], range).get(product.id);
+    return {
+      product: { ...compactProduct(product), detail: product.detail, rating: product.rating, reviews: product.reviews },
+      range: { start: range.start, end: range.end, days: range.days }, ranges,
+      overview: repo.getDetailOverview(product.id, range),
+      daily, dailyTotal: daily.reduce((a, r) => a + (Number(r.units) || 0), 0),
+      monthly: product.monthly, reviews: repo.listReviews(product.id), reviewStats: product.reviewStats,
+      coverage: cov,
+    };
+  }, { write: false });
+
+  route('GET', '/api/projects/:id/echotik/detail.xlsx', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const range = detailRangeFrom(project, ctx.query.get('start'), ctx.query.get('end'));
+    let products = repo.listProjectProducts(project.id, { included: null, limit: 100000 })
+      .sort((a, b) => (a.listRank ?? a.rank ?? Infinity) - (b.listRank ?? b.rank ?? Infinity));
+    const cov = repo.detailCoverage(products.map((p) => p.id), range);
+    if (ctx.query.get('only') === 'touched') products = products.filter((p) => DETAIL_DATASETS.some((d) => cov.get(p.id)[d]));
+    const order = (p) => p.listRank ?? p.rank ?? '';
+    const sheet1 = [];
+    const sheet2 = [];
+    const sheet3 = [];
+    const sheet4 = [];
+    for (const p of products) {
+      const c = cov.get(p.id);
+      const st = (d) => c[d]?.status || 'not_collected';
+      sheet1.push([order(p), p.id, p.title, p.shop, p.category, p.url || `${config.echotik.base}/products/${p.id}`, p.cover_url, st('detail_overview'), st('daily_sales'), c.daily_sales?.collected ?? 0, st('reviews'), c.reviews?.collected ?? 0, c.detail_overview?.lastError || '', c.daily_sales?.lastError || '', c.reviews?.lastError || '']);
+      const o = repo.getDetailOverview(p.id, range);
+      if (o) sheet2.push([order(p), p.id, range.start, range.end, o.sales ?? '', o.gmv ?? '', metricInteger(o.creators) ?? '', metricInteger(o.videos) ?? '', metricInteger(o.lives) ?? '', o.reviewCount ?? '', o.capturedAt]);
+      for (const r of repo.listDailySales(p.id, range)) sheet3.push([order(p), p.id, r.date, r.units ?? '', r.capturedAt]);
+      for (const r of repo.listReviews(p.id)) sheet4.push([order(p), p.id, r.position, r.rating ?? '', r.sku ?? '', r.time ?? '', r.text ?? '', r.media?.length ? JSON.stringify(r.media) : '', r.sortEvidence, r.capturedAt]);
+    }
+    const xlsx = buildXlsx([
+      { name: '商品与覆盖', headers: ['导入顺序', '商品ID', '标题', '小店', '类目', '详情链接', '主图链接', '概览状态', '每日销量状态', '每日销量已采天数', '评论首页状态', '评论条数', '概览备注', '每日销量备注', '评论备注'], rows: sheet1, widths: [8, 22, 50, 20, 16, 40, 40, 12, 12, 10, 12, 8, 30, 30, 30] },
+      { name: '区间概览', headers: ['导入顺序', '商品ID', '开始日期', '结束日期', '区间销量', '预估销售额', '新增达人数', '新增视频数', '新增直播数', '页面评论总数', '采集时间 UTC'], rows: sheet2, widths: [8, 22, 12, 12, 12, 24, 10, 10, 10, 12, 24] },
+      { name: '每日销量', headers: ['导入顺序', '商品ID', '日期', '销量（件）', '采集时间 UTC'], rows: sheet3, widths: [8, 22, 12, 10, 24] },
+      { name: '评论首页', headers: ['导入顺序', '商品ID', '页内顺序', '星级', '规格', '评论日期', '正文', '媒体链接', '排序证据', '采集时间 UTC'], rows: sheet4, widths: [8, 22, 8, 6, 20, 12, 80, 40, 18, 24] },
+    ]);
+    sendFile(ctx.res, 200, xlsx, { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename: `Echotik详情_${project.name}_${range.start}_${range.end}.xlsx`, fallback: 'echotik-detail.xlsx' });
+  }, { write: false });
 
   // ----- 格子（步骤 3） -----
   route('GET', '/api/projects/:id/grid', (ctx) => {
@@ -438,7 +585,9 @@ export function createApp(config, overrides = {}) {
     const context = need(selectionContext(repo, ctx.params.id), '打样名单里没有这款');
     const generations = repo.listGenerations({ selectionId: ctx.params.id });
     const assets = repo.listAssets(ctx.params.id);
-    const dossier = context.selection.copy?.dossier ? { ...context.selection.copy.dossier, auto: buildDossier({ ...context, existing: context.selection.copy.dossier }).auto } : buildDossier(context);
+    // 已保存的档案：自动字段和 TK 评论（采到详情页评论后补空白项，人工改过的不动）按最新数据重算
+    const rebuilt = context.selection.copy?.dossier ? buildDossier({ ...context, existing: context.selection.copy.dossier }) : null;
+    const dossier = rebuilt ? { ...context.selection.copy.dossier, auto: rebuilt.auto, reviews: rebuilt.reviews } : buildDossier(context);
     return {
       ...context, brand: { ...context.brand, language: undefined, languageText: describeLanguage(context.brand.language || {}) },
       assets, generations, dossier, copyMeta: { source: context.selection.copy?.source || '', warnings: context.selection.copy?.warnings || [], generatedAt: context.selection.copy?.generatedAt || '' },
@@ -631,7 +780,7 @@ export function createApp(config, overrides = {}) {
       id: p.id, title: p.title, cn_name: p.cn_name, shop: p.shop, category: p.category, price: p.price, sales_30d: p.sales_30d, sales_90d: p.sales_90d, sales_total: p.sales_total,
       gmv_30d: p.gmv_30d, gmv_total: p.gmv_total, creators: p.creators, videos: p.videos, listed_at: p.listed_at, cover_url: p.cover_url, url: p.url,
       tags: flat, tagSource: p.tagSource, review: p.tags?.review || [], grid: p.grid?.cell ? { crowd: p.grid.crowd, scene: p.grid.scene, style: p.grid.style, styleName: p.grid.styleName, timeTags: p.grid.timeTags, outOfScope: p.grid.outOfScope, manual: Boolean(p.grid.manual) } : null,
-      monthly: p.monthly, reviewStats: p.reviewStats,
+      monthly: p.monthly, reviewStats: p.reviewStats, detail: p.detail?.range ? p.detail : null,
     };
   }
 

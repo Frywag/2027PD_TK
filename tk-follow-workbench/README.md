@@ -11,7 +11,7 @@
 | # | 思维导图 | 页面 | 后台任务 | 做法 |
 |---|---|---|---|---|
 | 1 | 找到中位价 ≥ $180 的品牌，下载类目图片全量打标，抽象设计语言 | 1 品牌语言 | `brand.import` `brand.crawl` `brand.tag` `brand.language` | 24 个种子品牌（P5 brands.csv + 官网中位价），门槛可调（$180 → 13 个目标品牌）；导入 P5 采集结果或在主机上重跑 P5 脚本；打标 = 标题关键词（免费）+ 视觉大模型只看判不出的款（按图缓存、先估花费）；按“签名 DNA / 特色点缀 / 通用基础 / 刻意回避”算画像 |
-| 2 | Echotik 商品榜 top1000，近 90 天动销筛选，图片打标 | 2 榜单 | `echotik.collect` `products.filter` `products.tag` | Ego Lite 打开 echotik.live，借页面自己的请求头逐页拉商品榜（一页 50，20 页），遇滑块/登录/配额/过频停下等人；也能导入 Echotik 导出 xlsx、skill 的 json、已有匹配 CSV |
+| 2 | Echotik 商品榜 top1000，近 90 天动销筛选，图片打标 | 2 榜单 | `products.filter` `products.tag` `echotik.detail`（`echotik.collect` 实验） | **推荐**：导入 Echotik 商品库官方导出的 1000 条（表头前可有说明行，按文件顺序排，ID 被 Excel 存成数字的行拒收并提示）；对漏斗走到「需求证据」的款（或前 N 款、打样名单）用 Ego Lite 打开详情页，只读页面看得见的区间概览、逐日销量（日销量趋势提示框）、低星优先的评论首页 50 条，每款当场落库，覆盖状态 complete/partial 可导出 xlsx，采完自动重跑漏斗。**实验**：借页面请求头逐页翻私有接口（`echotik.collect`，未在真机验证，有 10008 限频风险）。三种方式的对比见 [docs/流程与代码对照.md](docs/流程与代码对照.md) §2 |
 | 3 | 人群 × 场景格子匹配机会 | 3 格子 | `grid.assign` | 《女装消费需求格子划分标准 v1》：人群 3 格、场景 11 格、风格 S1–S8；算每格“有大牌语言 vs 没有”的 GMV 倍数和机会格子六条 |
 | 4 | top1000 过 8 轮漏斗，每个目标品牌重复 | 4 漏斗 | `funnel.run` | 品牌语言 × 商品打分（BuddyLove 公式，回归残差 < 0.002）→ 8 轮：打标可行性、语言匹配、否决、平替成立度、需求证据、能拍出来、综合分档、供应链审查；需要人看的轮次逐项改判 |
 | 5 | 补一轮竞品数据，给定价和成本核算 | 5·6·8 打样名单 →「竞品与定价」 | `competitors.collect` `competitors.python` | Ego 里 Echotik 以图搜款 → 到手价 P25/P50/P75、锚点、低价拥挤度；三套算价口径（P001 / Echotik C_max / TK 旧公式）+ Go/No-Go；也能跑仓库里的 echotik-pricing-workflow |
@@ -66,7 +66,7 @@ npm start
 
 - **Seedream**：`ARK_API_KEYS`（逗号分隔，按请求轮询）、`SEEDREAM_MODEL=doubao-seedream-5-5-261028`、档位 `1K/1.5K/2K`、总像素 `921600–4624220`（官方 5.5 上限 8294400，扩大前先验证费用）、参考图 ≤10 张 ≤25MB、`watermark=false`、PNG、`b64_json`。Key 只在主机上，不下发到浏览器、不进日志和诊断包。
 - **大模型**：OpenAI 兼容 `/chat/completions`，默认用方舟地址和第一条 ARK Key；模型名必须按控制台填写。没配时：打标只做关键词，文案用模板草稿。
-- **Ego / Echotik**：`EGO_DISABLED=1` 时只能用导入功能；节奏 `ECHOTIK_PACE_MS`、`ECHOTIK_PAGES_PER_REST`、`ECHOTIK_REST_MS`。
+- **Ego / Echotik**：`EGO_DISABLED=1` 时只能用导入功能；接口翻榜（实验）的节奏 `ECHOTIK_PACE_MS`、`ECHOTIK_PAGES_PER_REST`、`ECHOTIK_REST_MS`；详情页采集 `ECHOTIK_DETAIL_BATCH`（每批款数，默认 10）、`ECHOTIK_DETAIL_REST_MS`（批间休息，默认 20000，±20%）、`ECHOTIK_DETAIL_ITEM_TIMEOUT_MS`（每款超时，默认 90000）、`ECHOTIK_DETAIL_MAX_DAYS`（区间最长天数，默认 183）。详情页采集要 Ego Lite 2.0 接口（`taskSpace` / `task.page`），主机页会显示有没有。
 
 ## Seedream 接入约定（按《Seedream 5.5 接入说明》）
 
@@ -80,19 +80,20 @@ npm start
 ## 测试
 
 ```bash
-npm test     # 28 个测试，约 10 秒，不访问外网、不花钱
+npm test     # 44 个测试，约 10 秒，不访问外网、不花钱
 ```
 
 - Seedream：尺寸表、参考图、请求体、先写 metadata、拒绝覆盖、Key 轮询、429 两种、5xx/超时/无图、并发排队（模拟上游 `test/helpers/mock-upstream.mjs`）。
 - BuddyLove 回归：用 `BuddyLove匹配结果.csv` 复原画像后重新打分，1197 款里 1195 款分档一致（2 款正好落在 0.50 四舍五入边界），最大残差 0.002。
 - 格子、漏斗、定价（P001 例子 $33 → ¥87.3188）、商品导入、xlsx/csv。
 - Ego 动作脚本：配置核对、人工占用、`echotik-ranking` 在 Chromium 假页面里“拦请求头 → 带头翻页 → 滑块停下”（没装 Playwright 时自动跳过）。
+- Echotik 详情页采集：工具包的评论排序用例、概览销量对账（万/亿精度）、183 天区间、错误码；拼出的 Ego 脚本能编译，空间归属（人在用时只有人点开始/继续才收回）、停止标记、p1 兜底；适配层逐行回传、出错带错误码；官方导出 xlsx/CSV 导入（说明行、`商品Id`、被存成数字的 ID 拒收、保持顺序）；覆盖规则（complete 不降级、partial 写明差多少、blocked_auth）；月销 → 2–5 月判断、评论统计和痛点；接口链路（分批、落库、覆盖、xlsx、自动重跑漏斗、验证码停下后继续、取消）。
 - 整条接口链路：假 Ego + 模拟方舟，从品牌打标一直跑到资料包下载，含账号权限。
 
 ## 验证情况
 
 - **测试**：上面列的都在单元测试、模拟上游或 Chromium 假页面里跑过；页面在无头 Chromium 里点过一遍（登录、看板、各步骤页、加入打样、算价、上传素材、生图、定稿、对照图、文案、资料包）。
-- **未验证（要在主机上核对）**：Echotik 真实接口和页面（`dateRange=90` 是否可用、商品库的类目参数名、能否翻过 1000 条、以图搜款上传、视频/趋势接口的返回结构）、Seedream 和大模型的真实调用、Python skill 在 Mac 上跑、launchd 安装脚本、Windows 启动脚本。步骤见 [docs/真机核对清单.md](docs/真机核对清单.md)。
+- **未验证（要在主机上核对）**：Echotik 详情页三项（区间概览、每日销量、评论首页）的在线端到端采集（工具包现场试跑停在登录/安全验证检查处；先做单商品试采）、Ego Lite 2.0 接口在主机上的版本；Echotik 真实接口（`dateRange=90` 是否可用、商品库的类目参数名、能否翻过 1000 条、以图搜款上传、视频/趋势接口的返回结构）、Seedream 和大模型的真实调用、Python skill 在 Mac 上跑、launchd 安装脚本、Windows 启动脚本。步骤见 [docs/真机核对清单.md](docs/真机核对清单.md)。
 
 ## 目录
 
@@ -101,8 +102,8 @@ src/
   server.mjs  app.mjs  config.mjs  store.mjs  repo.mjs
   host/       accounts.mjs（账号、会话）  monitor.mjs（Ego 健康、异常、诊断包、钉钉）
   pipeline/   jobs.mjs（后台任务）  handlers.mjs（每种任务做什么）  steps.mjs（8 步定义和状态）
-  domain/     brands  tagging  matching  grid  funnel  products  pricing  fusion  copywriting
-  providers/  seedream.mjs  llm.mjs  ego-adapter.mjs  echotik-page.mjs  python-runner.mjs  fetch-image.mjs
+  domain/     brands  tagging  matching  grid  funnel  products  reviews  pricing  fusion  copywriting
+  providers/  seedream.mjs  llm.mjs  ego-adapter.mjs  echotik-page.mjs  echotik-detail.mjs  python-runner.mjs  fetch-image.mjs
   lib/        http  xlsx  csv  image-info
 public/       index（流程看板） brands products grid funnel selections studio jobs host login account + shell.js common.js app.css
 scripts/      import-existing.mjs  seedream-example.mjs  echotik-probe.mjs

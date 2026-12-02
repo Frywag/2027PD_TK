@@ -16,41 +16,75 @@
   const path = location.pathname;
   const style = document.createElement('style');
   style.textContent = `
-    body{padding-top:46px}
-    #shellBar{position:fixed;inset:0 0 auto 0;height:46px;z-index:1000;display:flex;align-items:center;gap:14px;padding:0 14px;background:#17211c;color:#e9f0ec;font-size:13px;box-shadow:0 1px 0 rgba(255,255,255,.08);overflow-x:auto}
-    #shellBar .name{font-weight:700;white-space:nowrap}
-    #shellBar nav{display:flex;height:100%}
-    #shellBar nav a{display:flex;align-items:center;padding:0 10px;color:#b9c7bf;text-decoration:none;border-bottom:2px solid transparent;white-space:nowrap}
-    #shellBar nav a:hover{color:#fff}
-    #shellBar nav a.on{color:#fff;border-bottom-color:#5fbf93}
-    #shellBar .status{margin-left:auto;display:flex;align-items:center;gap:12px;white-space:nowrap}
-    #shellBar .pill{display:inline-flex;align-items:center;gap:6px;color:#b9c7bf;text-decoration:none}
-    #shellBar .pill i{width:8px;height:8px;border-radius:50%;background:#7b8a82}
-    #shellBar .pill.ok i{background:#5fbf93}
-    #shellBar .pill.warn i{background:#e0a23b}
-    #shellBar .pill.bad i{background:#e0685c}
-    #shellBar .pill.bad,#shellBar .pill.warn{color:#fff}
-    #shellBar button{font-size:12px;padding:4px 8px;border:1px solid rgba(255,255,255,.3);border-radius:4px;background:transparent;color:#fff;cursor:pointer}
-    #shellBar .user{color:#e9f0ec;text-decoration:none;padding:3px 8px;border:1px solid rgba(255,255,255,.22);border-radius:4px}
+    :root{--shell-h:52px}
+    #shellBar{position:sticky;top:0;z-index:1000;height:var(--shell-h);background:var(--nav-bg,rgba(251,251,253,.72));-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-bottom:1px solid var(--hairline,rgba(0,0,0,.08));color:var(--text,#1d1d1f);font-size:13px;letter-spacing:-.01em}
+    @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){#shellBar{background:var(--nav-solid,#fbfbfd)}}
+    #shellBar .sh-in{height:100%;max-width:calc(var(--page-max,1240px) + var(--gutter,24px) * 2);margin:0 auto;padding:0 var(--gutter,24px);display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:20px}
+    #shellBar .name{display:inline-flex;align-items:center;gap:8px;font-size:15px;font-weight:600;letter-spacing:-.02em;color:var(--text,#1d1d1f);text-decoration:none;white-space:nowrap}
+    #shellBar .name img{width:20px;height:20px;border-radius:5px;display:block}
+    #shellBar nav{display:flex;align-items:stretch;height:100%;min-width:0;overflow-x:auto;scrollbar-width:none;overscroll-behavior-x:contain}
+    #shellBar nav::-webkit-scrollbar{display:none}
+    #shellBar nav a{position:relative;display:flex;align-items:center;flex:none;padding:0 10px;color:var(--text-2,#6e6e73);text-decoration:none;white-space:nowrap;transition:color .2s ease}
+    #shellBar nav a:hover{color:var(--text,#1d1d1f)}
+    #shellBar nav a.on{color:var(--text,#1d1d1f);font-weight:500}
+    #shellBar nav a.on::after{content:"";position:absolute;left:50%;bottom:0;width:18px;height:2px;border-radius:2px;background:var(--accent,#0071e3);transform:translateX(-50%)}
+    #shellBar nav a:focus-visible,#shellBar .name:focus-visible{outline:2px solid var(--accent,#0071e3);outline-offset:-4px;border-radius:8px}
+    #shellBar .status{display:flex;align-items:center;gap:6px;white-space:nowrap;min-width:0}
+    #shellBar .pill{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:980px;background:var(--fill,rgba(0,0,0,.05));color:color-mix(in srgb,var(--text-2,#6e6e73) 70%,var(--text,#1d1d1f));font-size:12px;font-weight:500;letter-spacing:0;text-decoration:none;transition:background-color .2s ease,color .2s ease}
+    #shellBar a.pill:hover{background:var(--fill-hover,rgba(0,0,0,.08));color:var(--text,#1d1d1f)}
+    #shellBar .pill i{width:6px;height:6px;border-radius:50%;background:var(--text-3,#86868b);flex:none}
+    #shellBar .pill.ok i{background:var(--green-solid,#34c759)}
+    #shellBar .pill.warn i{background:var(--orange-solid,#ff9f0a)}
+    #shellBar .pill.bad i{background:var(--red-solid,#ff3b30)}
+    #shellBar .pill.warn{background:var(--orange-fill);color:var(--orange-text)}
+    #shellBar .pill.bad{background:var(--red-fill);color:var(--red-text)}
+    #shellBar .pill.bad i{animation:tk-pulse 1.4s ease-in-out infinite}
+    #shellBar button{height:26px;padding:0 12px;border:0;border-radius:980px;background:var(--accent-fill,#0071e3);color:#fff;font-size:12px;font-weight:500;cursor:pointer;transition:background-color .2s ease}
+    #shellBar button:hover{background:var(--accent-fill-hover,#0077ed)}
+    #shellBar button:disabled{opacity:.4;cursor:default}
+    #shellBar .user{display:inline-flex;align-items:center;height:26px;padding:0 12px;margin-left:4px;border-radius:980px;color:var(--link,#0066cc);font-size:12px;font-weight:500;text-decoration:none;box-shadow:inset 0 0 0 1px var(--separator,#d2d2d7);transition:background-color .2s ease}
+    #shellBar .user:hover{background:var(--accent-tint,rgba(0,113,227,.09))}
+    #shellBar :is(.pill,.user,button):focus-visible{outline:none;box-shadow:0 0 0 1.5px var(--accent,#0071e3),0 0 0 4.5px var(--ring,rgba(0,113,227,.3))}
     #shellBar [hidden]{display:none !important}
-    #shellOffline{position:fixed;inset:46px 0 auto 0;z-index:999;padding:8px 16px;background:#a53f36;color:#fff;display:none}
-    #shellOffline.show{display:block}
+    #shellOffline{position:sticky;top:var(--shell-h);z-index:999;display:none;align-items:center;gap:10px;padding:10px max(var(--gutter,24px),calc((100% - var(--page-max,1240px)) / 2));background:var(--red-fill,rgba(255,59,48,.12));color:var(--red-text,#d70015);font-size:13px;font-weight:500;line-height:1.45;-webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);border-bottom:1px solid var(--hairline,rgba(0,0,0,.08))}
+    #shellOffline::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--red-solid,#ff3b30);flex:none}
+    #shellOffline.show{display:flex}
+    @media (max-width:1180px){
+      #shellBar .sh-in{gap:12px}
+      #shellBar nav{-webkit-mask-image:linear-gradient(90deg,transparent,#000 12px,#000 calc(100% - 20px),transparent);mask-image:linear-gradient(90deg,transparent,#000 12px,#000 calc(100% - 20px),transparent)}
+      #shellBar .pill:not(.bad):not(.warn){padding:0 8px}
+      #shellBar .pill:not(.bad):not(.warn) span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+    }
+    @media (max-width:760px){
+      :root{--shell-h:88px}
+      #shellBar .sh-in{grid-template-columns:auto minmax(0,1fr);grid-template-rows:46px 42px;column-gap:8px;row-gap:0;padding:0}
+      #shellBar .name{grid-area:1/1;padding-left:16px}
+      #shellBar .status{grid-area:1/2;justify-content:flex-end;overflow-x:auto;scrollbar-width:none;padding-right:16px}
+      #shellBar .status::-webkit-scrollbar{display:none}
+      #shellBar nav{grid-area:2/1/3/3;padding:0 6px;border-top:1px solid var(--hairline,rgba(0,0,0,.08))}
+      #shellBar nav a{padding:0 10px}
+    }
   `;
   document.head.append(style);
-  const pill = (id, text) => h(`span.pill#${id}`, h('i'), h('span', text));
+  const pill = (id, text) => h(`span.pill#${id}`, { title: text }, h('i'), h('span', text));
+  const isOn = (n) => (n.match ? n.match(path) : path === n.href);
+  const nav = h('nav', { 'aria-label': '页面' }, NAV.map((n) => h('a', { href: n.href, class: isOn(n) ? 'on' : '', 'aria-current': isOn(n) ? 'page' : null }, n.label)));
   const bar = h('div#shellBar',
-    h('span.name', '后手跟款工作台'),
-    h('nav', NAV.map((n) => h('a', { href: n.href, class: (n.match ? n.match(path) : path === n.href) ? 'on' : '' }, n.label))),
-    h('div.status',
-      pill('shHost', '连接主机'), pill('shEgo', 'Ego Lite'),
-      h('button#shWake', { hidden: true }, '唤起 Ego Lite'),
-      h('a.pill#shJobs', { href: '/jobs.html' }, h('i'), h('span', '任务')),
-      h('a.pill.warn#shDiag', { href: '/host.html#anomalies', hidden: true }, h('i'), h('span', '异常')),
-      h('a.user#shUser', { href: '/account.html', hidden: true })));
+    h('div.sh-in',
+      h('a.name', { href: '/', title: '流程看板' }, h('img', { src: '/favicon.svg', alt: '' }), h('span', '后手跟款工作台')),
+      nav,
+      h('div.status',
+        pill('shHost', '连接主机'), pill('shEgo', 'Ego Lite'),
+        h('button#shWake', { hidden: true }, '唤起 Ego Lite'),
+        h('a.pill#shJobs', { href: '/jobs.html', title: '任务' }, h('i'), h('span', '任务')),
+        h('a.pill.warn#shDiag', { href: '/host.html#anomalies', hidden: true }, h('i'), h('span', '异常')),
+        h('a.user#shUser', { href: '/account.html', hidden: true }))));
   const offline = h('div#shellOffline', { role: 'alert' });
   document.body.prepend(offline);
   document.body.prepend(bar);
-  const set = (id, tone, text) => { const el = document.getElementById(id); el.className = `pill ${tone}`; el.querySelector('span').textContent = text; };
+  // 窄屏时把当前页的链接滚到导航条中间
+  requestAnimationFrame(() => { const on = nav.querySelector('a.on'); if (on && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = on.offsetLeft - (nav.clientWidth - on.offsetWidth) / 2; });
+  const set = (id, tone, text) => { const el = document.getElementById(id); el.className = `pill ${tone}`; el.title = text; el.querySelector('span').textContent = text; };
 
   let failures = 0;
   let wasOffline = false;

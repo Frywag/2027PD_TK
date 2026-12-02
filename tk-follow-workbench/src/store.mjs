@@ -91,6 +91,21 @@ CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
 CREATE TABLE IF NOT EXISTS job_logs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, level TEXT NOT NULL DEFAULT 'INFO', message TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_job_logs_job ON job_logs(job_id, id);
+-- Echotik 详情页 UI 采集（工具包 echotik_ui_collect.mjs 的四类记录）：区间概览、每日销量、评论首页、每款每个数据集的覆盖状态
+CREATE TABLE IF NOT EXISTS tk_detail(
+  product_id TEXT NOT NULL, date_start TEXT NOT NULL, date_end TEXT NOT NULL, overview_json TEXT NOT NULL DEFAULT '{}', captured_at TEXT NOT NULL,
+  PRIMARY KEY(product_id, date_start, date_end));
+CREATE TABLE IF NOT EXISTS tk_daily_sales(
+  product_id TEXT NOT NULL, sales_date TEXT NOT NULL, units INTEGER, captured_at TEXT NOT NULL, PRIMARY KEY(product_id, sales_date));
+CREATE TABLE IF NOT EXISTS tk_reviews(
+  product_id TEXT NOT NULL, position INTEGER NOT NULL, rating INTEGER, sku TEXT, review_time TEXT, text TEXT, media_json TEXT NOT NULL DEFAULT '[]',
+  sort_evidence TEXT, captured_at TEXT NOT NULL, PRIMARY KEY(product_id, position));
+CREATE TABLE IF NOT EXISTS tk_coverage(
+  product_id TEXT NOT NULL, dataset TEXT NOT NULL CHECK(dataset IN ('detail_overview','daily_sales','reviews')),
+  date_start TEXT NOT NULL DEFAULT '', date_end TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL CHECK(status IN ('complete','partial','not_collected','blocked_auth')),
+  expected INTEGER, collected INTEGER NOT NULL DEFAULT 0, last_error TEXT, sort_evidence TEXT, checked_at TEXT NOT NULL,
+  PRIMARY KEY(product_id, dataset, date_start, date_end));
 `;
 
 const USER_COLUMNS = 'id, username, display_name, slug, role, ego_profile_id, ego_profile_name, disabled, created_at';
@@ -117,6 +132,10 @@ export function createStore(file = ':memory:') {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
     if (!cols.includes(column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
   }
+  // 详情页摘要（区间销量、新增达人/视频/直播、价格区间、佣金、主要带货方式……）
+  ensureColumn('tk_products', 'detail_json', "TEXT NOT NULL DEFAULT '{}'");
+  // 官方导出表里的顺序（导入顺序 = 榜单顺序），筛选时按它排
+  ensureColumn('project_products', 'list_rank', 'INTEGER');
 
   function transaction(fn) {
     db.exec('BEGIN');

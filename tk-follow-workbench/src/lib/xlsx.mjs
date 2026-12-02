@@ -113,11 +113,12 @@ function parseSharedStrings(xml = '') {
   return [...String(xml || '').matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/g)].map((m) => textRuns(m[1]));
 }
 
-function parseSheetRows(xml = '', shared = [], { maxRows = Infinity } = {}) {
+function parseSheetRows(xml = '', shared = [], { maxRows = Infinity, types = null, lines = null } = {}) {
   const rows = [];
   for (const rowMatch of String(xml || '').matchAll(/<row\b([^>]*?)(?:\/>|>([\s\S]*?)<\/row>)/g)) {
     if (rows.length >= maxRows) break;
     const cells = [];
+    const kinds = [];
     let nextCol = 0;
     for (const match of String(rowMatch[2] || '').matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
       const attrs = match[1] || '';
@@ -131,8 +132,14 @@ function parseSheetRows(xml = '', shared = [], { maxRows = Infinity } = {}) {
       else if (type === 'inlineStr') value = textRuns(inner);
       else value = unescapeXml((inner.match(/<v>([\s\S]*?)<\/v>/) || [])[1] || '');
       cells[index] = value;
+      // 单元格类型：'s' 文本（共享/内联/公式文本），'n' 数字（没写 t 或 t="n"），其余照原样（b 布尔、e 错误）
+      kinds[index] = ['s', 'inlineStr', 'str'].includes(type) ? 's' : (!type || type === 'n') ? 'n' : type;
     }
-    if (cells.length) rows.push(Array.from(cells, (cell) => String(cell ?? '').trim()));
+    if (cells.length) {
+      rows.push(Array.from(cells, (cell) => String(cell ?? '').trim()));
+      if (types) types.push(Array.from(cells, (_, i) => (String(cells[i] ?? '').trim() === '' ? '' : kinds[i] || '')));
+      if (lines) lines.push(Number((String(rowMatch[1] || '').match(/\br="(\d+)"/) || [])[1]) || null);
+    }
   }
   return rows;
 }
@@ -160,11 +167,19 @@ function sheetPaths(files) {
     .map((path) => ({ name: path.split('/').pop().replace(/\.xml$/i, ''), path }));
 }
 
-/** 读出每个工作表：[{ name, rows: string[][] }]。 */
+/**
+ * 读出每个工作表：[{ name, rows: string[][] }]。options.types=true 时每个表多两个和 rows 对齐的数组：
+ * types（'s' 文本、'n' 数字、'' 空，用来分辨“商品 ID 被 Excel 存成了数字”）和 lines（Excel 里的行号；空行不在 rows 里）。
+ */
 export function readWorkbookSheets(buffer, options = {}) {
   const files = unzip(buffer);
   const shared = parseSharedStrings((files['xl/sharedStrings.xml'] || Buffer.from('')).toString());
-  return sheetPaths(files).map(({ name, path }) => ({ name, rows: parseSheetRows(files[path].toString(), shared, options) }));
+  return sheetPaths(files).map(({ name, path }) => {
+    const types = options.types ? [] : null;
+    const lines = options.types ? [] : null;
+    const rows = parseSheetRows(files[path].toString(), shared, { maxRows: options.maxRows, types, lines });
+    return types ? { name, rows, types, lines } : { name, rows };
+  });
 }
 
 /** 第一行当表头，返回对象数组。headerRow 可以指定表头在第几行（从 0 开始）。 */

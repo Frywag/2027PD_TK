@@ -1,9 +1,10 @@
 // 每种后台任务具体做什么。依赖都从 deps 传进来，测试时可以换成假的。
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { join, basename, dirname } from 'node:path';
 import { mapPool, JobBlocked } from './jobs.mjs';
 import { egoErrorCode } from '../providers/ego-adapter.mjs';
+import { validateRange, rangeDays, DETAIL_DATASETS } from '../providers/echotik-detail.mjs';
 import { runPython } from '../providers/python-runner.mjs';
 import { downloadImage, shrinkForReference } from '../providers/fetch-image.mjs';
 import { SeedreamError } from '../providers/seedream.mjs';
@@ -18,7 +19,7 @@ import { buildDossier, copyPrompt, templateCopy, complianceCheck } from '../doma
 import { unzip } from '../lib/xlsx.mjs';
 import { imageInfo } from '../lib/image-info.mjs';
 
-const BLOCKING = new Set(['ECHOTIK_LOGIN_REQUIRED', 'ECHOTIK_CAPTCHA', 'ECHOTIK_QUOTA', 'ECHOTIK_RATE_LIMITED', 'EGO_PROFILE_MISMATCH', 'EGO_PROFILE_UNSUPPORTED', 'USER_CONTROL', 'EGO_MISSING', 'EGO_TIMEOUT', 'ECHOTIK_HEADERS_NOT_CAPTURED']);
+const BLOCKING = new Set(['ECHOTIK_LOGIN_REQUIRED', 'ECHOTIK_CAPTCHA', 'ECHOTIK_QUOTA', 'ECHOTIK_RATE_LIMITED', 'EGO_PROFILE_MISMATCH', 'EGO_PROFILE_UNSUPPORTED', 'USER_CONTROL', 'EGO_MISSING', 'EGO_TIMEOUT', 'ECHOTIK_HEADERS_NOT_CAPTURED', 'ECHOTIK_PAGE_CHANGED', 'EGO_API_UNSUPPORTED', 'EGO_SPACE_NOT_FOUND']);
 
 /** 浏览器动作出错：滑块/登录/配额/过频等 → 任务停下等人处理（不算失败，可以“继续”）。 */
 function rethrowBrowser(error) {
@@ -174,8 +175,10 @@ export function registerHandlers(runner, deps) {
   });
 
   // ---------- 步骤 2 Echotik ----------
+  // 实验：借页面自己的请求头逐页调私有接口 /api/v1/data/products。没在真机上验证过，翻页过快会被 10008 限频；
+  // 推荐做法是在 Echotik 商品库官方导出 1000 条后导入（/api/projects/:id/products/import），再用 echotik.detail 采详情。
   runner.register('echotik.collect', {
-    title: 'Echotik 商品榜采集', lane: 'browser',
+    title: 'Echotik 商品榜采集（实验：接口翻页）', lane: 'browser',
     async run(ctx) {
       const p = { dateRange: 90, perPage: 50, maxPages: 20, chunk: 4, ...ctx.params };
       let page = ctx.result.nextPage || 1;
@@ -225,16 +228,101 @@ export function registerHandlers(runner, deps) {
     },
   });
 
+  // 详情页 UI 采集（工具包 echotik_ui_collect.mjs 的页面逻辑）：每批一个 ego-browser 进程，每采完一款当场落库。
+  // 只有任务开始/人点「继续」后的第一批可以收回窗口；后面的批次发现人在用就停下等人，不抢。
+  runner.register('echotik.detail', {
+    title: 'Echotik 详情页采集（区间概览 · 每日销量 · 低星评论）', lane: 'browser',
+    async run(ctx) {
+      const p = ctx.params;
+      const d = config.echotik.detail;
+      const range = validateRange(p.start, p.end, { maxDays: d.maxDays });
+      const days = rangeDays(range.start, range.end);
+      const ids = [...new Set((p.ids || []).map(String))];
+      if (!ids.length) throw new Error('没有要采的商品');
+      const batchSize = Math.max(1, Math.min(50, Number(p.batch) || d.batch));
+      const ranks = new Map();
+      if (ctx.job.projectId) for (const row of repo.listProjectProducts(ctx.job.projectId, { included: null, limit: 100000 })) ranks.set(row.id, row.listRank ?? row.rank ?? null);
+      ids.forEach((id, i) => { if (ranks.get(id) == null) ranks.set(id, i + 1); });
+
+      // 停止标记：取消任务时写，脚本在两款之间看到就停（工具包的 echotik.stop）；开始/继续时清掉旧的
+      const stopPath = join(paths.data, 'echotik-detail', `${ctx.job.id}.stop`);
+      mkdirSync(dirname(stopPath), { recursive: true });
+      rmSync(stopPath, { force: true });
+      const onAbort = () => { try { writeFileSync(stopPath, new Date().toISOString()); } catch { /* 目录没了也只是少一次提前停 */ } };
+      ctx.signal.addEventListener('abort', onAbort, { once: true });
+
+      // 本次任务里已经处理过的不再重试（部分完成的留给下一次任务，和工具包每次 collect 一样）；三项都 complete 的跳过
+      const done = new Set(ctx.result.done || []);
+      const state = repo.detailState(ids, range);
+      const pending = ids.filter((id) => !done.has(id) && (state.get(id)?.complete.length || 0) < 3);
+      const queue = [...pending.filter((id) => !state.get(id)?.touched), ...pending.filter((id) => state.get(id)?.touched)];
+      let progressed = ids.length - queue.length;
+      ctx.log(`${range.start} 至 ${range.end}（${days.length} 天）：共 ${ids.length} 款，已齐或本次已处理 ${progressed} 款，待采 ${queue.length} 款，每批 ${batchSize} 款`);
+      ctx.progress(progressed, ids.length, `待采 ${queue.length} 款`);
+      const STATUS = { complete: '齐', partial: '待补', not_collected: '未采', blocked_auth: '被登录/验证挡住' };
+      const saveItem = (item) => {
+        const r = repo.saveDetailItem(item, { start: range.start, end: range.end, days });
+        const issues = Object.entries(item.issues || {}).map(([k, v]) => `${k}: ${String(v).replace(/^Error:\s*/, '').slice(0, 120)}`);
+        ctx.log(`#${ranks.get(r.id) ?? '-'} ${r.id}：概览${STATUS[r.statuses.detail_overview] || '-'}，每日销量${STATUS[r.statuses.daily_sales] || '-'}（${r.dailyDays ?? '-'}/${days.length} 天${r.dailySum != null ? `，合计 ${r.dailySum}` : ''}），评论${STATUS[r.statuses.reviews] || '-'}（${r.reviewRows ?? '-'} 条${item.reviews?.sortEvidence ? `，${item.reviews.sortEvidence}` : ''}）${issues.length ? `；${issues.join('；')}` : ''}${item.elapsedMs ? `，${Math.round(item.elapsedMs / 1000)} 秒` : ''}`, issues.length || item.blocked ? 'WARN' : 'INFO');
+        if (!item.blocked) { done.add(r.id); progressed += 1; }
+        ctx.setResult({ done: [...done], range: { start: range.start, end: range.end } });
+        ctx.progress(progressed, ids.length, `已处理 ${progressed}/${ids.length} 款`);
+      };
+      const space = p.spaceId != null && String(p.spaceId).trim() !== '' ? { spaceId: Number(p.spaceId) } : { taskSpace: spaceFor(ctx.job) };
+      let consecutiveFailures = 0;
+      try {
+        for (let b = 0; b * batchSize < queue.length; b += 1) {
+          ctx.checkCancel();
+          const slice = queue.slice(b * batchSize, (b + 1) * batchSize);
+          const fresh = repo.detailState(slice, range);
+          const targets = slice.map((id) => ({ id, url: `${config.echotik.base}/products/${id}`, rank: ranks.get(id), complete: fresh.get(id)?.complete || [], reviewCount: fresh.get(id)?.reviewCount ?? null, touched: Boolean(fresh.get(id)?.touched) }))
+            .filter((t) => t.complete.length < 3);
+          const finalBatch = (b + 1) * batchSize >= queue.length;
+          if (!targets.length) continue;
+          let out;
+          try {
+            out = await ego.echotikDetail({ ...space, start: range.start, end: range.end, targets, stopPath, allowClaim: b === 0, finalBatch, consecutiveFailures, maxDays: d.maxDays }, {
+              itemTimeoutMs: d.itemTimeoutMs,
+              onItem: saveItem,
+              onLog: (event) => { if (event?.status) ctx.log(`Ego：${event.status}${event.issue ? ` ${String(event.issue).slice(0, 300)}` : ''}`, event.status === 'stopped' ? 'WARN' : 'INFO'); },
+            });
+          } catch (error) {
+            ctx.checkCancel();
+            rethrowBrowser(error);
+          }
+          consecutiveFailures = Number(out?.consecutiveFailures) || 0;
+          if (out?.stopped) { ctx.checkCancel(); ctx.log('看到停止标记，停在这一批'); break; }
+          if (!finalBatch) {
+            const rest = d.restMs * (0.8 + Math.random() * 0.4);
+            if (rest > 0) { ctx.log(`这一批 ${targets.length} 款采完，休息 ${Math.round(rest / 1000)} 秒`); await ctx.sleep(rest); }
+          }
+        }
+      } finally {
+        ctx.signal.removeEventListener('abort', onAbort);
+        rmSync(stopPath, { force: true });
+      }
+      const cov = repo.detailCoverage(ids, range);
+      let full = 0;
+      let partial = 0;
+      for (const id of ids) {
+        const statuses = DETAIL_DATASETS.map((k) => cov.get(id)?.[k]?.status || 'not_collected');
+        if (statuses.every((s) => s === 'complete')) full += 1;
+        else if (statuses.some((s) => s !== 'not_collected')) partial += 1;
+      }
+      return { summary: `${range.start} 至 ${range.end}：${full} 款三项齐全，${partial} 款待补，${ids.length - full - partial} 款未采`, full, partial, notCollected: ids.length - full - partial, range: { start: range.start, end: range.end } };
+    },
+  });
+
   runner.register('products.filter', {
     title: 'top1000 与动销筛选', lane: 'local',
     async run(ctx) {
       const project = repo.getProject(ctx.job.projectId);
       if (!project) throw new Error('项目不存在');
       const params = { window: 90, topN: 1000, minSales: 1, minSales30d: 1, ...project.params.filter, ...ctx.params.filter };
-      const ids = repo.projectCandidateIds(project.id);
-      const products = ids.map((id) => repo.getProduct(id)).filter(Boolean);
-      const { kept, dropped } = rankAndFilter(products, params);
+      const products = repo.projectCandidates(project.id).map((c) => { const p = repo.getProduct(c.id); return p && { ...p, listRank: c.listRank }; }).filter(Boolean);
+      const { kept, dropped, order } = rankAndFilter(products, params);
       repo.setProjectProducts(project.id, kept, dropped);
+      if (order === 'list') ctx.log(`按官方导出表的顺序排（${kept.filter((k) => k.listRank != null).length} 款带导出顺序）；导出表里没有近 ${params.window} 天销量的不因此筛掉`);
       const fallback = kept.filter((k) => k.fallback).length;
       if (fallback) ctx.log(`${fallback} 款没有近 ${params.window} 天销量，按近 30 天排序（Echotik 导出表只有 30 天/累计口径）`, 'WARN');
       repo.setStepState(project.id, 'echotik', { filter: params, kept: kept.length, dropped: dropped.length });
@@ -430,7 +518,11 @@ export function registerHandlers(runner, deps) {
         }
         const videos = Array.isArray(media?.videos?.data) ? media.videos.data : [];
         const pageImages = media?.page?.images || [];
-        if (media?.trend?.monthly && Object.keys(media.trend.monthly).length) repo.mergeProductEnrichment(product.id, { monthly: media.trend.monthly });
+        // 详情页已经逐日读过销量的，月销以页面为准，接口趋势不再覆盖
+        if (media?.trend?.monthly && Object.keys(media.trend.monthly).length) {
+          if (repo.hasDailySales(product.id)) ctx.log(`${sel.styleCode} 已有详情页逐日销量，接口趋势不覆盖月销`);
+          else repo.mergeProductEnrichment(product.id, { monthly: media.trend.monthly });
+        }
         if (media) repo.mergeProductEnrichment(product.id, { media: { videos: videos.length, images: pageImages.length, listedAt: media.page?.listedAt || '', collectedAt: new Date().toISOString() } });
         // 链接
         repo.addAsset({ selectionId: id, productId: product.id, kind: 'link', url: `https://shop.tiktok.com/view/product/${product.id}?region=US`, label: 'TikTok 商品页', source: 'tk' });

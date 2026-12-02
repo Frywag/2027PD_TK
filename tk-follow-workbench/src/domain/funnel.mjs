@@ -42,18 +42,28 @@ const daysSince = (iso, now) => {
   return Number.isFinite(t) ? Math.floor((now - t) / 86_400_000) : null;
 };
 
-/** 2–5 月销量：取月销数据里最近一年的这几个月。monthly = { 'YYYY-MM': n }。 */
+/**
+ * 2–5 月销量：取月销数据里最近一年的这几个月。monthly = { 'YYYY-MM': n }。
+ * 没有数据的月份按 0 计并列在 missing 里（例如详情页逐日销量从 3 月 1 日开始，就没有 2 月）；
+ * 缺第一个月时，“走高”改成拿有数据的第一个月和后面几个月比。
+ */
 export function springSales(monthly = {}, months = DEFAULT_PARAMS.springMonths) {
   const keys = Object.keys(monthly || {}).filter((k) => /^\d{4}-\d{2}$/.test(k)).sort();
   if (!keys.length) return null;
   const years = [...new Set(keys.filter((k) => months.includes(Number(k.slice(5)))).map((k) => k.slice(0, 4)))].sort();
   const year = years.at(-1);
   if (!year) return null;
-  const by = Object.fromEntries(months.map((m) => [m, Number(monthly[`${year}-${String(m).padStart(2, '0')}`]) || 0]));
+  const key = (m) => `${year}-${String(m).padStart(2, '0')}`;
+  const by = Object.fromEntries(months.map((m) => [m, Number(monthly[key(m)]) || 0]));
   const total = Object.values(by).reduce((a, b) => a + b, 0);
-  const later = months.slice(1).map((m) => by[m]);
-  const rising = later.length ? later.reduce((a, b) => a + b, 0) / later.length > by[months[0]] : false;
-  return { year, byMonth: by, total, rising };
+  const missing = months.filter((m) => monthly[key(m)] == null);
+  const present = months.filter((m) => !missing.includes(m));
+  const [first, ...rest] = missing.includes(months[0]) ? present : months;
+  const later = rest.map((m) => by[m]);
+  const rising = later.length ? later.reduce((a, b) => a + b, 0) / later.length > by[first] : false;
+  const out = { year, byMonth: by, total, rising };
+  if (missing.length) { out.missing = missing; out.firstMonth = first ?? null; }
+  return out;
 }
 
 function applyManual(round, auto, manual = {}) {
@@ -138,7 +148,8 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
     价差: { grade: gap == null ? '中' : grade3(gap, p.priceGapStrong, p.priceGap), detail: gap == null ? '缺品牌中位价或商品价' : `${brand.name || '品牌'} 中位 $${brand.medianPrice} ÷ $${price} = ${gap.toFixed(1)} 倍` },
     设计驱动: { grade: match.signature?.yes ? ((match.sub?.motif ?? 0) >= 0.9 || (match.sub?.texture ?? 0) >= 0.9 ? '强' : '中') : '弱', detail: match.signature?.yes ? `签名：${[...(match.signature.words || [])].join('/') || '图案/面料命中'}` : '没有可识别的签名元素' },
     品牌端验证: { grade: grade3((match.hits || []).length, 3, 2), detail: `命中品牌常用元素 ${(match.hits || []).length} 个：${(match.hits || []).join('、') || '无'}` },
-    能改更好: { grade: badShare == null ? '中' : badShare >= p.badShareMax ? '弱' : (reviews.painTags || []).length ? '强' : '中', detail: badShare == null ? '没有评论数据' : `差评占比 ${(badShare * 100).toFixed(0)}%${(reviews.painTags || []).length ? `，痛点 ${reviews.painTags.join('/')}（打样可改）` : ''}` },
+    // badExact=false：评论首页（低星优先，50 条）全是 1–2 星，差评数只是下限
+    能改更好: { grade: badShare == null ? '中' : badShare >= p.badShareMax ? '弱' : (reviews.painTags || []).length ? '强' : '中', detail: badShare == null ? '没有评论数据' : `差评占比 ${reviews.badExact === false ? '≥' : ''}${(badShare * 100).toFixed(0)}%${reviews.badExact === false ? '（评论首页 50 条全是 1–2 星，实际只会更多，这是下限）' : ''}${(reviews.painTags || []).length ? `，痛点 ${reviews.painTags.join('/')}（打样可改）` : ''}` },
   };
   const dupeGrades = R4.checks.map((c) => dupeChecks[c].grade);
   const dupeStrong = dupeGrades.filter((g) => g === '强').length;
@@ -152,7 +163,7 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
   const gmv30 = Number(product.gmv_30d) || 0;
   const gmvTotal = Number(product.gmv_total) || 0;
   const seasonCheck = spring
-    ? { grade: spring.total >= p.springMin && spring.rising ? '强' : spring.total > p.springWeak ? '中' : '弱', detail: `${spring.year} 年 2–5 月 ${spring.total} 件（${Object.values(spring.byMonth).join('/')}）${spring.rising ? '，3–5 月高于 2 月' : ''}` }
+    ? { grade: spring.total >= p.springMin && spring.rising ? '强' : spring.total > p.springWeak ? '中' : '弱', detail: `${spring.year} 年 2–5 月 ${spring.total} 件（${Object.values(spring.byMonth).join('/')}）${spring.rising ? (spring.missing?.includes(p.springMonths[0]) ? `，${spring.firstMonth} 月之后走高` : '，3–5 月高于 2 月') : ''}${spring.missing?.length ? `；缺 ${spring.missing.join('、')} 月数据（按 0 计）` : ''}` }
     : { grade: sales30 >= p.springMin ? '强' : sales30 > p.springWeak ? '中' : '弱', detail: `缺月销数据，按近 30 天 ${sales30} 件判断` };
   const newProduct = listedDays != null && listedDays <= p.newProductDays && gmv30 >= p.newProductGmv && gmvTotal && gmv30 / gmvTotal >= 0.5;
   const demandChecks = {

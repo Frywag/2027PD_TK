@@ -1,5 +1,8 @@
 // 业务表的读写（项目、品牌、商品、匹配、漏斗、打样名单、素材、生图）。
 import { newId, nowIso, parseJson, toJson } from './store.mjs';
+import { itemCoverage, metricInteger, DETAIL_DATASETS, REVIEW_PAGE_SIZE } from './providers/echotik-detail.mjs';
+import { parseNumber, parseDate } from './domain/products.mjs';
+import { reviewStats } from './domain/reviews.mjs';
 
 const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
 
@@ -23,8 +26,16 @@ export const parseProduct = (r) => r && ({
   rating: r.rating, reviews: r.reviews, commission: r.commission, listed_at: r.listed_at, cover_url: r.cover_url, images: parseJson(r.images_json, []),
   url: r.url, region: r.region, seller_type: r.seller_type, tags: parseJson(r.tags_json, {}), tagSource: r.tag_source, taggedAt: r.tagged_at,
   grid: parseJson(r.grid_json, {}), monthly: parseJson(r.monthly_json, {}), reviewStats: parseJson(r.reviews_json, {}), media: parseJson(r.media_json, {}),
-  source: r.source, collectedAt: r.collected_at, updatedAt: r.updated_at,
+  detail: parseJson(r.detail_json, {}), source: r.source, collectedAt: r.collected_at, updatedAt: r.updated_at,
 });
+const parseCoverage = (r) => r && ({
+  productId: r.product_id, dataset: r.dataset, dateStart: r.date_start, dateEnd: r.date_end, status: r.status, expected: r.expected,
+  collected: r.collected, lastError: r.last_error || '', sortEvidence: r.sort_evidence || '', checkedAt: r.checked_at,
+});
+// 概览里随区间变化的指标：每次都覆盖；其余（价格区间、运费、佣金……）有新值才覆盖（工具包 product_details 的 coalesce 规则）
+const PERIOD_FIELDS = ['date', 'sales', 'gmv', 'creators', 'videos', 'lives'];
+const BLOCKED_AUTH = ['ECHOTIK_LOGIN_REQUIRED', 'ECHOTIK_CAPTCHA'];
+const countOf = (s) => metricInteger(s) ?? parseNumber(s);
 export const parseSelection = (r) => r && ({
   id: r.id, projectId: r.project_id, productId: r.product_id, brandId: r.brand_id, status: r.status, styleCode: r.style_code,
   pricing: parseJson(r.pricing_json, {}), competitors: parseJson(r.competitors_json, {}), copy: parseJson(r.copy_json, {}), fusion: parseJson(r.fusion_json, {}),
@@ -167,11 +178,13 @@ export function createRepo(store) {
     // ---------- 项目里的商品（top1000） ----------
     setProjectProducts(projectId, kept, dropped = []) {
       store.transaction(() => {
+        // 官方导出表的顺序（list_rank）重新筛选时要留着
+        const listRanks = new Map(db.prepare('SELECT product_id, list_rank FROM project_products WHERE project_id=? AND list_rank IS NOT NULL').all(projectId).map((r) => [r.product_id, r.list_rank]));
         db.prepare('DELETE FROM project_products WHERE project_id=?').run(projectId);
-        const ins = db.prepare('INSERT INTO project_products(project_id,product_id,rank,included,filter_reason,added_at) VALUES(?,?,?,?,?,?)');
+        const ins = db.prepare('INSERT INTO project_products(project_id,product_id,rank,included,filter_reason,added_at,list_rank) VALUES(?,?,?,?,?,?,?)');
         const t = nowIso();
-        for (const k of kept) ins.run(projectId, k.product.id, k.rank, 1, k.fallback ? '缺近 90 天销量，按近 30 天排' : '', t);
-        for (const d of dropped) ins.run(projectId, d.product.id, null, 0, d.reason, t);
+        for (const k of kept) ins.run(projectId, k.product.id, k.rank, 1, k.fallback ? '缺近 90 天销量，按近 30 天排' : '', t, listRanks.get(k.product.id) ?? null);
+        for (const d of dropped) ins.run(projectId, d.product.id, null, 0, d.reason, t, listRanks.get(d.product.id) ?? null);
       });
       touch('project', { id: projectId, projectId });
     },
@@ -184,15 +197,166 @@ export function createRepo(store) {
     },
     projectCandidateIds: (projectId) => db.prepare('SELECT product_id FROM project_products WHERE project_id=?').all(projectId).map((r) => r.product_id),
     listProjectProducts(projectId, { included = true, limit = 5000, offset = 0 } = {}) {
-      return db.prepare(`SELECT p.*, pp.rank pp_rank, pp.included pp_included, pp.filter_reason pp_reason FROM project_products pp JOIN tk_products p ON p.id=pp.product_id
-        WHERE pp.project_id=? ${included === null ? '' : 'AND pp.included=?'} ORDER BY pp.rank IS NULL, pp.rank LIMIT ? OFFSET ?`)
+      return db.prepare(`SELECT p.*, pp.rank pp_rank, pp.included pp_included, pp.filter_reason pp_reason, pp.list_rank pp_list_rank FROM project_products pp JOIN tk_products p ON p.id=pp.product_id
+        WHERE pp.project_id=? ${included === null ? '' : 'AND pp.included=?'} ORDER BY pp.rank IS NULL, pp.rank, pp.list_rank IS NULL, pp.list_rank LIMIT ? OFFSET ?`)
         .all(...[projectId, ...(included === null ? [] : [included ? 1 : 0]), limit, offset])
-        .map((r) => ({ ...parseProduct(r), rank: r.pp_rank, included: Boolean(r.pp_included), filterReason: r.pp_reason }));
+        .map((r) => ({ ...parseProduct(r), rank: r.pp_rank, listRank: r.pp_list_rank, included: Boolean(r.pp_included), filterReason: r.pp_reason }));
+    },
+    /** 候选商品和它们在官方导出表里的顺序（没有就是 null）。 */
+    projectCandidates: (projectId) => db.prepare('SELECT product_id, list_rank FROM project_products WHERE project_id=?').all(projectId).map((r) => ({ id: r.product_id, listRank: r.list_rank })),
+    /** 导入官方导出表：记下文件顺序（同一项目里上一份导出表的顺序清掉，以新表为准）。 */
+    setCandidateListRanks(projectId, entries = []) {
+      const t = nowIso();
+      const up = db.prepare("INSERT INTO project_products(project_id,product_id,rank,included,filter_reason,added_at,list_rank) VALUES(?,?,NULL,0,'待筛选',?,?) ON CONFLICT(project_id,product_id) DO UPDATE SET list_rank=excluded.list_rank");
+      store.transaction(() => {
+        db.prepare('UPDATE project_products SET list_rank=NULL WHERE project_id=?').run(projectId);
+        for (const [id, rank] of entries) up.run(projectId, id, t, rank);
+      });
+      touch('project', { id: projectId, projectId });
     },
     countProjectProducts(projectId) {
       const r = db.prepare("SELECT SUM(included) kept, SUM(1-included) dropped, SUM(CASE WHEN included=1 AND p.tagged_at<>'' THEN 1 ELSE 0 END) tagged, SUM(CASE WHEN included=1 AND p.grid_json<>'{}' THEN 1 ELSE 0 END) gridded FROM project_products pp JOIN tk_products p ON p.id=pp.product_id WHERE pp.project_id=?").get(projectId);
       return { kept: r.kept || 0, dropped: r.dropped || 0, tagged: r.tagged || 0, gridded: r.gridded || 0 };
     },
+
+    // ---------- Echotik 详情页 UI 采集（区间概览 / 每日销量 / 评论首页 / 覆盖状态） ----------
+    // 覆盖状态的规则和工具包 save() 一样：概览读到就 complete；每日销量读满区间每一天、且合计与概览销量对得上才 complete；
+    // 评论首页要有排序证据才 complete。已经 complete 的记录不会被改回 partial。评论不分区间（date_start = date_end = ''）。
+
+    /** 每款在 [start,end] 里已经 complete 的数据集、以前有没有打开过详情（touched）、上次概览里的评论数。 */
+    detailState(ids = [], { start, end }) {
+      const cov = db.prepare(`SELECT dataset, status FROM tk_coverage WHERE product_id=? AND ((dataset IN ('detail_overview','daily_sales') AND date_start=? AND date_end=?) OR (dataset='reviews' AND date_start='' AND date_end=''))`);
+      const touched = db.prepare("SELECT 1 FROM tk_coverage WHERE product_id=? AND dataset='detail_overview' LIMIT 1");
+      const det = db.prepare('SELECT overview_json FROM tk_detail WHERE product_id=? AND date_start=? AND date_end=?');
+      const out = new Map();
+      for (const id of ids) {
+        const rows = cov.all(id, start, end);
+        const overview = parseJson(det.get(id, start, end)?.overview_json, null);
+        out.set(id, {
+          complete: rows.filter((r) => r.status === 'complete').map((r) => r.dataset),
+          statuses: Object.fromEntries(rows.map((r) => [r.dataset, r.status])),
+          touched: Boolean(touched.get(id)),
+          reviewCount: overview?.reviewCount ?? null,
+        });
+      }
+      return out;
+    },
+
+    /** 一款的采集结果（Ego 脚本的 __EGO_ITEM__ 行）一个事务落库，顺带更新 tk_products 上的月销、评论统计和详情摘要。 */
+    saveDetailItem(item = {}, { start, end, days }) {
+      const id = String(item.id || '');
+      if (!id) throw new Error('采集结果缺商品 ID');
+      const expectedDays = Array.isArray(days) ? days.length : Number(days) || 0;
+      const at = nowIso();
+      const blockedAuth = BLOCKED_AUTH.includes(item.blocked);
+      const out = { id, rank: item.rank ?? null, statuses: {}, blocked: item.blocked || '', dailyDays: item.daily ? item.daily.length : null, reviewRows: item.reviews ? (item.reviews.rows || []).length : null };
+      const upsert = db.prepare(`INSERT INTO tk_coverage(product_id,dataset,date_start,date_end,status,expected,collected,last_error,sort_evidence,checked_at) VALUES(?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(product_id,dataset,date_start,date_end) DO UPDATE SET status=excluded.status, expected=excluded.expected, collected=excluded.collected,
+        last_error=excluded.last_error, sort_evidence=excluded.sort_evidence, checked_at=excluded.checked_at
+        WHERE excluded.status='complete' OR tk_coverage.status<>'complete'`);
+      const blocked = db.prepare(`INSERT OR IGNORE INTO tk_coverage(product_id,dataset,date_start,date_end,status,expected,collected,last_error,checked_at) VALUES(?,?,?,?,'blocked_auth',?,0,?,?)`);
+      const range = (dataset) => (dataset === 'reviews' ? ['', ''] : [start, end]);
+      const markBlocked = (dataset, expected) => blocked.run(id, dataset, ...range(dataset), expected, `采集时遇到登录/验证（${item.blocked}）`, at);
+      const plan = itemCoverage(item, { days: expectedDays });
+      const expectedOf = { detail_overview: 1, daily_sales: expectedDays, reviews: REVIEW_PAGE_SIZE };
+      store.transaction(() => {
+        if (item.overview) {
+          const prev = parseJson(db.prepare('SELECT overview_json FROM tk_detail WHERE product_id=? AND date_start=? AND date_end=?').get(id, start, end)?.overview_json, {});
+          const merged = { ...prev };
+          for (const k of PERIOD_FIELDS) merged[k] = item.overview[k] ?? null;
+          for (const [k, v] of Object.entries(item.overview)) if (!PERIOD_FIELDS.includes(k) && v != null) merged[k] = v;
+          db.prepare('INSERT INTO tk_detail(product_id,date_start,date_end,overview_json,captured_at) VALUES(?,?,?,?,?) ON CONFLICT(product_id,date_start,date_end) DO UPDATE SET overview_json=excluded.overview_json, captured_at=excluded.captured_at')
+            .run(id, start, end, toJson(merged), at);
+        }
+        if (Array.isArray(item.daily)) {
+          db.prepare('DELETE FROM tk_daily_sales WHERE product_id=? AND sales_date BETWEEN ? AND ?').run(id, start, end);
+          const write = db.prepare('INSERT INTO tk_daily_sales(product_id,sales_date,units,captured_at) VALUES(?,?,?,?) ON CONFLICT(product_id,sales_date) DO UPDATE SET units=excluded.units, captured_at=excluded.captured_at');
+          for (const r of item.daily) write.run(id, r.date, r.units, at);
+          out.dailySum = plan.daily_sales?.sum ?? null;
+        }
+        if (item.reviews) {
+          // 评论首页每次完整采到都整页替换（工具包删掉旧的 ui50-low 行再写）
+          db.prepare('DELETE FROM tk_reviews WHERE product_id=?').run(id);
+          const insert = db.prepare('INSERT INTO tk_reviews(product_id,position,rating,sku,review_time,text,media_json,sort_evidence,captured_at) VALUES(?,?,?,?,?,?,?,?,?)');
+          (item.reviews.rows || []).forEach((r, i) => insert.run(id, r.position ?? i + 1, r.rating ?? null, r.sku ?? null, r.time ?? null, r.text ?? null, toJson(r.media || []), item.reviews.sortEvidence || null, at));
+        }
+        for (const dataset of DETAIL_DATASETS) {
+          const c = plan[dataset];
+          if (c) upsert.run(id, dataset, ...range(dataset), c.status, c.expected, c.collected, c.error, c.sortEvidence ?? null, at);
+          else if (blockedAuth) markBlocked(dataset, expectedOf[dataset]);
+        }
+        repo.refreshDetailEnrichment(id, { start, end });
+      });
+      for (const [dataset, row] of Object.entries(repo.detailCoverage([id], { start, end }).get(id) || {})) out.statuses[dataset] = row?.status || 'not_collected';
+      touch('product', { id });
+      return out;
+    },
+
+    /** 从详情表重算 tk_products 上派生的字段：monthly（逐日合计成月）、reviewStats、detail 摘要、缺上架时间时补预估上架时间。 */
+    refreshDetailEnrichment(id, { start, end } = {}) {
+      const p = repo.getProduct(id);
+      if (!p) return null;
+      const patch = {};
+      const daily = db.prepare('SELECT sales_date, units FROM tk_daily_sales WHERE product_id=? ORDER BY sales_date').all(id);
+      if (daily.length) {
+        const monthly = {};
+        for (const r of daily) { const m = r.sales_date.slice(0, 7); monthly[m] = (monthly[m] || 0) + (Number(r.units) || 0); }
+        patch.monthly = monthly;
+      }
+      const row = (start && end ? db.prepare('SELECT * FROM tk_detail WHERE product_id=? AND date_start=? AND date_end=?').get(id, start, end) : null)
+        || db.prepare('SELECT * FROM tk_detail WHERE product_id=? ORDER BY captured_at DESC LIMIT 1').get(id);
+      const overview = row ? parseJson(row.overview_json, {}) : null;
+      const reviewCov = db.prepare("SELECT status, sort_evidence, checked_at FROM tk_coverage WHERE product_id=? AND dataset='reviews' AND date_start='' AND date_end=''").get(id);
+      if (reviewCov?.status === 'complete') {
+        const rows = db.prepare('SELECT rating, text, sku FROM tk_reviews WHERE product_id=? ORDER BY position').all(id);
+        const total = parseNumber(overview?.reviewCount) ?? p.reviews ?? null;
+        patch.reviews = { ...reviewStats(rows, { total, pageSize: REVIEW_PAGE_SIZE, capturedAt: reviewCov.checked_at }), sortEvidence: reviewCov.sort_evidence || '' };
+      }
+      repo.mergeProductEnrichment(id, patch);
+      if (overview) {
+        const dailyIn = daily.filter((d) => d.sales_date >= row.date_start && d.sales_date <= row.date_end);
+        const dailyCov = db.prepare("SELECT status FROM tk_coverage WHERE product_id=? AND dataset='daily_sales' AND date_start=? AND date_end=?").get(id, row.date_start, row.date_end);
+        const detail = {
+          range: { start: row.date_start, end: row.date_end },
+          periodSales: parseNumber(overview.sales), periodSalesDisplay: overview.sales ?? null,
+          periodGmv: parseNumber(String(overview.gmv || '').split('；')[0]), periodGmvDisplay: overview.gmv ?? null,
+          newCreators: countOf(overview.creators), newVideos: countOf(overview.videos), newLives: countOf(overview.lives),
+          priceRange: overview.price ?? null, commission: overview.commission ?? null, promotion: overview.promotion ?? null,
+          shipping: overview.shipping ?? null, reviewCount: parseNumber(overview.reviewCount), listedAtDisplay: overview.age ?? null,
+          dailyDays: dailyIn.length, dailyComplete: dailyCov?.status === 'complete', capturedAt: row.captured_at,
+        };
+        db.prepare('UPDATE tk_products SET detail_json=? WHERE id=?').run(toJson(detail), id);
+        const listed = !p.listed_at && overview.age ? parseDate(overview.age) : '';
+        if (listed) db.prepare('UPDATE tk_products SET listed_at=? WHERE id=?').run(listed, id);
+      }
+      return repo.getProduct(id);
+    },
+
+    /** id → { detail_overview, daily_sales, reviews }，每项是覆盖记录或 null（没采过）。 */
+    detailCoverage(ids = [], { start, end }) {
+      const wanted = new Set(ids.map(String));
+      const out = new Map([...wanted].map((id) => [id, Object.fromEntries(DETAIL_DATASETS.map((d) => [d, null]))]));
+      const rows = db.prepare(`SELECT * FROM tk_coverage WHERE (dataset IN ('detail_overview','daily_sales') AND date_start=? AND date_end=?) OR (dataset='reviews' AND date_start='' AND date_end='')`).all(start, end);
+      for (const r of rows) if (wanted.has(r.product_id)) out.get(r.product_id)[r.dataset] = parseCoverage(r);
+      return out;
+    },
+    /** 有没有页面逐日销量（有的话 assets.collect 的接口趋势不再覆盖月销）。 */
+    hasDailySales: (id) => Boolean(db.prepare('SELECT 1 FROM tk_daily_sales WHERE product_id=? LIMIT 1').get(id)),
+    listDetailRanges: (id) => db.prepare('SELECT date_start, date_end, captured_at FROM tk_detail WHERE product_id=? ORDER BY captured_at DESC').all(id).map((r) => ({ start: r.date_start, end: r.date_end, capturedAt: r.captured_at })),
+    getDetailOverview(id, { start, end }) {
+      const r = db.prepare('SELECT * FROM tk_detail WHERE product_id=? AND date_start=? AND date_end=?').get(id, start, end);
+      return r ? { ...parseJson(r.overview_json, {}), capturedAt: r.captured_at } : null;
+    },
+    listDailySales(id, { start = '', end = '' } = {}) {
+      const rows = start && end
+        ? db.prepare('SELECT sales_date, units, captured_at FROM tk_daily_sales WHERE product_id=? AND sales_date BETWEEN ? AND ? ORDER BY sales_date').all(id, start, end)
+        : db.prepare('SELECT sales_date, units, captured_at FROM tk_daily_sales WHERE product_id=? ORDER BY sales_date').all(id);
+      return rows.map((r) => ({ date: r.sales_date, units: r.units, capturedAt: r.captured_at }));
+    },
+    listReviews: (id) => db.prepare('SELECT * FROM tk_reviews WHERE product_id=? ORDER BY position').all(id)
+      .map((r) => ({ position: r.position, rating: r.rating, sku: r.sku, time: r.review_time, text: r.text, media: parseJson(r.media_json, []), sortEvidence: r.sort_evidence || '', capturedAt: r.captured_at })),
+    listCoverage: (id) => db.prepare('SELECT * FROM tk_coverage WHERE product_id=? ORDER BY dataset, date_start').all(id).map(parseCoverage),
+
 
     // ---------- 匹配 ----------
     saveMatches(projectId, brandId, rows) {

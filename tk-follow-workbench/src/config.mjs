@@ -45,6 +45,14 @@ export function loadConfig(env = process.env) {
       // 每查完这么多页整体休息一下（按账号算，不按窗口算）
       pagesPerRest: num(env.ECHOTIK_PAGES_PER_REST, 20),
       restMs: num(env.ECHOTIK_REST_MS, 60_000),
+      // 详情页 UI 采集（echotik.detail）：每批几款（一批一个 ego-browser 进程）、批间休息（±20% 抖动）、
+      // 每款超时、区间最长天数（工具包核验过 183 天）
+      detail: {
+        batch: Math.max(1, num(env.ECHOTIK_DETAIL_BATCH, 10)),
+        restMs: Math.max(0, num(env.ECHOTIK_DETAIL_REST_MS, 20_000)),
+        itemTimeoutMs: Math.max(30_000, num(env.ECHOTIK_DETAIL_ITEM_TIMEOUT_MS, 90_000)),
+        maxDays: Math.max(1, num(env.ECHOTIK_DETAIL_MAX_DAYS, 183)),
+      },
     },
     python: {
       bin: env.PYTHON_BIN || 'python3',
@@ -97,7 +105,7 @@ export function publicConfig(config) {
     },
     llm: { configured: Boolean(config.llm.apiKey && config.llm.model), model: config.llm.model, visionConfigured: Boolean(config.llm.apiKey && config.llm.visionModel), visionModel: config.llm.visionModel },
     ego: { command: config.ego.command, appName: config.ego.appName, disabled: config.ego.disabled },
-    echotik: { base: config.echotik.base, region: config.echotik.region },
+    echotik: { base: config.echotik.base, region: config.echotik.region, detail: { batch: config.echotik.detail.batch, restMs: config.echotik.detail.restMs, maxDays: config.echotik.detail.maxDays } },
     python: { bin: config.python.bin, skillsDir: config.python.skillsDir },
     fx: config.fx,
     dingtalk: Boolean(config.dingtalkWebhook),

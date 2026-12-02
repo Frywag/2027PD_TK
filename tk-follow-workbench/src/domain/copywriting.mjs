@@ -13,6 +13,34 @@ export const FORBIDDEN_RULES = [
 
 export const OPS_PACK_ITEMS = ['款号', '子类目', '参考图+来源', '目标人群', '价格带', '季节', '预设标签', '好属性命中', '选品来源', '高清图', '卖点', '尺码'];
 
+/**
+ * 档案「七 TK 评论」的自动草稿：来自 Echotik 详情页采到的评论首页（低星优先，每页 50 条）。
+ * 只填空白项，人工写过的不动；没有采到评论时返回 null。
+ */
+export function reviewsFromStats(stats = {}) {
+  if (!stats || stats.source !== 'echotik-ui') return null;
+  const counts = stats.painCounts || {};
+  const tags = stats.painTags || [];
+  const date = String(stats.capturedAt || '').slice(0, 10);
+  const bad = `${stats.bad ?? 0}${stats.badExact === false ? '+' : ''}`;
+  return {
+    评论口径: `Echotik 评论列表首页（低星优先，每页 50 条）实采 ${stats.sampleSize ?? 0} 条${stats.total != null ? `；详情页评论总数 ${stats.total}` : ''}；其中 1–2 星 ${bad} 条${stats.badExact === false ? '（首页全是低星，实际更多）' : ''}${date ? `；采集于 ${date}` : ''}`,
+    好评共性: '',
+    小毛病: tags.length ? tags.map((t) => `${t} ${counts[t] || 0} 条`).join('、') : (stats.bad ? '低星评论没有命中常见痛点词，需要人工看原文' : '首页没有 1–2 星评论'),
+    complaints: tags.map((t) => ({ 差评问题: t, 条数: counts[t] || 0, 打版方向: '' })),
+    低星原文: (stats.lowStarSamples || []).slice(0, 5),
+  };
+}
+
+const blank = (v) => v == null || (typeof v === 'string' && !v.trim()) || (Array.isArray(v) && !v.length);
+function fillReviews(existing, auto) {
+  if (!auto) return existing || { 评论口径: '', 好评共性: '', 小毛病: '', complaints: [] };
+  if (!existing) return auto;
+  const out = { ...existing };
+  for (const [k, v] of Object.entries(auto)) if (blank(out[k])) out[k] = v;
+  return out;
+}
+
 const fmtMoney = (n) => (n == null || n === '' ? '' : `$${Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 })}`);
 const fmtNum = (n) => (n == null || n === '' ? '' : Number(n).toLocaleString('en-US'));
 
@@ -58,7 +86,7 @@ export function buildDossier({ selection = {}, product = {}, tags = {}, grid = {
     version: 1,
     auto,
     // 人工填写/大模型生成的部分；已有内容不覆盖
-    reviews: existing.reviews || { 评论口径: '', 好评共性: '', 小毛病: '', complaints: [] },
+    reviews: fillReviews(existing.reviews, reviewsFromStats(product.reviewStats)),
     sellingPoints: existing.sellingPoints || { positioning: { cn: '', en: '' }, evidence: [], priorities: [], mainImages: [], detailModules: [], forbidden: [...FORBIDDEN_RULES] },
     sizeChart: existing.sizeChart || [],
     opsPack: existing.opsPack || OPS_PACK_ITEMS.map((name, i) => ({ 序号: i + 1, 名称: name, 详细: opsDefaults[name] || '', 备注: '' })),
@@ -143,6 +171,7 @@ export function dossierXlsx(dossier, { title = '产品档案' } = {}) {
     ...section('五 官网对照', a.brandRef), ...section('六 定价', a.pricing),
     ['七 TK评论', ''], ['评论口径', r.评论口径 || ''], ['好评共性', r.好评共性 || ''], ['小毛病', r.小毛病 || ''],
     ...(r.complaints || []).map((c) => [`差评：${c.差评问题 || c.问题 || ''}`, `${c.条数 || ''} 条；打版方向：${c.打版方向 || ''}`]),
+    ...(r.低星原文 || []).map((t, i) => [`低星原文 ${i + 1}`, t]),
     ...section('八 方法论预筛', a.methodology),
   ];
   const sp = dossier.sellingPoints || {};

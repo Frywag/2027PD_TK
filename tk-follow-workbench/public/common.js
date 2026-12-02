@@ -45,7 +45,7 @@
   let toastTimer = null;
   TK.toast = function toast(message, { error = false } = {}) {
     let el = document.getElementById('tkToast');
-    if (!el) { el = TK.h('div.toast#tkToast'); document.body.append(el); el.addEventListener('mouseenter', () => clearTimeout(toastTimer)); el.addEventListener('mouseleave', () => { toastTimer = setTimeout(() => el.classList.remove('show'), 2500); }); }
+    if (!el) { el = TK.h('div.toast#tkToast', { role: 'status', 'aria-live': 'polite' }); document.body.append(el); el.addEventListener('mouseenter', () => clearTimeout(toastTimer)); el.addEventListener('mouseleave', () => { toastTimer = setTimeout(() => el.classList.remove('show'), 2500); }); }
     el.textContent = String(message);
     el.classList.toggle('error', Boolean(error));
     el.classList.add('show');
@@ -138,7 +138,7 @@
 
   TK.modal = function modal(title, body, { width } = {}) {
     const close = () => back.remove();
-    const box = TK.h('div.modal', { style: width ? { width } : null }, TK.h('header', TK.h('h2', title), TK.h('button.btn.small', { onclick: close }, '关闭')), body);
+    const box = TK.h('div.modal', { style: width ? { width } : null, role: 'dialog', 'aria-modal': 'true', 'aria-label': typeof title === 'string' ? title : null }, TK.h('header', TK.h('h2', title), TK.h('button.btn.small', { onclick: close }, '关闭')), body);
     const back = TK.h('div.modal-back', { onclick: (e) => { if (e.target === back) close(); } }, box);
     document.body.append(back);
     document.addEventListener('keydown', function esc(e) { if (e.key === 'Escape') { close(); document.removeEventListener('keydown', esc); } });
@@ -181,7 +181,7 @@
     return blob ? new File([blob], file.name.replace(/\.\w+$/, '.jpg'), { type: 'image/jpeg' }) : file;
   };
 
-  TK.imgFallback = (img) => { img.onerror = null; img.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="80"><rect width="60" height="80" fill="%23ddd"/><text x="30" y="44" font-size="10" text-anchor="middle" fill="%23888">无图</text></svg>'; };
+  TK.imgFallback = (img) => { img.onerror = null; img.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="80"><rect width="60" height="80" fill="%238e8e93" fill-opacity=".14"/><text x="30" y="44" font-size="10" font-family="-apple-system,PingFang SC,sans-serif" text-anchor="middle" fill="%238e8e93">无图</text></svg>'; };
   TK.img = (src, cls = 'thumb') => TK.h(`img.${cls}`, { src: src || '', loading: 'lazy', referrerpolicy: 'no-referrer', onerror: (e) => TK.imgFallback(e.target) });
 
   window.TK = TK;

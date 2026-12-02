@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { statfsSync, existsSync, mkdirSync, appendFileSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { pythonVersion } from '../providers/python-runner.mjs';
+import { egoApiSupport } from '../providers/ego-adapter.mjs';
 import { SERVICE_NAME } from '../config.mjs';
 
 const run = (command, args, timeoutMs = 15_000) => new Promise((resolve) => {
@@ -34,7 +35,8 @@ export function maskSecrets(text = '') {
 
 export function createMonitor({ ego, store, config, llm, seedream, jobs, platform = process.platform, exec = run }) {
   const startedAt = Date.now();
-  const health = { ok: null, checkedAt: '', lastOkAt: '', error: '', failures: 0, lastLaunchAt: 0, launches: 0 };
+  // api：上次 status 动作报回的 Ego 接口情况（2.0 的 taskSpace / task.page… 有没有；详情页采集要 detailReady）
+  const health = { ok: null, checkedAt: '', lastOkAt: '', error: '', failures: 0, lastLaunchAt: 0, launches: 0, api: null };
   const python = { version: '', checkedAt: '' };
   let timer = null;
   let checking = null;
@@ -57,7 +59,11 @@ export function createMonitor({ ego, store, config, llm, seedream, jobs, platfor
     checking = (async () => {
       try {
         if (!force && health.ok && Date.now() - Date.parse(health.lastOkAt || 0) < 90_000) return health;
-        try { await ego.status({ taskSpace: `${config.ego.spacePrefix}-health` }); noteOk(); } catch (error) {
+        try {
+          const out = await ego.status({ taskSpace: `${config.ego.spacePrefix}-health` });
+          noteOk();
+          if (out && typeof out === 'object') health.api = { ...egoApiSupport(out), checkedAt: new Date().toISOString() };
+        } catch (error) {
           noteFailure(error.message);
           if (config.ego.autoLaunch && platform === 'darwin' && health.failures >= 2 && Date.now() - health.lastLaunchAt > 5 * 60_000) await launchEgo();
         }
@@ -70,6 +76,7 @@ export function createMonitor({ ego, store, config, llm, seedream, jobs, platfor
   function anomalies() {
     const list = [];
     if (health.ok === false) list.push({ type: 'ego', level: 'ERROR', message: `Ego Lite 没有响应：${health.error}` });
+    if (health.ok && health.api && !health.api.detailReady) list.push({ type: 'ego-api', level: 'WARN', message: `这台 Mac 上的 Ego Lite 没有 2.0 接口（缺 ${health.api.missing.join('、') || 'taskSpace / task.page'}），Echotik 详情页采集用不了，请升级 Ego Lite` });
     for (const job of store.listJobs({ status: 'blocked', limit: 20 })) list.push({ type: 'job-blocked', level: 'WARN', message: `${job.title}：${job.message}`, jobId: job.id, projectId: job.projectId });
     const since = new Date(Date.now() - 24 * 3600_000).toISOString();
     const failed = store.listJobs({ status: 'failed', limit: 50 }).filter((j) => j.finishedAt > since);

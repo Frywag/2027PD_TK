@@ -4,6 +4,7 @@
 // 后台任务不抢人正在用的窗口。动作本身换成了 Echotik 的榜单、以图搜款、素材、销量趋势。
 import { spawn } from 'node:child_process';
 import { echotikKitFactory, echotikGate, compactEchotikProduct, echotikApiState, readEchotikTable, monthlyFromDaily, triggerPageRequest, fetchProductPage } from './echotik-page.mjs';
+import { buildDetailScript, ITEM_MARKER, LOG_MARKER } from './echotik-detail.mjs';
 
 export const RESULT_MARKER = '__EGO_RESULT__';
 const KIT_VERSION = 3;
@@ -34,7 +35,10 @@ export function createKeyedLock() {
 const ERROR_TEXT = [
   [/EGO_PROFILE_MISMATCH/, 'EGO_PROFILE_MISMATCH：这个窗口不在你账号绑定的 Ego 浏览器配置里，已停下。请到「账号」页核对 Ego 浏览器配置。'],
   [/EGO_PROFILE_UNSUPPORTED/, 'EGO_PROFILE_UNSUPPORTED：这版 Ego Lite 不能按浏览器配置建窗口。请升级 Ego Lite，或在「账号」页把 Ego 配置留空。'],
-  [/USER_CONTROL/, 'USER_CONTROL：这个 Ego 窗口正由人在操作，后台任务先跳过，稍后再试。'],
+  [/USER_CONTROL/, 'USER_CONTROL：这个 Ego 窗口正由人在操作，后台任务已停下，不会去抢窗口。人用完后点「继续」再接着跑。'],
+  [/EGO_API_UNSUPPORTED/, 'EGO_API_UNSUPPORTED：这台 Mac 上的 Ego Lite 没有 2.0 接口（taskSpace / task.page），请升级 Ego Lite'],
+  [/EGO_SPACE_NOT_FOUND/, 'EGO_SPACE_NOT_FOUND：Ego Lite 里没有开着这个编号的任务空间。请在 Ego Lite 里打开它（或不填空间编号，用自己的采集窗口），然后点「继续」。'],
+  [/ECHOTIK_PAGE_CHANGED/, 'ECHOTIK_PAGE_CHANGED：详情页的页面结构和采集脚本对不上（日历、趋势图、评论表，或连续 3 款没采到），已停下并把窗口交还。请在 Ego Lite 里看一眼这款商品的详情页是否正常显示，确认后点「继续」。'],
   [/ECHOTIK_LOGIN_REQUIRED/, 'ECHOTIK_LOGIN_REQUIRED：Echotik 没有登录。请在主机的 Ego Lite 里打开 echotik.live 登录（一个账号只能在一处登录），然后点「继续」。'],
   [/ECHOTIK_CAPTCHA/, 'ECHOTIK_CAPTCHA：Echotik 弹出了验证。请在主机的 Ego Lite 里手动处理，然后点「继续」。系统不会自动拖滑块。'],
   [/ECHOTIK_QUOTA/, 'ECHOTIK_QUOTA：Echotik 今天的访问量已用完，明天再继续。'],
@@ -43,15 +47,24 @@ const ERROR_TEXT = [
   [/ENOENT|not found|command not found/i, '找不到 ego-browser 命令。请确认 Mac 主机上装了 Ego Lite 并启用了命令行工具；后台服务的 PATH 由安装脚本写入。'],
 ];
 
+// 这些错误码后面跟着工具包的原始报错，保留下来给人看（例如 Not confirmed on page: chart refreshed for selected range）
+const KEEP_DETAIL = /\b(ECHOTIK_PAGE_CHANGED|EGO_SPACE_NOT_FOUND|EGO_API_UNSUPPORTED)\b[：:]?\s*(?:Error:\s*)?([^\n]{0,300})/;
+
 export function friendlyEgoError(raw) {
   const text = String(raw || '').replace(/\s+/g, ' ').trim();
-  for (const [pattern, message] of ERROR_TEXT) if (pattern.test(text)) return message + (/（[^）]*）/.test(text) && /PROFILE/.test(text) ? text.match(/（[^）]*）/)[0] : '');
+  for (const [pattern, message] of ERROR_TEXT) {
+    if (!pattern.test(text)) continue;
+    if (/（[^）]*）/.test(text) && /PROFILE/.test(text)) return message + text.match(/（[^）]*）/)[0];
+    const detail = KEEP_DETAIL.exec(String(raw || ''));
+    if (detail && pattern.source.includes(detail[1]) && detail[2].trim()) return `${message}原始信息：${detail[2].trim().slice(0, 300)}`;
+    return message;
+  }
   return text.slice(0, 600) || 'ego-browser 出错';
 }
 
 /** 错误码（给任务决定是停下等人、稍后重试还是直接失败）。 */
 export function egoErrorCode(message = '') {
-  const m = String(message).match(/\b(EGO_PROFILE_MISMATCH|EGO_PROFILE_UNSUPPORTED|USER_CONTROL|ECHOTIK_LOGIN_REQUIRED|ECHOTIK_CAPTCHA|ECHOTIK_QUOTA|ECHOTIK_RATE_LIMITED|ECHOTIK_HEADERS_NOT_CAPTURED)\b/);
+  const m = String(message).match(/\b(EGO_PROFILE_MISMATCH|EGO_PROFILE_UNSUPPORTED|USER_CONTROL|ECHOTIK_LOGIN_REQUIRED|ECHOTIK_CAPTCHA|ECHOTIK_QUOTA|ECHOTIK_RATE_LIMITED|ECHOTIK_HEADERS_NOT_CAPTURED|ECHOTIK_PAGE_CHANGED|EGO_API_UNSUPPORTED|EGO_SPACE_NOT_FOUND)\b/);
   if (m) return m[1];
   if (/找不到 ego-browser/.test(message)) return 'EGO_MISSING';
   if (/超时/.test(message)) return 'EGO_TIMEOUT';
@@ -156,11 +169,41 @@ async function ensureHeaders() {
 `;
 }
 
+// Ego 2.0 对象接口（详情页采集要用）：全局 taskSpace，任务对象上的 tabs/page/adopt/pages/newPage/finish/handOff/waitForControl
+export const EGO_V2_TASK_METHODS = ['tabs', 'page', 'adopt', 'pages', 'newPage', 'finish', 'handOff', 'waitForControl'];
+const V2_PROBE = `
+result.v2 = { ${['taskSpace', 'listTaskSpaces', 'claimTaskSpace', 'takeOverTaskSpace'].map((n) => `${n}: typeof ${n} === 'function'`).join(', ')} };
+if (result.v2.taskSpace) {
+  try {
+    const t2 = await taskSpace(payload.taskSpace);
+    result.v2.task = Object.fromEntries(${JSON.stringify(EGO_V2_TASK_METHODS)}.map((n) => [n, Boolean(t2) && typeof t2[n] === 'function']));
+  } catch (error) { result.v2.error = String((error && error.message) || error).slice(0, 200); }
+}
+`;
+
+/** status 动作的回包 → Ego 接口支持情况（主机页显示；详情页采集需要 detailReady）。 */
+export function egoApiSupport(status = {}) {
+  const v2 = status?.v2 || {};
+  const task = v2.task || {};
+  const missing = [];
+  for (const n of ['taskSpace', 'listTaskSpaces']) if (!v2[n]) missing.push(n);
+  if (!task.page && !task.adopt) missing.push('task.page');
+  if (!task.tabs && !task.pages) missing.push('task.tabs / task.pages');
+  for (const n of ['finish', 'handOff']) if (!task[n]) missing.push(`task.${n}`);
+  return {
+    detailReady: Boolean(v2.taskSpace && v2.listTaskSpaces && (task.page || task.adopt) && (task.tabs || task.pages) && task.finish && task.handOff),
+    v2: { taskSpace: Boolean(v2.taskSpace), listTaskSpaces: Boolean(v2.listTaskSpaces), claimTaskSpace: Boolean(v2.claimTaskSpace), takeOverTaskSpace: Boolean(v2.takeOverTaskSpace), task: Object.fromEntries(EGO_V2_TASK_METHODS.map((n) => [n, Boolean(task[n])])) },
+    legacy: Boolean(status?.legacy ?? status?.functions?.js),
+    missing,
+    error: v2.error || '',
+  };
+}
+
 const ACTIONS = {
   status: () => `
-result.page = await pageInfo();
+result.page = typeof pageInfo === 'function' ? await pageInfo() : null;
 result.functions = { ${['listTaskSpaces', 'profiles', 'taskSpace', 'listTabs', 'switchTab', 'closeTab', 'openOrReuseTab', 'gotoAndWait', 'pageInfo', 'js', 'wait', 'scrollBy', 'uploadFile'].map((n) => `${n}: typeof ${n} === 'function'`).join(', ')} };
-`,
+${V2_PROBE}`,
   profiles: () => `
 result.profiles = typeof profiles === 'function' ? await profiles() : [];
 result.spaces = (await listTaskSpaces()).map((s) => ({ id: s.id, name: s.name, ownership: s.ownership, profileId: String(s.profileId ?? s.profile ?? ''), profileName: s.profileName || '' }));
@@ -271,6 +314,20 @@ result.items = items;
 export function buildActionScript(action, payload = {}) {
   const body = ACTIONS[action];
   if (!body) throw new Error(`unsupported ego action: ${action}`);
+  // 没有旧版扁平接口（只有 2.0）的 Ego：status 只报接口情况，不报错（主机页靠它判断要不要升级）
+  if (action === 'status') {
+    return `
+const payload = ${JSON.stringify(payload)};
+const result = { ok: true, action: 'status', legacy: typeof useOrCreateTaskSpace === 'function' };
+if (result.legacy) {
+${profileGuardSource(payload)}
+  const task = await useOrCreateTaskSpace(payload.taskSpace);
+${TAKE_CONTROL}
+  result.taskSpaceId = task.id;
+}
+${body(payload)}
+(typeof cliLog === 'function' ? cliLog : console.log)('${RESULT_MARKER}' + JSON.stringify(result));`;
+  }
   const head = `
 const payload = ${JSON.stringify(payload)};
 ${profileGuardSource(payload)}
@@ -295,21 +352,61 @@ export function createEgoAdapter({
 } = {}) {
   const withLock = createKeyedLock();
 
-  function spawnBrowser(action, script, budget) {
+  // 跑一个 ego-browser nodejs 进程。onItem / onLog：脚本每打印一行 __EGO_ITEM__ / __EGO_LOG__ 就当场回调
+  // （详情采集每采完一款就落库，进程中途出错也不丢已采的）。回调抛错 → 停掉进程，整批报这个错。
+  function spawnBrowser(action, script, budget, { onItem = null, onLog = null } = {}) {
     return new Promise((resolve, reject) => {
       let child;
       try { child = spawn(command, ['nodejs'], { stdio: ['pipe', 'pipe', 'pipe'] }); } catch (error) { reject(new Error(friendlyEgoError(error.message))); return; }
       let stdout = '';
       let stderr = '';
-      const timer = setTimeout(() => { child.kill('SIGTERM'); reject(new Error(`ego-browser ${action} 超时（${Math.round(budget / 1000)} 秒）`)); }, budget);
-      child.stdout.on('data', (chunk) => { stdout += chunk.toString(); });
+      let pending = '';
+      let chain = Promise.resolve();
+      let callbackError = null;
+      let settled = false;
+      const fail = (error) => { if (!settled) { settled = true; reject(error); } };
+      const timer = setTimeout(() => { child.kill('SIGTERM'); fail(new Error(`ego-browser ${action} 超时（${Math.round(budget / 1000)} 秒）`)); }, budget);
+      const handleLine = (line) => {
+        const marker = line.startsWith(ITEM_MARKER) ? ITEM_MARKER : line.startsWith(LOG_MARKER) ? LOG_MARKER : '';
+        if (!marker) return;
+        const fn = marker === ITEM_MARKER ? onItem : onLog;
+        if (!fn) return;
+        let value;
+        try { value = JSON.parse(line.slice(marker.length)); } catch { return; }
+        chain = chain.then(() => (callbackError ? null : fn(value))).catch((error) => {
+          if (!callbackError) { callbackError = error; try { child.kill('SIGTERM'); } catch { /* already gone */ } }
+        });
+      };
+      // 按 UTF-8 解码（中文评论被切在两个数据块之间时不会乱码）
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk) => {
+        const text = String(chunk);
+        stdout += text;
+        if (!onItem && !onLog) return;
+        pending += text;
+        let i;
+        while ((i = pending.indexOf('\n')) >= 0) { handleLine(pending.slice(0, i).replace(/\r$/, '')); pending = pending.slice(i + 1); }
+      });
       child.stderr.on('data', (chunk) => { stderr += chunk.toString(); });
-      child.on('error', (error) => { clearTimeout(timer); reject(new Error(friendlyEgoError(error.message))); });
-      child.on('close', (code) => {
+      child.on('error', (error) => { clearTimeout(timer); fail(new Error(friendlyEgoError(error.message))); });
+      child.on('close', async (code) => {
         clearTimeout(timer);
-        const combined = [stdout, stderr].filter(Boolean).join('\n');
-        if (code !== 0) return reject(new Error(friendlyEgoError(combined || `ego-browser exited ${code}`)));
-        try { resolve(parseEgoResult(combined)); } catch (error) { reject(new Error(friendlyEgoError(error.message))); }
+        if (pending) { handleLine(pending.replace(/\r$/, '')); pending = ''; }
+        await chain;
+        if (callbackError) return fail(callbackError);
+        // 报错文字里不带每款的数据行（评论正文之类会干扰错误码识别）
+        const combined = [stdout, stderr].filter(Boolean).join('\n').split(/\r?\n/).filter((l) => !l.startsWith(ITEM_MARKER) && !l.startsWith(LOG_MARKER)).join('\n');
+        let parsed = null;
+        try { parsed = parseEgoResult(combined); } catch { parsed = null; }
+        if (parsed && parsed.ok === false) {
+          const raw = String(parsed.error || '');
+          return fail(Object.assign(new Error(friendlyEgoError(parsed.code && !raw.includes(parsed.code) ? `${parsed.code}: ${raw}` : raw)), { result: parsed }));
+        }
+        if (code !== 0) return fail(new Error(friendlyEgoError(combined || `ego-browser exited ${code}`)));
+        if (!parsed) { try { parseEgoResult(combined); } catch (error) { return fail(new Error(friendlyEgoError(error.message))); } }
+        settled = true;
+        resolve(parsed);
       });
       child.stdin.on('error', () => {});
       child.stdin.end(`${script}\n`);
@@ -318,12 +415,16 @@ export function createEgoAdapter({
 
   async function run(action, payload = {}, options = {}) {
     if (disabled && !execute) throw new Error('EGO_DISABLED：这台机器上没有启用 Ego Lite（.env 里 EGO_DISABLED=1）。');
+    // 详情采集可以直接指定 Ego 任务空间编号（工具包的 --space）：那就不按名称找、不核对账号绑定的浏览器配置
+    const bySpaceId = action === 'echotik-detail' && payload.spaceId != null && String(payload.spaceId).trim() !== '';
     const space = payload.taskSpace || defaultSpace;
-    const profileId = action === 'profiles' ? '' : String(profileForSpace(space) || '');
-    const next = { ...payload, taskSpace: space, echotikBase, ...(profileId ? { profileId } : {}) };
-    return withLock(space, async () => {
+    const profileId = action === 'profiles' || bySpaceId ? '' : String(profileForSpace(space) || '');
+    const next = bySpaceId ? { ...payload, echotikBase } : { ...payload, taskSpace: space, echotikBase, ...(profileId ? { profileId } : {}) };
+    const lockKey = bySpaceId ? `#${payload.spaceId}` : space;
+    return withLock(lockKey, async () => {
       try {
-        const out = execute ? await execute(action, next, options) : await spawnBrowser(action, buildActionScript(action, next), Number(options.timeoutMs || timeoutMs));
+        const script = () => (action === 'echotik-detail' ? buildDetailScript({ ...next, base: echotikBase }) : buildActionScript(action, next));
+        const out = execute ? await execute(action, next, options) : await spawnBrowser(action, script(), Number(options.timeoutMs || timeoutMs), options);
         onOk(action);
         return out;
       } catch (error) {
@@ -341,5 +442,7 @@ export function createEgoAdapter({
     echotikRanking: (o) => run('echotik-ranking', o, { timeoutMs: 60_000 + (o.pages || 1) * 45_000 }),
     echotikImageSearch: (o) => run('echotik-image-search', o, { timeoutMs: 240_000 }),
     echotikProductMedia: (o) => run('echotik-product-media', o, { timeoutMs: 60_000 + (o.productIds || []).length * 90_000 }),
+    // 详情页 UI 采集一批：每款约 90 秒 + 60 秒余量；onItem(item) 每采完一款回调一次（服务端当场落库）
+    echotikDetail: (o, { onItem = null, onLog = null, itemTimeoutMs = 90_000 } = {}) => run('echotik-detail', o, { timeoutMs: 60_000 + (o.targets || []).length * itemTimeoutMs, onItem, onLog }),
   };
 }

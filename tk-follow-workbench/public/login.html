@@ -7,17 +7,21 @@
 <script src="/common.js"></script>
 </head>
 <body>
-<main style="max-width:420px;padding-top:12vh">
-  <h1>后手跟款工作台</h1>
-  <p class="lead" id="hint">用账号登录。第一个注册的账号是管理员。</p>
-  <div class="tabs"><button class="on" data-mode="login">登录</button><button data-mode="register">注册</button></div>
-  <form class="block col" id="form">
-    <label class="field"><span>用户名</span><input name="username" autocomplete="username" required></label>
-    <label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
-    <label class="field reg hidden"><span>显示名</span><input name="displayName"></label>
-    <label class="field reg hidden" id="inviteRow"><span>邀请码（主机 .env 里的 ACCESS_TOKEN）</span><input name="inviteCode"></label>
-    <button class="btn primary" id="submit">登录</button>
-  </form>
+<main class="signin">
+  <div class="signin-card">
+    <img class="signin-mark" src="/favicon.svg" alt="">
+    <h1>后手跟款工作台</h1>
+    <p class="lead" id="hint">用账号登录。第一个注册的账号是管理员。</p>
+    <div class="tabs" role="tablist"><button type="button" class="on" data-mode="login">登录</button><button type="button" data-mode="register">注册</button></div>
+    <form class="col" id="form">
+      <label class="field"><span>用户名</span><input name="username" autocomplete="username" required></label>
+      <label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
+      <label class="field reg hidden"><span>显示名</span><input name="displayName"></label>
+      <label class="field reg hidden" id="inviteRow"><span>邀请码（主机 .env 里的 ACCESS_TOKEN）</span><input name="inviteCode"></label>
+      <button class="btn primary large wide" id="submit">登录</button>
+    </form>
+  </div>
+  <p class="signin-foot small muted">项目、品牌、商品和生图结果全团队共享；账号用来记录谁做了什么。</p>
 </main>
 <script>
 const { api, toast, fail } = TK;

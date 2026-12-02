@@ -1,10 +1,15 @@
 // 后手跟随爆款的 8 个步骤：定义、对应的后台任务、每步状态怎么算（看库里的数据，不靠人记）。
 import { isTarget } from '../domain/brands.mjs';
 import { fusionReadiness } from '../domain/fusion.mjs';
+import { DEFAULT_DETAIL_RANGE, DETAIL_DATASETS } from '../providers/echotik-detail.mjs';
+
+// 项目参数 echotikDetail 的默认值（项目 PUT 可改）：详情页采集的日期区间和每批款数
+export const DETAIL_PARAM_DEFAULTS = { ...DEFAULT_DETAIL_RANGE, batch: 10 };
+export const detailParamsFor = (project) => ({ ...DETAIL_PARAM_DEFAULTS, ...(project?.params?.echotikDetail || {}) });
 
 export const STEPS = [
   { no: 1, key: 'brands', title: '品牌设计语言', page: '/brands.html', goal: '找到美国受青中年女性欢迎、销售中位价 ≥ $180 的品牌；下载类目图片全量打标，抽象出品牌设计语言', jobs: ['brand.import', 'brand.crawl', 'brand.tag', 'brand.language'] },
-  { no: 2, key: 'echotik', title: 'Echotik 商品榜抓取', page: '/products.html', goal: '抓 Echotik 商品榜 top1000，按近 90 天动销筛选；图片打标', jobs: ['echotik.collect', 'products.import', 'products.filter', 'products.tag'] },
+  { no: 2, key: 'echotik', title: 'Echotik 商品榜抓取', page: '/products.html', goal: '导入 Echotik 商品库官方导出的 top1000（按导出顺序），按动销筛选；图片打标；对候选款采详情页（区间销量、每日销量、低星评论）', jobs: ['echotik.collect', 'products.import', 'products.filter', 'products.tag', 'echotik.detail'] },
   { no: 3, key: 'grid', title: '人群 × 场景格子', page: '/grid.html', goal: '按人群、场景（、风格）给产品归格，找销售机会', jobs: ['grid.assign'] },
   { no: 4, key: 'funnel', title: '8 轮漏斗', page: '/funnel.html', goal: '品牌语言 × 1000 款交叉比对 → 放进格子 → 漏斗筛选；每个目标品牌重复一遍', jobs: ['funnel.run'] },
   { no: 5, key: 'competitors', title: '竞品数据与定价', page: '/selections.html#pricing', goal: '对选出的款补一轮竞品数据，给定价和成本核算做参考', jobs: ['competitors.collect', 'competitors.python'] },
@@ -18,6 +23,8 @@ export const JOB_STEP = Object.fromEntries(STEPS.flatMap((s) => s.jobs.map((j) =
 // 一键推进：上一个任务成功后自动排下一个（到需要人判断的地方停）
 export const CHAIN = {
   'echotik.collect': 'products.filter',
+  // 详情采完（每日销量 → 2–5 月销量、低星评论 → 差评占比和痛点）重跑漏斗
+  'echotik.detail': 'funnel.run',
   'products.import': 'products.filter',
   'products.filter': 'products.tag',
   'products.tag': 'grid.assign',
@@ -38,6 +45,7 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
   const counts = repo.countProjectProducts(project.id);
   const funnelRows = repo.listFunnel(project.id);
   const selections = repo.listSelections(project.id);
+  const detailRange = detailParamsFor(project);
   const out = [];
   for (const step of STEPS) {
     const stepJobs = jobs.filter((j) => step.jobs.includes(j.type));
@@ -53,7 +61,17 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
       if (!projectBrands.length) hints.push('先给项目选目标品牌');
       state = status(withLang.length, projectBrands.length);
     } else if (step.key === 'echotik') {
-      metrics = { 'top 商品': counts.kept, 已筛掉: counts.dropped, 已打标: counts.tagged };
+      // 详情页采集覆盖（项目参数里的区间）：三项都齐的款数 / 采过但没齐的款数
+      const cov = repo.detailCoverage(repo.projectCandidateIds(project.id), detailRange);
+      let detailFull = 0;
+      let detailPartial = 0;
+      for (const row of cov.values()) {
+        const statuses = DETAIL_DATASETS.map((k) => row[k]?.status || 'not_collected');
+        if (statuses.every((x) => x === 'complete')) detailFull += 1;
+        else if (statuses.some((x) => x !== 'not_collected')) detailPartial += 1;
+      }
+      metrics = { 'top 商品': counts.kept, 已筛掉: counts.dropped, 已打标: counts.tagged, 已采详情: `${detailFull} 款`, 详情待补: detailPartial };
+      if (detailPartial) hints.push(`${detailPartial} 款详情没采齐（${detailRange.start} 至 ${detailRange.end}），可以再跑一次详情采集补缺`);
       state = counts.kept ? (counts.tagged >= counts.kept ? 'done' : 'partial') : 'todo';
       if (counts.kept && counts.tagged < counts.kept) hints.push(`${counts.kept - counts.tagged} 款还没打标`);
     } else if (step.key === 'grid') {
