@@ -95,10 +95,11 @@
 <script>
   (() => {
     const PID = '{{PROJECT_ID}}';
+    const SEL = '{{SELECTION_ID}}';
     try { localStorage.setItem('tkdemo:home', location.href); } catch { /* 无痕窗口等情况拿不到，不影响 */ }
     const NAMES = { 'home.html': '流程看板', 'login.html': '登录', 'brands.html': '1 品牌语言', 'products.html': '2 榜单', 'grid.html': '3 格子', 'funnel.html': '4 漏斗', 'selections.html': '5·6·8 打样名单', 'studio.html': '7 溶图', 'jobs.html': '任务', 'host.html': '主机' };
     const tour = window.TKDEMO_TOUR || [];
-    const url = (s, n) => `${s.page}?${s.page === 'login.html' ? '' : `project=${encodeURIComponent(PID)}&`}demoStep=${n}${s.hash ? `#${s.hash}` : ''}`;
+    const url = (s, n) => `${s.page}?${s.page === 'login.html' ? '' : `project=${encodeURIComponent(PID)}&`}${s.withSelection && SEL ? `selection=${encodeURIComponent(SEL)}&` : ''}demoStep=${n}${s.hash ? `#${s.hash}` : ''}`;
     const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
     const phases = [];
     tour.forEach((s, i) => { let p = phases.find((x) => x.name === s.phase); if (!p) phases.push(p = { name: s.phase, steps: [] }); p.steps.push({ s, n: i + 1 }); });

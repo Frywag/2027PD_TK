@@ -35,7 +35,17 @@
   const stageIndex = (id) => DATA.stages.findIndex((s) => s.id === id);
   const stageById = (id) => DATA.stages.find((s) => s.id === id) || DATA.stages[0];
   const actionById = (id) => DATA.actions.find((a) => a.id === id);
-  const body = (hash) => (hash == null ? undefined : structuredClone(DATA.bodies[hash]));
+  // 录制时间平移到“刚才”：最后一条记录 ≈ 打开页面前 20 秒（页面用“x 分钟前”显示，不平移会显示成很多天前）
+  const SHIFT = Math.max(0, Date.now() - Date.parse(DATA.generatedAt || 0) - 20000);
+  const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+  function shiftTimes(v) {
+    if (!SHIFT || v == null) return v;
+    if (typeof v === 'string') return ISO.test(v) ? new Date(Date.parse(v) + SHIFT).toISOString() : v;
+    if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) v[i] = shiftTimes(v[i]); return v; }
+    if (typeof v === 'object') { for (const k of Object.keys(v)) v[k] = shiftTimes(v[k]); }
+    return v;
+  }
+  const body = (hash) => (hash == null ? undefined : shiftTimes(structuredClone(DATA.bodies[hash])));
 
   // ---------- 请求键：和 demo/record/keys.mjs 的 normKey 一致 ----------
   const apiPath = (pathname) => { const i = pathname.indexOf('/api/'); return i < 0 ? null : pathname.slice(i); };
@@ -82,21 +92,30 @@
     clearTimers();
     emit({ kind: 'event', demo: true });
     emit({ kind: 'project', demo: true, projectId: DATA.project?.id });
+    pingShell();
     notify();
   }
+  // 顶栏的主机/任务胶囊平时 8 秒查一次；回放开始、结束时让它马上查
+  const pingShell = () => setTimeout(() => document.dispatchEvent(new Event('visibilitychange')), 60);
   function startAction(action) {
     // 跳步：先把阶段拨到这个操作的起点
     if (state.replay) finishReplay();
     state.stage = action.from;
-    if (!(action.timeline || []).length) {
+    if (!(action.timeline || []).length || !(action.jobs || []).length) {
+      // 不建后台任务的操作（算价、保存、上传…）：真机上接口返回时数据已经改好，页面马上会重新读，所以直接进入下一阶段；
+      // 录到的实时推送照样按顺序发出去，让页面刷新
       state.stage = action.to;
       if (!state.done.includes(action.id)) state.done.push(action.id);
-      save(); notify();
+      save();
+      scaled(action).items.filter((e) => e.kind === 'live').forEach((e, i) => setTimeout(() => emit(e.payload), 120 + i * 60));
+      pingShell();
+      notify();
       return;
     }
     state.replay = { action: action.id, startedAt: Date.now() };
     save();
     scheduleReplay();
+    setTimeout(pingShell, 1500);
     notify();
   }
 
@@ -222,10 +241,17 @@
     return Object.entries(hint).every(([k, v]) => (v && typeof v === 'object' ? hintMatches(v, reqBody[k]) : String(reqBody[k]) === String(v)));
   }
   function findAction(method, path, reqBody) {
-    const cands = DATA.actions.filter((a) => a.match.method === method && a.match.path === path && hintMatches(a.match.bodyHint, reqBody));
+    let cands = DATA.actions.filter((a) => a.match.method === method && a.match.path === path && hintMatches(a.match.bodyHint, reqBody));
+    // 表单里选得和录制时不一样（比如链接类型选了“链接”而不是“视频链接”）：同一个接口、正好是下一步要做的，就按录制的走
+    if (!cands.length && path !== '/api/jobs') cands = DATA.actions.filter((a) => a.match.method === method && a.match.path === path && a.from === state.stage && !state.replay);
     if (!cands.length) return null;
     const cur = stageIndex(state.stage);
-    return cands.find((a) => stageIndex(a.from) === cur) || cands.find((a) => stageIndex(a.from) > cur) || { ...cands[cands.length - 1], again: true };
+    const hit = cands.find((a) => stageIndex(a.from) === cur) || cands.find((a) => stageIndex(a.from) > cur);
+    if (hit) return hit;
+    // 当前数据已经包含这一步（跳步过来的）：记成做过，不重放；真的做过第二次才提示
+    const past = cands.find((a) => !state.done.includes(a.id));
+    if (past) return { ...past, already: true };
+    return { ...cands[cands.length - 1], again: true };
   }
 
   const userBody = () => {
@@ -258,6 +284,19 @@
     }],
   ];
 
+  // 纯计算的接口（尺寸提示、提示词模板）：录过的请求直接给录到的结果
+  const PURE = [...(DATA.extras?.pureCalls || []), ...(DATA.extras?.pagePosts || [])];
+  const stable = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : x));
+  function pureCall(method, path, reqBody) {
+    const same = PURE.filter((c) => c.method === method && c.path === path);
+    if (!same.length) return null;
+    const want = stable(reqBody ?? null);
+    const fields = reqBody?.fields ? stable(reqBody.fields) : null;
+    return same.find((c) => stable(c.body ?? null) === want)
+      || (reqBody?.template && (same.find((c) => c.body?.template === reqBody.template && fields && stable(c.body?.fields) === fields) || same.find((c) => c.body?.template === reqBody.template)))
+      || null;
+  }
+
   async function handle(method, url, init) {
     const path = apiPath(url.pathname);
     const params = url.searchParams;
@@ -269,11 +308,12 @@
 
     if (state.sim.offline && !/\/api\/diag\//.test(path)) throw new TypeError('Failed to fetch');
 
+    if (method !== 'GET') { const pc = pureCall(method, path, reqBody); if (pc) return { status: pc.status || 200, data: body(pc.response) }; }
     for (const [m, re, fn] of custom) if (m === method && re.test(path)) return { status: 200, data: await fn(ctx) };
 
     if (method === 'GET') {
       const data = resolveGet(key, path, params);
-      if (data === null || data === undefined) return { status: 404, data: { error: '演示数据里没有这一项（真机上会有）' } };
+      if (data === null || data === undefined) { console.warn('[demo] 没有录制：', key); return { status: 404, data: { error: '演示数据里没有这一项（真机上会有）' } }; }
       return { status: 200, data };
     }
 
@@ -281,6 +321,8 @@
     if (action) {
       if (action.again) {
         DEMO.toast('演示：这一步已经做过了，这里重放录制时的返回结果，数据不再变化。');
+      } else if (action.already) {
+        state.done.push(action.id); save(); notify();
       } else {
         startAction(action);
       }
@@ -289,6 +331,7 @@
     return genericWrite(ctx);
   }
 
+  const JOB_NAMES = { 'products.filter': '筛选', 'products.tag': '打标', 'grid.assign': '归格', 'funnel.run': '跑漏斗', 'echotik.collect': 'Echotik 榜单采集', 'competitors.collect': '以图搜款补竞品', 'competitors.python': '三步定价（Python）', 'assets.collect': '整理 TK 图片视频', 'brand.crawl': '抓品牌官网', 'brand.language': '算设计语言', 'brand.tag': '品牌商品打标', 'copy.generate': '写卖点文案' };
   /** 没录到的写操作：尽量给一个不让页面报错的回答，并说明是演示。 */
   function genericWrite(ctx) {
     const { method, path, body: b } = ctx;
@@ -302,7 +345,11 @@
       return { status: 200, data: { ok: true, ...(sub || {}) } };
     }
     if (method === 'POST' && path === '/api/jobs') {
-      DEMO.toast(`演示版没有录制「${b?.type || '这个任务'}」的运行过程；真机上它会排队执行，进度在“任务”页。`);
+      const type = b?.type || '';
+      const chained = /^(products\.filter|products\.tag|grid\.assign|funnel\.run)$/.test(type);
+      DEMO.toast(chained
+        ? `演示里导入导出表时勾了「导入后自动推进」：筛选 → 打标 → 归格 → 漏斗已经跑过，采完详情又自动重跑了一次漏斗。真机上点这里会把「${JOB_NAMES[type] || type}」重新排队跑一遍。`
+        : `演示版没有录制「${JOB_NAMES[type] || type || '这个任务'}」的运行过程；真机上它会排队执行，进度在“任务”页。`);
       return { status: 200, data: { job: { id: 'demo', type: b?.type || '', title: b?.type || '演示任务', status: 'done', progress: 1, total: 1 } } };
     }
     if (/\/(cancel)$/.test(path)) { DEMO.toast('演示版：真机上当前这一款采完就停；演示会按录制结果跑完。'); return { status: 200, data: { ok: true } }; }
@@ -405,13 +452,20 @@
   async function demoFileFor(input) {
     const accept = String(input.accept || '').toLowerCase();
     const n = input.multiple ? 2 : 1;
+    const upKind = document.getElementById('upKind');
+    if (upKind && input.closest('#detail')) {
+      const names = [].concat(demoFiles.assetImages || []);
+      const name = upKind.value === 'brand_image' ? names[1] : names[0];
+      return [new File([await pngBlob(upKind.value === 'brand_image' ? 7 : 3)], name || `${upKind.value}.png`, { type: 'image/png' })];
+    }
     if (/image/.test(accept) || /png|jpe?g|webp/.test(accept)) {
       const names = [].concat(demoFiles.refImages || demoFiles.images || []).filter(Boolean);
       const files = [];
       for (let i = 0; i < n; i++) files.push(new File([await pngBlob(i + 1)], names[i] || `参考图-${i + 1}.png`, { type: 'image/png' }));
       return files;
     }
-    if (/csv/.test(accept) && !/xlsx/.test(accept)) {
+    const onPage = (name) => location.pathname.endsWith(name);
+    if (input.id === 'fileBrand' || (onPage('selections.html') && /csv/.test(accept))) {
       const name = input.id === 'fileBrand' ? demoFiles.brandCsv : demoFiles.competitorCsv;
       return [new File(['demo'], [].concat(name || '示例.csv')[0], { type: 'text/csv' })];
     }
@@ -455,7 +509,10 @@
       e.preventDefault();
       const what = DOWNLOAD_NAMES.find(([re]) => re.test(href))?.[1] || '文件';
       if (/\/files\//.test(u.pathname) && /\.(png|jpe?g|webp)|generations/.test(u.pathname)) { const img = mapImage(href); DEMO.preview(img); return; }
-      DEMO.toast(`演示版不下载文件。真机上这里会下载：${what}`);
+      const dl = DATA.extras?.downloads || {};
+      const p = apiPath(u.pathname);
+      const meta = dl[normKey('GET', p, u.searchParams)] || Object.entries(dl).find(([k]) => splitKey(k).path === p)?.[1];
+      DEMO.toast(meta ? `演示版不下载文件。真机上这里会下载「${meta.filename}」（${Math.max(1, Math.round(meta.bytes / 1024))} KB）：${what}` : `演示版不下载文件。真机上这里会下载：${what}`);
       return;
     }
     if (href.startsWith('/')) {

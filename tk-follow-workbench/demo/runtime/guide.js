@@ -9,12 +9,14 @@
   const steps = TOUR.map((s, i) => ({ ...s, n: i + 1, actions: (s.actions || []).filter((a) => known.has(a)), needs: s.needs && known.has(s.needs) ? s.needs : null }));
   const page = location.pathname.split('/').pop() || 'home.html';
   const pid = DEMO.data.project?.id || '';
+  const sel = DEMO.data.actions.map((a) => a.match?.bodyHint?.selectionId).find(Boolean) || '';
   const narrow = () => window.matchMedia('(max-width: 760px)').matches;
 
   const style = document.createElement('style');
   style.textContent = `
     #tkDemo{position:fixed;right:max(16px,env(safe-area-inset-right,0px));bottom:max(16px,env(safe-area-inset-bottom,0px));z-index:1500;width:372px;max-width:calc(100vw - 32px);max-height:min(78vh,720px);display:flex;flex-direction:column;background:var(--elevated);color:var(--text);border-radius:20px;box-shadow:var(--shadow-overlay);font-size:13px;line-height:1.5;overflow:hidden}
     #tkDemo.min{width:auto;max-height:none;border-radius:980px}
+    #tkDemo.left{right:auto;left:max(16px,env(safe-area-inset-left,0px))}
     #tkDemo .dm-head{display:flex;align-items:center;gap:8px;padding:12px 12px 10px 16px;border-bottom:1px solid var(--hairline)}
     #tkDemo.min .dm-head{border-bottom:0;padding:6px 6px 6px 14px;cursor:pointer}
     #tkDemo .dm-badge{display:inline-flex;align-items:center;height:20px;padding:0 8px;border-radius:980px;background:var(--orange-fill);color:var(--orange-text);font-size:11px;font-weight:600;letter-spacing:.02em;white-space:nowrap}
@@ -63,6 +65,7 @@
     #tkDemo .dm-list button.on{background:var(--accent-tint);color:var(--accent);font-weight:600}
     #tkDemo .dm-list button em{font-style:normal;color:var(--text-3);font-variant-numeric:tabular-nums;min-width:18px}
     #tkDemo .dm-list button.done em{color:var(--green-text)}
+    #tkDemo .dm-more{display:flex;flex-direction:column;gap:10px;padding:4px 12px 12px;border-top:1px solid var(--hairline)}
     #tkDemo .dm-sim{display:flex;flex-wrap:wrap;gap:6px;align-items:center;color:var(--text-2);font-size:12px}
     #tkDemo .dm-sim label{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 10px;border-radius:980px;background:var(--fill);cursor:pointer;color:var(--text)}
     #tkDemo .dm-sim input{margin:0;accent-color:var(--accent)}
@@ -96,7 +99,7 @@
     if (s?.actions?.length) { const first = s.actions.find((a) => !DEMO.isDone(a)); if (first) DEMO.fastForward(first); }
   }
   function pageUrl(s) {
-    const q = s.page === 'login.html' ? '' : `?project=${encodeURIComponent(pid)}`;
+    const q = s.page === 'login.html' ? '' : `?project=${encodeURIComponent(pid)}${s.withSelection && sel ? `&selection=${encodeURIComponent(sel)}` : ''}`;
     return `${s.page}${q}${s.hash ? `#${s.hash}` : ''}`;
   }
   function go(i, { skip = false } = {}) {
@@ -110,8 +113,10 @@
     prepare(s);
     st().tour.min = false;
     DEMO.save();
-    if (s.page !== page) { location.href = pageUrl(s); return; }
-    if (s.hash && location.hash !== `#${s.hash}`) location.hash = s.hash;
+    const wantSel = s.withSelection && sel && new URLSearchParams(location.search).get('selection') !== sel;
+    if (s.page !== page || wantSel) { location.href = pageUrl(s); return; }
+    // 打样名单的标签页只在打开页面时按 # 选，所以换标签要重新加载
+    if (s.hash && location.hash !== `#${s.hash}`) { location.hash = s.hash; location.reload(); return; }
     render();
     pointAt(true);
   }
@@ -137,9 +142,22 @@
     if (!el) return false;
     el.classList.add('tkdemo-target');
     if (scroll) el.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+    setTimeout(() => dodge(el), scroll ? 700 : 0);
     return true;
   }
+  /** 要点的按钮被面板挡住时，面板挪到左下角（还挡着就收起来）。 */
+  function dodge(el) {
+    if (!el?.isConnected || narrow() || st().tour.min) { panel.classList.remove('left'); return; }
+    const r = el.getBoundingClientRect();
+    const p = panel.getBoundingClientRect();
+    const hits = (left) => !(r.right < left || r.left > left + p.width || r.bottom < p.top || r.top > p.bottom);
+    const rightLeft = window.innerWidth - 16 - p.width;
+    if (!hits(rightLeft)) panel.classList.remove('left');
+    else if (!hits(16)) panel.classList.add('left');
+  }
   new MutationObserver(() => { if (!marked || !marked.isConnected) pointAt(false); }).observe(document.body, { childList: true, subtree: true });
+  let dodgeQueued = false;
+  window.addEventListener('scroll', () => { if (!marked || dodgeQueued) return; dodgeQueued = true; requestAnimationFrame(() => { dodgeQueued = false; dodge(marked); }); }, { passive: true });
 
   // ---- 面板 ----
   const panel = h('section#tkDemo', { 'aria-label': '演示向导' });
@@ -150,7 +168,7 @@
     const item = out?.items?.[0] || out?.item || out || {};
     const id = item.productId || item.product_id || item.id || '<商品ID>';
     const pick = {};
-    for (const k of ['productId', 'coverage', 'overview', 'dailyDays', 'reviewRows', 'reviews', 'issues']) if (item[k] !== undefined) pick[k] = item[k];
+    for (const k of ['id', 'coverage', 'overview', 'dailyDays', 'reviewRows', 'reviews', 'issues']) if (item[k] !== undefined) pick[k] = item[k];
     if (pick.reviews && typeof pick.reviews === 'object') { const { rows, items, ...rest } = pick.reviews; pick.reviews = { ...rest, rows: `（${(rows || items || []).length} 条，略）` }; }
     if (pick.overview && typeof pick.overview === 'object' && Array.isArray(pick.overview.daily)) pick.overview = { ...pick.overview, daily: `（${pick.overview.daily.length} 天，略）` };
     const json = JSON.stringify(Object.keys(pick).length ? pick : item, null, 2);
@@ -195,20 +213,22 @@
       s.n < steps.length ? h(`button.dm-btn${done || !here ? '' : ''}${done ? '.pri.pulse' : ''}`, { type: 'button', onclick: () => { markSeen(s); go(st().tour.step + 1, { skip: true }); } }, done ? '下一步 →' : '跳过 →')
         : h('button.dm-btn.pri', { type: 'button', onclick: () => { markSeen(s); DEMO.toast('演示走完了。可以点「重置演示」从头再来。'); render(); } }, '完成'));
 
-    const list = h('details', { open: st().tour.listOpen || null, ontoggle: (e) => { st().tour.listOpen = e.target.open; DEMO.save(); } },
-      h('summary', '全部步骤'),
-      h('div.dm-list', steps.map((x, i) => h(`button${i === st().tour.step ? '.on' : ''}${stepDone(x) ? '.done' : ''}`, { type: 'button', onclick: () => go(i) }, h('em', stepDone(x) ? '✓' : String(x.n)), h('span', `${x.title}`)))));
+    const list = h('div.dm-list', steps.map((x, i) => h(`button${i === st().tour.step ? '.on' : ''}${stepDone(x) ? '.done' : ''}`, { type: 'button', onclick: () => go(i) }, h('em', stepDone(x) ? '✓' : String(x.n)), h('span', `${x.title}`))));
 
     const home = (() => { try { return localStorage.getItem('tkdemo:home'); } catch { return null; } })();
     const sim = h('div.dm-sim',
       h('span', '模拟异常'),
       h('label', h('input', { type: 'checkbox', checked: st().sim.offline || null, onchange: (e) => DEMO.setSim('offline', e.target.checked) }), '连不上主机'),
       h('label', h('input', { type: 'checkbox', checked: st().sim.egoDown || null, onchange: (e) => DEMO.setSim('egoDown', e.target.checked) }), 'Ego Lite 没响应'));
-    const foot = h('div.dm-foot', nav, list, sim,
-      h('div.dm-nav',
-        h('button.dm-btn', { type: 'button', onclick: () => { DEMO.reset(); st().tour.step = 0; DEMO.save(); location.href = pageUrl(steps[0]); } }, '重置演示'),
-        h('span.sp'),
-        home ? h('a', { href: home, style: { color: 'var(--link)', textDecoration: 'none', fontSize: '12px' } }, '演示说明') : null));
+    const more = h('details', { open: st().tour.listOpen || null, ontoggle: (e) => { st().tour.listOpen = e.target.open; DEMO.save(); } },
+      h('summary', '全部步骤 · 模拟异常 · 重置'),
+      list,
+      h('div.dm-more', sim,
+        h('div.dm-nav',
+          h('button.dm-btn', { type: 'button', onclick: () => { DEMO.reset(); st().tour.step = 0; DEMO.save(); location.href = pageUrl(steps[0]); } }, '重置演示'),
+          h('span.sp'),
+          home ? h('a', { href: home, style: { color: 'var(--link)', textDecoration: 'none', fontSize: '12px' } }, '演示说明') : null)));
+    const foot = h('div.dm-foot', nav, more);
 
     panel.replaceChildren(head, body, foot);
     pointAt(false);
@@ -221,6 +241,12 @@
   // 操作做完、回放结束时刷新面板
   let lastDone = st().done.length;
   DEMO.subscribe(() => {
+    if (st().done.length > lastDone) {
+      // 没跟着向导、自己点到了后面的操作：向导跟到那一步
+      const latest = st().done[st().done.length - 1];
+      const owner = steps.findIndex((x) => x.actions.includes(latest));
+      if (owner > st().tour.step) { st().tour.step = owner; DEMO.save(); }
+    }
     render();
     if (st().done.length > lastDone) {
       lastDone = st().done.length;
@@ -237,6 +263,14 @@
     const ping = () => document.dispatchEvent(new Event('visibilitychange'));
     ping(); setTimeout(ping, 400);
   });
+  // 这一步做完了、下一步就在这个页面：直接翻到下一步
+  // （跳着逛的时候：这一步做完了，就跳到这个页面上后面第一个还没做的步骤）
+  if (!urlStep && stepDone(steps[st().tour.step])) {
+    // 只在中间的步骤都做完时才跳，免得把没做的步骤（比如主机页）跳过去
+    let j = st().tour.step + 1;
+    while (j < steps.length && stepDone(steps[j]) && steps[j].page !== page) j += 1;
+    if (j < steps.length && steps[j].page === page && !stepDone(steps[j])) { st().tour.step = j; prepare(steps[j]); DEMO.save(); }
+  }
   // 登录页登录后、或在这一步的页面上停留，就算“看过”
   if (steps[st().tour.step]?.page === page && !steps[st().tour.step].actions.length) setTimeout(() => { markSeen(steps[st().tour.step]); render(); }, 4000);
   render();

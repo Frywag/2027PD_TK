@@ -359,7 +359,7 @@ function covChips(row) {
 }
 
 function renderTableCov() {
-  for (const td of document.querySelectorAll('#table td[data-cov]')) td.replaceChildren(...covCell(td.dataset.cov));
+  for (const td of document.querySelectorAll('#table td[data-cov]')) td.replaceChildren(...covCell(td.dataset.cov).filter(Boolean));
 }
 function covCell(id) {
   const row = covMap.get(id);
@@ -688,7 +688,7 @@ function renderImport(r, filename) {
       h('b', `拒收 ${rej.count} 行`), rej.roundedIds ? `，其中 ${rej.roundedIds} 行的商品 ID 被 Excel 存成了数字` : '',
       rej.hint ? h('div', { style: { marginTop: '4px' } }, rej.hint) : null,
       rej.examples?.length ? h('div.table-wrap', { style: { marginTop: '10px', maxHeight: 'none' } }, h('table.data', h('thead', h('tr', h('th.num', 'Excel 行'), h('th', '值'), h('th', '原因'))),
-        h('tbody', rej.examples.map((x) => h('tr', h('td.num', x.line ?? '–'), h('td.mono', x.value || '（空）'), h('td.small', x.reason === rej.hint ? 'ID 被存成了数字' : x.reason)))))) : null) : null);
+        h('tbody', rej.examples.map((x) => h('tr', h('td.num', x.line ?? '–'), h('td.mono', x.value || '（空）'), h('td.small', x.reason === rej.hint ? 'ID 被存成了数字' : x.reason)))))) : null) : '');
 }
 async function importFile(form, filename) {
   const r = await api(`/api/projects/${pid()}/products/import`, { method: 'POST', ...(form instanceof FormData ? { form } : { body: form }) });

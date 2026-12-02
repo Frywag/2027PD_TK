@@ -52,7 +52,8 @@ for (const f of pages) {
   t = mustReplace(t, f, '<script src="common.js"></script>', '<script src="demo-data.js"></script><script src="demo-mock.js"></script><script src="common.js"></script><script src="demo-tour.js"></script><script src="demo-guide.js" defer></script>');
   t = t.replace(/<title>([^<]*)<\/title>/, '<title>$1 · 演示</title>');
   if (f === 'login.html') {
-    t = mustReplace(t, f, "get('next') || '/'", "get('next') || 'home.html'");
+    // next 可能是 /account.html 这种站内绝对路径：改成相对路径；别的站点的地址不跳
+    t = mustReplace(t, f, "get('next') || '/'", "get('next')?.replace(/^\\/(?=[a-z]+\\.html)/, '').replace(/^(\\/\\/|[^/?#]*:).*/, 'home.html') || 'home.html'");
     t = mustReplace(t, f, "location.href = next.startsWith('/') ? next : '/';", "location.href = next;");
   }
   writeFileSync(join(OUT, rename(f)), t);
@@ -80,7 +81,8 @@ const built = new Date(data.generatedAt || Date.now());
 const pad = (n) => String(n).padStart(2, '0');
 const stamp = `${built.getFullYear()}-${pad(built.getMonth() + 1)}-${pad(built.getDate())}`;
 let launcher = readFileSync(join(DEMO, 'launcher.html'), 'utf8');
-launcher = launcher.replace('{{BUILD}}', `数据录制于 ${stamp}${commit ? ` · 代码版本 ${commit}` : ''}`).replace('{{PROJECT_ID}}', String(data.project?.id || ''));
+launcher = launcher.replace('{{BUILD}}', `数据录制于 ${stamp}${commit ? ` · 代码版本 ${commit}` : ''}`).replace('{{PROJECT_ID}}', String(data.project?.id || ''))
+  .replace('{{SELECTION_ID}}', String(data.actions.map((x) => x.match?.bodyHint?.selectionId).find(Boolean) || ''));
 writeFileSync(join(OUT, ENTRY), launcher);
 
 // ---- 汇总 ----
