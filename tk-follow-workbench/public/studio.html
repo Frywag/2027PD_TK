@@ -5,37 +5,77 @@
 <title>溶图工作室 · 后手跟款工作台</title>
 <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
 <script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 本页布局：左窄右宽两栏；手机上 .grid2 自动变一列 */
+.studio-grid{grid-template-columns:minmax(0,5fr) minmax(0,6fr)}
+.sel-pick>select{min-width:200px;max-width:260px}
+.ref-add{margin-top:12px;flex-wrap:nowrap}
+.ref-add>input{flex:1 1 auto;min-width:0}
+.ref-tray>.small.muted{margin:auto;padding:0 12px;text-align:center}
+#sources{display:flex;flex-direction:column;gap:14px;margin-top:20px;padding-top:16px;border-top:1px solid var(--hairline)}
+#sources .strip-title{font-size:12px;font-weight:500;color:var(--text-2);margin-bottom:8px}
+#sources .thumb{cursor:pointer;transition:box-shadow .2s ease,transform .2s ease}
+#sources .thumb:hover{box-shadow:0 0 0 2px var(--accent);transform:translateY(-1px)}
+.bref{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) auto;gap:8px;align-items:center;margin-bottom:8px}
+.bref-actions{margin-top:12px}
+#langHint:empty{display:none}
+#langHint{color:var(--text-3)}
+#fields:empty{display:none}
+#customW,#customH{width:84px}
+.gen-opts{margin-top:14px;gap:10px 16px}
+.gen-bar{margin-top:16px;padding-top:16px;border-top:1px solid var(--hairline);flex-wrap:nowrap}
+#readiness{display:flex;flex-wrap:wrap;gap:6px}
+#gallery>.empty{border:1.5px dashed var(--separator);border-radius:14px}
+.gen-ph{display:flex;align-items:center;justify-content:center;height:140px;width:100%;background:var(--fill-soft);color:var(--text-2);font-size:13px}
+.gen .body{display:flex;flex-direction:column;gap:6px}
+.gen .body>.row{gap:6px}
+.gen .gen-err{color:var(--red-text)}
+.gen .gen-err.warn{color:var(--orange-text)}
+.gen .gen-acts{margin-top:4px}
+.gen details>div{margin-top:4px;color:var(--text-2);overflow-wrap:anywhere}
+.cmp-preview{width:100%;border-radius:12px;box-shadow:var(--card-ring);background:#fff}
+@media(max-width:680px){
+  .sel-pick{width:100%}
+  .sel-pick>select{min-width:0;max-width:none;flex:1 1 auto}
+  .bref{grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}
+  .bref>input:first-child{grid-column:1/-1}
+  .gen-bar{flex-wrap:wrap}
+}
+</style>
 </head>
 <body>
 <main>
-  <div class="row"><h1 class="grow">步骤 7 · 溶图工作室（Seedream 5.5）</h1><div id="picker"></div><label class="inline">款<select id="selPicker" style="min-width:240px"></select></label></div>
-  <p class="lead">把 TK 已验证的版型和目标品牌的设计语言融合成我们的款。参考图按顺序就是提示词里的“图1、图2……”（最多 10 张），大图在浏览器里先缩到长边 1600 再上传。每张图是一次独立请求、单独计费；超时或 5xx 的请求不会自动重发。交付要求：大牌参考链接要保存，要有对照图，要有单独的图。</p>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">步骤 7 · Seedream 5.5</p><h1>溶图工作室</h1>
+      <p class="lead">把 TK 已验证的版型和目标品牌的设计语言融合成我们的款。交付要三样：保存大牌参考链接、一张对照图、单独的定稿图。</p></div>
+    <div class="actions"><div id="picker"></div><label class="inline sel-pick">款<select id="selPicker"></select></label></div>
+  </header>
   <div id="cfgWarn"></div>
-  <div class="grid2" style="grid-template-columns:minmax(0,5fr) minmax(0,6fr)">
+  <div class="grid2 studio-grid">
     <div class="col">
-      <section class="block"><header><div><h2>① 参考图</h2><p>点下面的图加进来；拖顺序用 ← →；每张写清楚角色（版型参考 / 设计语言参考 / 面料参考……）。</p></div><span class="small muted" id="trayCount"></span></header>
+      <section class="block"><header><div><h2>① 参考图</h2><p>按顺序就是提示词里的“图1、图2……”，最多 10 张。点下面的图加进来，用 ← → 调顺序，每张写清楚角色（版型参考 / 设计语言参考 / 面料参考……）。大图在浏览器里先缩到长边 1600 再上传。</p></div><span class="tag" id="trayCount"></span></header>
         <div class="ref-tray" id="tray"></div>
-        <div class="row" style="margin-top:8px">
+        <div class="row ref-add">
           <label class="btn small">上传本地图<input class="hidden" type="file" id="upload" accept="image/png,image/jpeg,image/webp" multiple></label>
           <input id="refUrl" placeholder="或贴图片链接" class="grow"><button class="btn small" id="btnUrl">加入</button>
         </div>
-        <div id="sources" style="margin-top:10px"></div>
+        <div id="sources"></div>
       </section>
       <section class="block" id="refsBlock"><header><div><h2>② 大牌参考链接</h2><p>溶图定稿前必须至少保存一条（官网商品页）。</p></div></header><div id="brandRefs"></div></section>
     </div>
     <div class="col">
-      <section class="block"><header><div><h2>③ 提示词</h2><p id="langHint" class="small"></p></div>
+      <section class="block"><header><div><h2>③ 提示词</h2><p>每张图是一次独立请求、单独计费；超时或 5xx 的请求不会自动重发。</p><p id="langHint" class="small"></p></div>
           <div class="row"><select id="template"></select><button class="btn small" id="btnBuild">按模板生成</button></div></header>
         <div class="grid2" id="fields"></div>
         <textarea id="prompt" rows="7" placeholder="写清楚：每张参考图是什么、要保留什么、要改什么、要融入哪些设计元素、画面和比例。"></textarea>
-        <div class="row" style="margin-top:8px">
+        <div class="row gen-opts">
           <label class="inline">档位<select id="quality"></select></label>
           <label class="inline">比例<select id="ratio"></select></label>
-          <label class="inline">或像素<input id="customW" type="number" placeholder="宽" style="width:80px">×<input id="customH" type="number" placeholder="高" style="width:80px"></label>
+          <label class="inline">或像素<input id="customW" type="number" placeholder="宽">×<input id="customH" type="number" placeholder="高"></label>
           <label class="inline">张数<select id="count"><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
           <span class="small muted" id="sizeHint"></span>
         </div>
-        <div class="row" style="margin-top:8px"><span class="grow small muted" id="costHint"></span><button class="btn primary" id="btnGen">生成</button></div>
+        <div class="row gen-bar"><span class="grow small muted" id="costHint"></span><button class="btn primary" id="btnGen">生成</button></div>
       </section>
       <section class="block"><header><div><h2>④ 结果</h2><p id="readiness"></p></div><button class="btn small" id="btnCompare">做对照图</button></header>
         <div class="grid2" id="gallery"></div>
@@ -63,7 +103,7 @@ function renderTray() {
     h('img', { src: r.thumb, referrerpolicy: 'no-referrer', onerror: (e) => TK.imgFallback(e.target) }), h('span.idx', `图${i + 1}`),
     h('button.x', { title: '移除', onclick: () => { tray.splice(i, 1); renderTray(); } }, '×'),
     h('input', { value: r.label || '', placeholder: '角色', oninput: (e) => { r.label = e.target.value; } }),
-    h('div.row', { style: { gap: '2px' } }, h('button.btn.small', { disabled: i === 0, onclick: () => { [tray[i - 1], tray[i]] = [tray[i], tray[i - 1]]; renderTray(); } }, '←'), h('button.btn.small', { disabled: i === tray.length - 1, onclick: () => { [tray[i + 1], tray[i]] = [tray[i], tray[i + 1]]; renderTray(); } }, '→')))) : [h('div.small.muted', '还没有参考图：不放参考图就是文生图')]));
+    h('div.row', h('button.btn.small', { title: '往前', disabled: i === 0, onclick: () => { [tray[i - 1], tray[i]] = [tray[i], tray[i - 1]]; renderTray(); } }, '←'), h('button.btn.small', { title: '往后', disabled: i === tray.length - 1, onclick: () => { [tray[i + 1], tray[i]] = [tray[i], tray[i + 1]]; renderTray(); } }, '→')))) : [h('div.small.muted', '还没有参考图：不放参考图就是文生图')]));
 }
 
 async function loadSelections() {
@@ -87,7 +127,7 @@ async function loadContext() {
     const tk = ctx.assets.filter((a) => a.kind === 'tk_image' && a.localPath);
     const brandImgs = ctx.assets.filter((a) => a.kind === 'brand_image' && a.localPath);
     const others = ctx.assets.filter((a) => ['upload', 'screenshot'].includes(a.kind) && a.localPath);
-    const strip = (title, list, role) => h('div', h('div.small.muted', title), list.length ? h('div.row', list.map((a) => h('img.thumb', { src: local(a), title: a.label, style: { cursor: 'pointer' }, onclick: () => addRef({ assetId: a.id, thumb: local(a), label: role }) }))) : h('div.small.muted', '（没有；到打样名单的“素材”页整理或上传）'));
+    const strip = (title, list, role) => h('div', h('div.strip-title', title), list.length ? h('div.row', list.map((a) => h('img.thumb', { src: local(a), title: a.label, onclick: () => addRef({ assetId: a.id, thumb: local(a), label: role }) }))) : h('div.small.muted', '（没有；到打样名单的“素材”页整理或上传）'));
     sourcesBox.replaceChildren(strip('TK 参考图（已下载到主机）', tk, '版型参考（TK 爆款）'), ...[strip('大牌参考图', brandImgs, '设计语言参考（大牌）'), others.length ? strip('其他上传', others, '') : null].filter(Boolean));
     if (tk[0]) addRef({ assetId: tk[0].id, thumb: local(tk[0]), label: '版型参考（TK 爆款）' });
     if (brandImgs[0]) addRef({ assetId: brandImgs[0].id, thumb: local(brandImgs[0]), label: '设计语言参考（大牌）' });
@@ -108,8 +148,8 @@ function renderBrandRefs() {
   const refs = (ctx.selection.fusion?.brandRefs || []).map((r) => ({ ...r }));
   if (!refs.length) refs.push({});
   const box = document.getElementById('brandRefs');
-  const draw = () => box.replaceChildren(...refs.map((r, i) => h('div.row', { style: { marginBottom: '4px' } }, h('input', { placeholder: '官网商品页 https://…', value: r.url || '', oninput: (e) => { r.url = e.target.value; }, style: { flex: 2 } }), h('input', { placeholder: '对照款名', value: r.title || '', oninput: (e) => { r.title = e.target.value; }, style: { flex: 1 } }), h('input', { placeholder: '借鉴点', value: r.borrow || '', oninput: (e) => { r.borrow = e.target.value; }, style: { flex: 1 } }), h('button.btn.small.ghost', { onclick: () => { refs.splice(i, 1); draw(); } }, '删'))),
-    h('div.row', h('button.btn.small', { onclick: () => { refs.push({}); draw(); } }, '再加一条'), h('button.btn.small.primary', { onclick: act(null, async () => { await api(`/api/selections/${ctx.selection.id}`, { method: 'PUT', body: { brandRefs: refs.filter((r) => r.url || r.title) } }); toast('已保存'); ctx = await api(`/api/selections/${selectionId}`); renderReadiness(); }) }, '保存')));
+  const draw = () => box.replaceChildren(...refs.map((r, i) => h('div.bref', h('input', { placeholder: '官网商品页 https://…', value: r.url || '', oninput: (e) => { r.url = e.target.value; } }), h('input', { placeholder: '对照款名', value: r.title || '', oninput: (e) => { r.title = e.target.value; } }), h('input', { placeholder: '借鉴点', value: r.borrow || '', oninput: (e) => { r.borrow = e.target.value; } }), h('button.btn.small.ghost', { title: '删掉这一条', onclick: () => { refs.splice(i, 1); draw(); } }, '删'))),
+    h('div.row.bref-actions', h('button.btn.small.ghost', { onclick: () => { refs.push({}); draw(); } }, '＋ 再加一条'), h('button.btn.small.primary.right', { onclick: act(null, async () => { await api(`/api/selections/${ctx.selection.id}`, { method: 'PUT', body: { brandRefs: refs.filter((r) => r.url || r.title) } }); toast('已保存'); ctx = await api(`/api/selections/${selectionId}`); renderReadiness(); }) }, '保存')));
   draw();
 }
 
@@ -143,7 +183,7 @@ async function sizeHint() {
 async function loadGallery() {
   const q = selectionId ? `selectionId=${selectionId}` : 'selectionId=';
   generations = (await api(`/api/generations?${q}&limit=60`)).generations;
-  document.getElementById('gallery').replaceChildren(...(generations.length ? generations.map(genCard) : [h('div.empty', '还没有生成记录')]));
+  document.getElementById('gallery').replaceChildren(...(generations.length ? generations.map(genCard) : [h('div.empty', '还没有生成记录。放好参考图、写好提示词，点「生成」。')]));
   renderReadiness();
 }
 
@@ -152,15 +192,15 @@ function genCard(g) {
   const stateTone = { done: 'green', running: 'violet', queued: 'blue', failed: 'red', uncertain: 'orange' }[g.status] || '';
   const stateText = { done: '完成', running: '生成中', queued: '排队', failed: '失败', uncertain: '结果不确定' }[g.status] || g.status;
   return h(`div.gen${g.isFinal ? '.final' : ''}`,
-    img ? h('a', { href: img, target: '_blank' }, h('img', { src: img, loading: 'lazy' })) : h('div', { style: { padding: '40px 10px', textAlign: 'center', color: 'var(--muted)' } }, g.kind === 'compare' ? '对照图' : stateText),
+    img ? h('a', { href: img, target: '_blank' }, h('img', { src: img, loading: 'lazy' })) : h('div.gen-ph', g.kind === 'compare' ? '对照图' : stateText),
     h('div.body',
       h('div.row', h(`span.tag.${stateTone}`, stateText), h('span.tag', g.kind === 'compare' ? '对照图' : g.kind), g.isFinal ? h('span.tag.green', '定稿') : null, h('span.muted.right', TK.ago(g.createdAt))),
       h('div.small.muted', `${g.size || ''} ${g.quality ? `· ${g.quality}` : ''} ${g.ratio ? `· ${g.ratio}` : ''} · 参考 ${g.refs.length} 张`),
       g.requestId ? h('div.small.mono', `请求 ID ${g.requestId}`) : null,
       Object.keys(g.usage || {}).length ? h('div.small.muted', `usage ${JSON.stringify(g.usage)}`) : null,
-      g.error ? h('div.small', { style: { color: g.status === 'done' ? 'var(--orange)' : 'var(--red)' } }, g.error) : null,
+      g.error ? h(`div.small.gen-err${g.status === 'done' ? '.warn' : ''}`, g.error) : null,
       g.kind !== 'compare' ? h('details', h('summary.small', '提示词'), h('div.small', g.prompt)) : null,
-      h('div.row', { style: { marginTop: '6px' } },
+      h('div.row.gen-acts',
         g.status === 'done' && g.kind !== 'compare' ? h('button.btn.small', { onclick: act(null, async () => { await api(`/api/generations/${g.id}`, { method: 'PUT', body: { isFinal: !g.isFinal } }); loadGallery(); }) }, g.isFinal ? '取消定稿' : '设为定稿') : null,
         g.status === 'done' ? h('button.btn.small', { onclick: () => addRef({ generationId: g.id, thumb: img, label: '上一版溶图' }) }, '作为参考继续改') : null,
         g.status === 'done' ? h('a.btn.small', { href: `${img}?download=1` }, '下载') : null,
@@ -208,9 +248,9 @@ function openCompare() {
     ...ctx.assets.filter((a) => a.localPath && ['tk_image', 'brand_image', 'upload', 'screenshot'].includes(a.kind)).map((a) => ({ id: `a:${a.id}`, src: local(a), label: a.kind === 'tk_image' ? 'TK 参考' : a.kind === 'brand_image' ? '大牌参考' : a.label })),
     ...generations.filter((g) => g.status === 'done' && g.kind !== 'compare').map((g) => ({ id: `g:${g.id}`, src: `/files/generations/${g.id}`, label: g.isFinal ? '溶图（定稿）' : '溶图' })),
   ];
-  const pick = (name, prefer) => h('label.field', h('span', name), h('select', { name }, options.map((o) => h('option', { value: o.id, selected: o.label.startsWith(prefer) }, `${o.label} · ${o.id.slice(2, 10)}`))));
-  const preview = h('canvas', { style: { width: '100%', border: '1px solid var(--line)', borderRadius: '6px' } });
-  const form = h('form.col', h('div.grid3', pick('tk', 'TK'), pick('brand', '大牌'), pick('ours', '溶图（定稿）')), h('div.row', h('button.btn', { type: 'button', onclick: act(null, draw) }, '预览'), h('button.btn.primary', '保存对照图')), preview);
+  const pick = (name, prefer, label) => h('label.field', h('span', label), h('select', { name }, options.map((o) => h('option', { value: o.id, selected: o.label.startsWith(prefer) }, `${o.label} · ${o.id.slice(2, 10)}`))));
+  const preview = h('canvas.cmp-preview');
+  const form = h('form.col', h('div.grid3', pick('tk', 'TK', '左：TK 爆款（版型参考）'), pick('brand', '大牌', '中：大牌（设计语言参考）'), pick('ours', '溶图（定稿）', '右：我们的溶图')), h('div.row', h('button.btn', { type: 'button', onclick: act(null, draw) }, '预览'), h('button.btn.primary', '保存对照图')), preview);
   const m = TK.modal(`对照图 · ${s.styleCode}`, form, { width: 'min(1100px,100%)' });
   async function draw() {
     const ids = [form.tk.value, form.brand.value, form.ours.value];
@@ -250,7 +290,7 @@ function openCompare() {
 
 async function init() {
   config = await api('/api/config');
-  if (!config.seedream.configured) document.getElementById('cfgWarn').replaceChildren(h('section.block', { style: { background: 'var(--red2)' } }, h('b', '还没有配置 Seedream。'), ' 在 Mac 主机的 .env 里填 ARK_API_KEYS（火山方舟 API Key）后重启服务；Key 只存在主机上，不会发到浏览器。'));
+  if (!config.seedream.configured) document.getElementById('cfgWarn').replaceChildren(h('div.notice.red', h('b', '还没有配置 Seedream。'), ' 在 Mac 主机的 .env 里填 ARK_API_KEYS（火山方舟 API Key）后重启服务；Key 只存在主机上，不会发到浏览器。'));
   document.getElementById('template').replaceChildren(...Object.entries(config.promptTemplates).map(([k, l]) => h('option', { value: k }, l)));
   document.getElementById('quality').replaceChildren(...config.seedream.qualities.map((q) => h('option', { selected: q === config.seedream.defaultQuality }, q)));
   document.getElementById('ratio').replaceChildren(...config.seedreamOptions.ratios.map((r) => h('option', { selected: r === config.seedream.defaultSize }, r)));

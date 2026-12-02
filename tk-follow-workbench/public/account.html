@@ -5,21 +5,46 @@
 <title>账号 · 后手跟款工作台</title>
 <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
 <script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 账号页：两张表单卡等高，保存按钮压到卡片底部 */
+.account-forms>.block{display:flex;flex-direction:column}
+.account-forms form{display:flex;flex-direction:column;flex:1}
+.account-forms .profile-tool{margin:-4px 0 12px}
+.account-forms .form-foot{margin-top:auto;padding-top:8px}
+#profiles{overflow-wrap:anywhere}
+#users{min-width:760px}
+#users td:nth-child(2){min-width:9em}
+#users td{vertical-align:middle}
+#users .actions-cell .row{flex-wrap:nowrap}
+</style>
 </head>
 <body>
-<main style="max-width:900px">
-  <h1>账号</h1>
-  <p class="lead">项目、品牌、商品、生图结果全团队共享；账号用来登录、记录谁做了什么，以及绑定你自己的 Ego 浏览器配置（Echotik 账号只能在一处登录，一般全组共用一个配置即可）。</p>
-  <section class="block"><header><h2>我的资料</h2></header>
-    <form class="col" id="me">
-      <div class="grid2"><label class="field"><span>显示名</span><input name="displayName"></label><label class="field"><span>Ego 浏览器配置 ID（留空用默认）</span><input name="egoProfileId" placeholder="Default"></label></div>
-      <div class="row"><button class="btn primary">保存</button><button class="btn" type="button" id="btnProfiles">读取主机上的浏览器配置</button><span class="small muted" id="profiles"></span><span class="grow"></span><button class="btn" type="button" id="btnLogout">退出登录</button></div>
-    </form>
+<main>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">系统</p><h1>账号</h1>
+      <p class="lead">项目、品牌、商品、生图结果全团队共享；账号用来登录、记录谁做了什么，以及绑定你自己的 Ego 浏览器配置（Echotik 账号只能在一处登录，一般全组共用一个配置即可）。</p></div>
+    <div class="actions"><button class="btn" type="button" id="btnLogout">退出登录</button></div>
+  </header>
+  <div class="grid2 account-forms">
+    <section class="block"><header><div><h2>我的资料</h2></div></header>
+      <form id="me">
+        <label class="field"><span>显示名</span><input name="displayName"></label>
+        <label class="field"><span>Ego 浏览器配置 ID（留空用默认）</span><input name="egoProfileId" placeholder="Default"></label>
+        <div class="row profile-tool"><button class="btn small" type="button" id="btnProfiles">读取主机上的浏览器配置</button><span class="small muted" id="profiles"></span></div>
+        <div class="row form-foot"><button class="btn primary">保存</button></div>
+      </form>
+    </section>
+    <section class="block"><header><div><h2>改密码</h2><p>改完后其他电脑需要重新登录。</p></div></header>
+      <form id="pw">
+        <label class="field"><span>原密码</span><input name="oldPassword" type="password" autocomplete="current-password" placeholder="原密码"></label>
+        <label class="field"><span>新密码</span><input name="newPassword" type="password" autocomplete="new-password" placeholder="新密码（至少 6 位）"></label>
+        <div class="row form-foot"><button class="btn primary">修改</button></div>
+      </form>
+    </section>
+  </div>
+  <section class="block hidden" id="admin"><header><div><h2>全部账号（管理员）</h2><p>停用或改密码会让这个人所有电脑上立即退出。</p></div></header>
+    <div class="table-wrap"><table class="data" id="users"><thead><tr><th>用户名</th><th>显示名</th><th>角色</th><th>Ego 配置</th><th>注册</th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
-  <section class="block"><header><h2>改密码</h2></header>
-    <form class="row" id="pw"><input name="oldPassword" type="password" placeholder="原密码" style="max-width:200px"><input name="newPassword" type="password" placeholder="新密码（至少 6 位）" style="max-width:220px"><button class="btn">修改</button></form>
-  </section>
-  <section class="block hidden" id="admin"><header><div><h2>全部账号（管理员）</h2><p>停用或改密码会让这个人所有电脑上立即退出。</p></div></header><table class="data" id="users"><thead><tr><th>用户名</th><th>显示名</th><th>角色</th><th>Ego 配置</th><th>注册</th><th></th></tr></thead><tbody></tbody></table></section>
 </main>
 <script>
 const { h, api, act, toast, fail } = TK;
@@ -31,11 +56,14 @@ async function load() {
   if (s.user.role === 'admin') {
     document.getElementById('admin').classList.remove('hidden');
     const { users } = await api('/api/users');
-    document.querySelector('#users tbody').replaceChildren(...users.map((u) => h('tr', h('td', u.username), h('td', u.displayName), h('td', u.role === 'admin' ? '管理员' : '成员'), h('td', u.egoProfileId || '默认'), h('td', TK.time(u.createdAt)),
-      h('td', h('div.row', u.id === s.user.id ? h('span.small.muted', '自己') : [
+    const rows = users.map((u) => h('tr', h('td.nowrap', h('b', u.username)), h('td', u.displayName),
+      h('td.nowrap', h('span.tag' + (u.role === 'admin' ? '.blue' : ''), u.role === 'admin' ? '管理员' : '成员'), u.disabled ? [' ', h('span.tag.red', '已停用')] : null),
+      h('td', u.egoProfileId || h('span.muted', '默认')), h('td.nowrap.muted', TK.time(u.createdAt)),
+      h('td.actions-cell', h('div.row', u.id === s.user.id ? h('span.small.muted', '自己') : [
         h('button.btn.small', { onclick: act(null, async () => { await api(`/api/users/${u.id}`, { method: 'PUT', body: { role: u.role === 'admin' ? 'member' : 'admin' } }); load(); }) }, u.role === 'admin' ? '取消管理员' : '设为管理员'),
         h('button.btn.small', { onclick: act(null, async () => { const pw = prompt(`给 ${u.username} 设新密码（至少 6 位）`); if (!pw) return; await api(`/api/users/${u.id}`, { method: 'PUT', body: { newPassword: pw } }); toast('已重置'); }) }, '重置密码'),
-        h('button.btn.small.danger', { onclick: act(null, async () => { await api(`/api/users/${u.id}`, { method: 'PUT', body: { disabled: !u.disabled } }); load(); }) }, u.disabled ? '启用' : '停用')])))));
+        h('button.btn.small.danger', { onclick: act(null, async () => { await api(`/api/users/${u.id}`, { method: 'PUT', body: { disabled: !u.disabled } }); load(); }) }, u.disabled ? '启用' : '停用')]))));
+    document.querySelector('#users tbody').replaceChildren(...(rows.length ? rows : [h('tr', h('td.empty', { colSpan: 6 }, '还没有账号'))]));
   }
 }
 document.getElementById('me').onsubmit = act(null, async (e) => { e.preventDefault(); await api('/api/me', { method: 'PUT', body: Object.fromEntries(new FormData(e.target)) }); toast('已保存'); });

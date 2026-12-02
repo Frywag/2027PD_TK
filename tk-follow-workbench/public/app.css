@@ -27,7 +27,8 @@
      表单   input/select/textarea  label.field > span  label.inline
      标签   .tag(.green/.orange/.red/.blue/.violet)  .state(.todo/.partial/.done/.running/.blocked)
             .round-chip(.pass/.fail/.pool/.pending)  .dot(.green/...)  .chips
-     数据   table.data（放进 .table-wrap）  .kv  .stat  .feed  .logs  .progress  .heat
+     数据   table.data（放进 .table-wrap；tr.click = 可点的行）  .kv  .stat  .feed  .logs  .progress
+            .heat（td.na = 空格子）  .legend（> span > i 色块 + 文字）
      其他   .tabs(分段控件)  .modal  .toast  .cards/.card  .gen  .ref-tray/.ref  .dropzone
             .list-item(.on)  .empty  .notice(.red/.orange/.green/.blue)  .thumb(.lg)
 
@@ -78,12 +79,17 @@
             （代替内联 style="background:var(--red2)"；卡片里的浅底分组直接用嵌套 .block）
      状态圆点：<span class="dot green"></span>
      热力格：<td style="--heat:0.62">…</td>  0–1，CSS 按强调色上色（代替内联 color-mix 背景）
+            空格子加 .na（不可点、细描边）；行名在窄屏横滑时吸附在左边
+     图例：<div class="legend"><span><i style="background:…"></i>说明</span>…</div>
             h() 里写成字符串：h('td', { style: `--heat:${k}` }, …)
      不换行：<td class="nowrap">  大按钮：.btn.large  通栏按钮：.btn.wide
 
    四、约定
      一页只放一个 .btn.primary；危险操作用 .btn.danger。
      表格一律包 .table-wrap（表头吸顶、窄屏横向滚动），不要让页面横向滚动。
+     .toolbar 里的 select/input 按内容宽度，不再撑满一行。
+     网格（.grid2/.cards…）里的 .empty 自动占满整行；内容为空的 .tag 自动隐藏。
+     页头 .page-head > .grow 至少 520px，操作区放得下时贴在右下，放不下才换到下一行。
      间距用 .page-head / .block / 网格自带的间距，少写内联 margin。
      手机宽度（≤680px）下 .grid2/.grid3 变一列、.grid4 变两列，内联 grid-template-columns 也会被覆盖。
    ========================================================================== */
@@ -230,11 +236,13 @@ p{margin:0 0 10px}
 .page-head{display:flex;flex-wrap:wrap;align-items:flex-end;gap:16px 24px;margin:0 0 32px}
 .page-head .lead{margin-bottom:0}
 .page-head h1{margin-bottom:10px}
+.page-head>.grow{flex:1 1 520px}
 .actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;min-width:0}
 .section-title{font-size:21px;line-height:1.2;font-weight:600;letter-spacing:-.02em;margin:8px 0 6px}
 .section-sub{color:var(--text-2);margin:0 0 16px}
 .section-title:not(:has(+ .section-sub)){margin-bottom:16px}
 .toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0 0 16px;min-width:0}
+.toolbar>:is(select,input:not([type=checkbox]):not([type=radio])){width:auto;flex:0 1 auto;min-width:0}
 .toolbar.raised{background:var(--surface);border-radius:16px;padding:10px 12px 10px 16px;box-shadow:var(--shadow-card);margin-bottom:var(--gap)}
 .hero{background:var(--surface);border-radius:24px;box-shadow:var(--shadow-card);padding:44px 48px 40px;margin:0 0 var(--gap);overflow:clip;position:relative}
 .hero::after{content:"";position:absolute;inset:auto -10% -60% 40%;height:120%;background:radial-gradient(closest-side,var(--accent-tint),transparent);pointer-events:none}
@@ -343,6 +351,7 @@ label.tag:has(input:checked){background:var(--accent-tint);color:var(--accent)}
 .tag.orange{background:var(--orange-fill);color:var(--orange-text)}
 .tag.red{background:var(--red-fill);color:var(--red-text)}
 .tag.blue{background:var(--blue-fill);color:var(--blue-text)}
+.tag:empty{display:none}
 .tag.violet{background:var(--purple-fill);color:var(--purple-text)}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--text-3);flex:none;vertical-align:middle}
 .dot.green{background:var(--green-solid)}.dot.orange{background:var(--orange-solid)}.dot.red{background:var(--red-solid)}.dot.blue{background:var(--blue-solid)}.dot.violet{background:var(--purple-solid)}
@@ -373,6 +382,7 @@ table.data tbody tr:hover>td{background:var(--fill-soft)}
 table.data td.num,table.data th.num{text-align:right;white-space:nowrap}
 table.data td>select{width:auto;max-width:220px}
 table.data img,.thumb{max-width:none}
+table.data tbody tr.click{cursor:pointer}
 table.data tr.detail>td{background:var(--fill-soft)}
 table.data tr.detail:hover>td{background:var(--fill-soft)}
 table.data th:first-child,table.data td:first-child{padding-left:16px}
@@ -383,6 +393,7 @@ table.data th:last-child,table.data td:last-child{padding-right:16px}
 .thumb{width:52px;height:68px;object-fit:cover;border-radius:8px;background:var(--fill);display:block;flex:none}
 .thumb.lg{width:120px;height:160px;border-radius:12px}
 .empty{color:var(--text-2);padding:28px 16px;text-align:center;font-size:14px}
+:is(.grid2,.grid3,.grid4,.cards)>.empty{grid-column:1/-1}
 
 .kv{display:grid;grid-template-columns:minmax(96px,128px) minmax(0,1fr);gap:10px 16px;margin:0;font-size:13px;line-height:1.5}
 .kv dt{color:var(--text-2)}
@@ -495,6 +506,8 @@ table.data th:last-child,table.data td:last-child{padding-right:16px}
 .ref .idx{position:absolute;top:6px;left:6px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;font-weight:600;line-height:18px;padding:0 7px;border-radius:var(--r-pill);-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px)}
 .ref .x{position:absolute;top:4px;right:4px;border:0;background:rgba(0,0,0,.5);color:#fff;border-radius:50%;width:22px;height:22px;cursor:pointer;line-height:22px;padding:0;font-size:13px;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);transition:background-color .2s ease}
 .ref .x:hover{background:rgba(0,0,0,.75)}
+.ref .row{gap:4px;margin-top:4px}
+.ref .row .btn{flex:1;padding:0;min-height:24px}
 .ref input{width:96px;font-size:11px;padding:3px 6px;min-height:0;margin-top:4px;border-radius:7px}
 .dropzone{border:1.5px dashed var(--separator);border-radius:14px;padding:20px;text-align:center;color:var(--text-2);cursor:pointer;background:var(--fill-soft);transition:border-color .2s ease,background-color .2s ease,color .2s ease}
 .dropzone:hover{border-color:var(--text-3)}
@@ -512,6 +525,13 @@ table.data th:last-child,table.data td:last-child{padding-right:16px}
 .heat td.opp{box-shadow:inset 0 0 0 2px var(--orange-solid)}
 .heat td.opp:hover{box-shadow:inset 0 0 0 2px var(--orange-solid),0 0 0 3px var(--orange-fill)}
 .heat td .n{font-weight:600;font-size:14px;letter-spacing:-.01em}
+.heat td.na,.heat td.na:hover{cursor:default;background:transparent;color:var(--text-3);box-shadow:inset 0 0 0 1px var(--hairline)}
+.heat td:focus-visible{outline:none;box-shadow:inset 0 0 0 2px var(--accent),0 0 0 3px var(--ring)}
+.heat tr>th:first-child{position:sticky;left:0;z-index:1;background:var(--surface)}
+/* 图例：色块 + 说明，自动换行 */
+.legend{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;font-size:12px;line-height:1.5;color:var(--text-2)}
+.legend>span{display:inline-flex;align-items:baseline;gap:6px;min-width:0}
+.legend i{display:inline-block;width:14px;height:10px;border-radius:3px;flex:none;align-self:flex-start;margin-top:4px}
 
 /* ---------- 左右分栏列表 ---------- */
 .split{display:grid;grid-template-columns:340px minmax(0,1fr);gap:var(--gap);align-items:start}

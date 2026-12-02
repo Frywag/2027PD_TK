@@ -23,7 +23,7 @@
       if (part.length < 2) continue; // 'span.tag.' 这种空类名直接跳过
       if (part[0] === '.') el.classList.add(part.slice(1)); else if (part[0] === '#') el.id = part.slice(1);
     }
-    if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { children.unshift(attrs); attrs = {}; }
+    if ((attrs || attrs === 0) && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { children.unshift(attrs); attrs = {}; }
     for (const [k, v] of Object.entries(attrs || {})) {
       if (v == null || v === false) continue;
       if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
