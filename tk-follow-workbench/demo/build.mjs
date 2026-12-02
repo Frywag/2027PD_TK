@@ -2,7 +2,7 @@
 /* 生成演示版：把 public/ 的真实页面拷到 demo/dist/，路径改成相对路径，注入演示运行时和录制数据。
    用法：node demo/record/record.mjs   （先录数据，生成 demo/data/fixtures.json）
          node demo/build.mjs            （再打包，输出 demo/dist/）
-   demo/dist/工作台演示.html 是入口（说明页），其他文件和它放在同一个文件夹。 */
+   demo/dist/tk-demo.html 是发布成 Artifact 时的入口（说明页片段）；本地双击用 demo/dist/打开演示.html。其他文件和它放在同一个文件夹。 */
 import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, copyFileSync, existsSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -84,6 +84,8 @@ let launcher = readFileSync(join(DEMO, 'launcher.html'), 'utf8');
 launcher = launcher.replace('{{BUILD}}', `数据录制于 ${stamp}${commit ? ` · 代码版本 ${commit}` : ''}`).replace('{{PROJECT_ID}}', String(data.project?.id || ''))
   .replace('{{SELECTION_ID}}', String(data.actions.map((x) => x.match?.bodyHint?.selectionId).find(Boolean) || ''));
 writeFileSync(join(OUT, ENTRY), launcher);
+// 本地双击打开用的完整页面（发 zip 给别人时用这个当入口；发布成 Artifact 时用上面那个片段）
+writeFileSync(join(OUT, '打开演示.html'), `<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n</head>\n<body>\n${launcher}\n</body>\n</html>\n`);
 
 // ---- 汇总 ----
 const files = readdirSync(OUT);
