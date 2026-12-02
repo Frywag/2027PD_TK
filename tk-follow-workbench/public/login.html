@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script>
+</head>
+<body>
+<main style="max-width:420px;padding-top:12vh">
+  <h1>后手跟款工作台</h1>
+  <p class="lead" id="hint">用账号登录。第一个注册的账号是管理员。</p>
+  <div class="tabs"><button class="on" data-mode="login">登录</button><button data-mode="register">注册</button></div>
+  <form class="block col" id="form">
+    <label class="field"><span>用户名</span><input name="username" autocomplete="username" required></label>
+    <label class="field"><span>密码</span><input name="password" type="password" autocomplete="current-password" required></label>
+    <label class="field reg hidden"><span>显示名</span><input name="displayName"></label>
+    <label class="field reg hidden" id="inviteRow"><span>邀请码（主机 .env 里的 ACCESS_TOKEN）</span><input name="inviteCode"></label>
+    <button class="btn primary" id="submit">登录</button>
+  </form>
+</main>
+<script>
+const { api, toast, fail } = TK;
+let mode = 'login';
+const next = new URLSearchParams(location.search).get('next') || '/';
+function setMode(m) {
+  mode = m;
+  document.querySelectorAll('.tabs button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+  document.querySelectorAll('.reg').forEach((el) => el.classList.toggle('hidden', m !== 'register'));
+  document.getElementById('submit').textContent = m === 'register' ? '注册并登录' : '登录';
+}
+document.querySelectorAll('.tabs button').forEach((b) => { b.onclick = () => setMode(b.dataset.mode); });
+api('/api/auth/status').then((s) => {
+  if (s.user) location.href = next;
+  if (!s.accountsEnabled) { setMode('register'); document.getElementById('hint').textContent = '还没有任何账号。现在注册的第一个账号是管理员。'; }
+  if (!s.inviteRequired) document.getElementById('inviteRow').remove();
+}).catch(fail);
+document.getElementById('form').onsubmit = async (e) => {
+  e.preventDefault();
+  const body = Object.fromEntries(new FormData(e.target));
+  try {
+    await api(mode === 'register' ? '/api/auth/register' : '/api/auth/login', { method: 'POST', body });
+    location.href = next.startsWith('/') ? next : '/';
+  } catch (error) { toast(error.message, { error: true }); }
+};
+</script>
+</body>
+</html>

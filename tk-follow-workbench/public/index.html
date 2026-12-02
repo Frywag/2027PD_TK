@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>流程看板 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+</head>
+<body>
+<main>
+  <div class="row" style="margin-bottom:6px">
+    <div class="grow"><h1>后手跟随爆款 · 流程看板</h1>
+      <p class="lead">确定性来自 TikTok 已验证的爆款：品牌设计语言 → Echotik 榜单 top1000 → 人群×场景格子 → 8 轮漏斗 → 竞品定价 → TK 素材 → 溶图 → 卖点文案。每一步的状态都从数据里算出来，后台任务实时推送。</p></div>
+  </div>
+  <section class="block" id="projectBar">
+    <div class="row"><div id="picker"></div>
+      <button class="btn" id="btnSettings">项目设置</button>
+      <button class="btn" id="btnNew">新建项目</button>
+      <span class="grow"></span>
+      <button class="btn primary" id="btnChainA" title="筛选 top1000 → 打标 → 归格 → 漏斗，到人工复核停下">一键推进：筛选 → 漏斗</button>
+      <button class="btn" id="btnChainB" title="以图搜款补竞品 → 整理素材 → 文案草稿">选品后推进：竞品 → 素材 → 文案</button>
+    </div>
+  </section>
+  <section id="onboard" class="block hidden"></section>
+  <section class="steps" id="steps"></section>
+  <div class="grid2" style="margin-top:14px">
+    <section class="block"><header><div><h2>这个项目的后台任务</h2><p>采集、打标、漏斗、生图都在主机上跑；关掉网页不影响。</p></div><a href="/jobs.html" class="btn small">全部任务</a></header><div id="jobs" class="col"></div></section>
+    <section class="block"><header><div><h2>动态</h2><p>谁在什么时候做了什么。</p></div></header><div id="events" class="feed"></div></section>
+  </div>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let project = null;
+let config = null;
+
+async function load() {
+  const id = TK.projectId();
+  if (!id) return renderEmpty();
+  try {
+    const data = await api(`/api/projects/${id}`);
+    project = data.project;
+    renderSteps(data.steps, data.brands);
+    renderJobs();
+    renderEvents();
+  } catch (e) { fail(e); }
+}
+
+function renderEmpty() {
+  const box = document.getElementById('onboard');
+  box.classList.remove('hidden');
+  box.replaceChildren(
+    h('h2', '第一次使用'),
+    h('ol', h('li', '到「1 品牌语言」页导入 24 个种子品牌（P5 品牌清单 + 官网中位价），确认中位价门槛（默认 $180）。'),
+      h('li', '点上面的「新建项目」，一个项目就是一批跟款（例如“2027 春夏连衣裙”）。'),
+      h('li', '到「2 榜单」采集或导入 Echotik 商品榜，然后点「一键推进」。')),
+    h('div.row', h('button.btn.primary', { onclick: act(null, async () => { const r = await api('/api/brands/seed', { method: 'POST' }); toast(`导入 ${r.added} 个品牌`); }) }, '导入种子品牌'), h('button.btn', { onclick: () => openSettings(true) }, '新建项目')));
+  document.getElementById('steps').replaceChildren();
+}
+
+const QUICK = {
+  brands: [['算设计语言', () => TK.runJob('brand.language', { params: { brandIds: project.brandIds } })]],
+  echotik: [['筛选 top1000', () => TK.runJob('products.filter')], ['打标', () => TK.runJob('products.tag')]],
+  grid: [['重新归格', () => TK.runJob('grid.assign')]],
+  funnel: [['跑漏斗', () => TK.runJob('funnel.run')]],
+  competitors: [['以图搜款补竞品', () => TK.runJob('competitors.collect')]],
+  assets: [['整理素材', () => TK.runJob('assets.collect')]],
+  fusion: [],
+  copy: [['生成文案草稿', () => TK.runJob('copy.generate')]],
+};
+
+function renderSteps(steps, brands) {
+  document.getElementById('onboard').classList.add('hidden');
+  const box = document.getElementById('steps');
+  box.replaceChildren(...steps.map((s) => h(`div.step.${s.state}`,
+    h('div.row', h('span.no', `步骤 ${s.no}`), h(`span.state.${s.state}.right`, TK.STATE[s.state] || s.state)),
+    h('h3', s.title),
+    h('div.goal', s.goal),
+    h('div.metrics', Object.entries(s.metrics || {}).map(([k, v]) => h('span.tag', `${k} ${v}`))),
+    ...(s.hints || []).slice(0, 2).map((t) => h('div.hint', t)),
+    s.runningJob ? TK.jobLine(s.runningJob) : null,
+    s.blockedJob ? h('div.row', h('button.btn.small.primary', { onclick: act(null, async () => { await api(`/api/jobs/${s.blockedJob.id}/resume`, { method: 'POST' }); toast('已重新排队'); load(); }) }, '已处理，继续'), h('a.small', { href: `/jobs.html?id=${s.blockedJob.id}` }, '看日志')) : null,
+    h('div.row', h('a.btn.small', { href: `${s.page.split('#')[0]}?project=${project.id}${s.page.includes('#') ? `#${s.page.split('#')[1]}` : ''}` }, '打开'),
+      ...(QUICK[s.key] || []).map(([label, fn]) => h('button.btn.small', { onclick: act(null, async () => { await fn(); load(); }) }, label))))));
+  const brandNames = brands.map((b) => b.name).join('、') || '未选';
+  document.getElementById('btnSettings').title = `目标品牌：${brandNames}`;
+}
+
+async function renderJobs() {
+  const { jobs } = await api(`/api/jobs?projectId=${project.id}&limit=12`);
+  document.getElementById('jobs').replaceChildren(...(jobs.length ? jobs.map(TK.jobLine) : [h('div.empty', '还没有任务')]));
+}
+async function renderEvents() {
+  const { events } = await api(`/api/events?projectId=${project.id}&limit=60`);
+  document.getElementById('events').replaceChildren(...events.map((e) => h(`div.${e.level}`, h('span.muted', TK.time(e.createdAt)), ' ', e.actor ? h('b', `${e.actor} `) : null, e.detail || e.type)));
+}
+
+async function openSettings(isNew = false) {
+  config = config || await api('/api/config');
+  const { brands, threshold } = await api('/api/brands');
+  const p = isNew ? { name: '', category: '连衣裙', brandIds: brands.filter((b) => b.target).map((b) => b.id), params: {} } : project;
+  const f = { ...{ window: 90, topN: 1000, minSales: 1, minSales30d: 1, priceMin: '', priceMax: '' }, ...(p.params.filter || {}) };
+  const fu = { ...config.funnel.defaults, ...(p.params.funnel || {}) };
+  const input = (name, value, type = 'text', extra = {}) => h('input', { name, value: value ?? '', type, ...extra });
+  const form = h('form.col',
+    h('div.grid2', h('label.field', h('span', '项目名'), input('name', p.name)), h('label.field', h('span', '品类'), input('category', p.category))),
+    h('div.field', h('span.small.muted', `目标品牌（中位价 ≥ $${threshold} 的默认勾选；每个品牌各跑一遍漏斗）`),
+      h('div.chips', brands.map((b) => h('label.inline.tag', { title: b.languageSummary?.text || '还没有设计语言' }, h('input', { type: 'checkbox', name: 'brand', value: b.id, checked: p.brandIds.includes(b.id) }), `${b.name} $${b.medianPrice ?? '?'}${b.languageSummary ? ' ✓' : ''}`)))),
+    h('h3', '步骤 2 筛选'),
+    h('div.row', h('label.inline', '窗口', h('select', { name: 'window' }, [7, 30, 90].map((d) => h('option', { value: d, selected: Number(f.window) === d }, `近 ${d} 天`)))),
+      h('label.inline', 'top', input('topN', f.topN, 'number')), h('label.inline', '窗口销量 ≥', input('minSales', f.minSales, 'number')), h('label.inline', '近 30 天销量 ≥', input('minSales30d', f.minSales30d, 'number')),
+      h('label.inline', '价格 $', input('fPriceMin', f.priceMin, 'number', { placeholder: '不限' }), '–', input('fPriceMax', f.priceMax, 'number', { placeholder: '不限' }))),
+    h('h3', '步骤 4 漏斗阈值（选品漏斗规则与工作流 · 阈值参数）'),
+    h('div.row', h('label.inline', '价格带 $', input('priceMin', fu.priceMin, 'number'), '–', input('priceMax', fu.priceMax, 'number')),
+      h('label.inline', '价差 ≥', input('priceGap', fu.priceGap, 'number'), '倍'), h('label.inline', '达人 ≥', input('creatorsMin', fu.creatorsMin, 'number')),
+      h('label.inline', '上架 ≥', input('listedDaysMin', fu.listedDaysMin, 'number'), '天'), h('label.inline', '2–5 月销量 ≥', input('springMin', fu.springMin, 'number')),
+      h('label.inline', '差评占比 ≥', input('badShareMax', fu.badShareMax, 'number', { step: '0.05' }), '出局'),
+      h('label.inline', h('input', { type: 'checkbox', name: 'vetoHolidays', checked: fu.vetoHolidays }), '节日款否决'),
+      h('label.inline', h('input', { type: 'checkbox', name: 'twoMediumToPool', checked: fu.twoMediumToPool }), '两项“中”回池'),
+      h('label.inline', '上架晚截止', input('lateListingCutoff', fu.lateListingCutoff, 'date'))),
+    h('h3', '款号'),
+    h('label.inline', '前缀', input('styleCodePrefix', p.params.styleCodePrefix || 'QYFTK')),
+    h('div.row', h('button.btn.primary', { type: 'submit' }, isNew ? '创建' : '保存')));
+  const m = TK.modal(isNew ? '新建项目' : '项目设置', form);
+  form.addEventListener('submit', act(null, async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const n = (k) => (fd.get(k) === '' || fd.get(k) == null ? null : Number(fd.get(k)));
+    const body = {
+      name: fd.get('name'), category: fd.get('category'), brandIds: fd.getAll('brand'),
+      params: {
+        filter: { window: n('window'), topN: n('topN'), minSales: n('minSales'), minSales30d: n('minSales30d'), priceMin: n('fPriceMin'), priceMax: n('fPriceMax') },
+        funnel: { priceMin: n('priceMin'), priceMax: n('priceMax'), priceGap: n('priceGap'), creatorsMin: n('creatorsMin'), listedDaysMin: n('listedDaysMin'), springMin: n('springMin'), badShareMax: n('badShareMax'), vetoHolidays: fd.get('vetoHolidays') === 'on', twoMediumToPool: fd.get('twoMediumToPool') === 'on', lateListingCutoff: fd.get('lateListingCutoff') || '' },
+        styleCodePrefix: fd.get('styleCodePrefix') || 'QYFTK',
+      },
+    };
+    if (isNew) { const r = await api('/api/projects', { method: 'POST', body }); TK.setProject(r.project.id); await TK.projectPicker(document.getElementById('picker')); }
+    else await api(`/api/projects/${project.id}`, { method: 'PUT', body });
+    m.close(); toast('已保存'); load();
+  }));
+}
+
+document.getElementById('btnNew').onclick = () => openSettings(true);
+document.getElementById('btnSettings').onclick = () => project && openSettings(false);
+document.getElementById('btnChainA').onclick = act(document.getElementById('btnChainA'), async () => { await TK.runJob('products.filter', { chain: true }); load(); });
+document.getElementById('btnChainB').onclick = act(document.getElementById('btnChainB'), async () => { await TK.runJob('competitors.collect', { chain: true }); load(); });
+window.addEventListener('tk:project', load);
+window.addEventListener('shell:reconnected', load);
+TK.onLive((evt) => Boolean(project) && (evt.projectId === project.id || evt.kind === 'brand' || (evt.kind === 'selection' && evt.projectId === project.id)), () => load(), 600);
+TK.projectPicker(document.getElementById('picker')).then((list) => { if (!list.length) renderEmpty(); }).catch(fail);
+</script>
+</body>
+</html>

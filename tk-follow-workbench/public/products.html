@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Echotik 商品榜 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+</head>
+<body>
+<main>
+  <div class="row"><h1 class="grow">步骤 2 · Echotik 商品榜 top1000</h1><div id="picker"></div></div>
+  <p class="lead">在主机的 Ego Lite 里打开 echotik.live（用已登录的账号），带上页面自己的请求头逐页拉商品榜；也可以导入 Echotik 导出表或已有的采集结果。之后按近 90 天动销筛 top1000，再打标。</p>
+  <div class="grid2">
+    <section class="block"><header><div><h2>用 Ego Lite 采集商品榜</h2><p>一页 50 款，20 页 = 1000 款；每页之间随机等 0.8–1.2 秒，连续 20 页休息一分钟。遇到滑块、登录、配额或“访问频次异常”会停下等你处理。</p></div></header>
+      <div class="row">
+        <label class="inline">榜单<select id="cListPath"><option value="/products">商品库（按动销排序）</option><option value="/products/leaderboard/top-sold">热销榜</option><option value="/new-products">新品榜</option></select></label>
+        <label class="inline">动销周期<select id="cRange"><option value="90">近 90 天</option><option value="30">近 30 天</option><option value="7">近 7 天</option></select></label>
+        <label class="inline">页数<input type="number" id="cPages" value="20"></label>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <label class="inline grow">类目 ID<input id="cCategory" placeholder="例如女士连衣裙 842504（来自 /products/filters）"></label>
+        <label class="inline grow">关键词<input id="cKeyword" placeholder="可留空"></label>
+      </div>
+      <div class="row" style="margin-top:8px"><label class="inline"><input type="checkbox" id="cChain" checked>采完自动 筛选 → 打标 → 归格 → 漏斗</label><span class="grow"></span><button class="btn" id="btnCheck">检查 Echotik 登录</button><button class="btn primary" id="btnCollect">开始采集</button></div>
+      <div id="collectJob" style="margin-top:8px"></div>
+    </section>
+    <section class="block"><header><div><h2>导入已有数据</h2><p>认 Echotik 导出 xlsx（“商品明细/商品列表”表）、skill 的 products.json / results.json、带视觉标签的匹配 CSV、EchoTik_142款采集.csv（2–5 月月销、差评）。</p></div></header>
+      <div class="row"><input type="file" id="fileImport" accept=".xlsx,.csv,.json"><label class="inline"><input type="checkbox" id="iChain">导入后自动推进</label></div>
+      <div class="row" style="margin-top:8px">
+        <span class="small muted">仓库里的：</span>
+        <button class="btn small" data-repo="buddylove">BuddyLove 1197 款（含视觉标签）</button>
+        <button class="btn small" data-repo="echotik142">EchoTik 142 款月销/差评</button>
+        <button class="btn small" data-repo="dress100">女士连衣裙 Top100 店铺商品明细</button>
+      </div>
+    </section>
+  </div>
+  <section class="block">
+    <header><div><h2>筛选与打标</h2><p id="counts" class="small"></p></div>
+      <div class="row">
+        <button class="btn" id="btnFilter">按项目设置重新筛选</button>
+        <label class="inline">本次最多看图<input type="number" id="tagLimit" value="300"></label>
+        <button class="btn" id="btnTag">打标</button>
+        <button class="btn" id="btnGrid">归格</button>
+      </div></header>
+    <div class="row" style="margin-bottom:8px">
+      <input id="q" placeholder="搜标题 / 店铺 / ID" style="max-width:280px">
+      <label class="inline"><select id="included"><option value="1">top 名单</option><option value="0">被筛掉的</option><option value="all">全部候选</option></select></label>
+      <span class="grow"></span><span id="pager" class="row small"></span>
+    </div>
+    <div class="table-wrap"><table class="data" id="table"><thead><tr><th>#</th><th></th><th>商品</th><th class="num">价格</th><th class="num">近30天</th><th class="num">近90天</th><th class="num">GMV 30天</th><th class="num">达人</th><th>标签</th><th>格子</th><th></th></tr></thead><tbody></tbody></table></div>
+  </section>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let offset = 0;
+const limit = 100;
+let config;
+
+async function load() {
+  const pid = TK.projectId();
+  if (!pid) return;
+  const q = encodeURIComponent(document.getElementById('q').value || '');
+  const inc = document.getElementById('included').value;
+  const data = await api(`/api/projects/${pid}/products?included=${inc}&q=${q}&offset=${offset}&limit=${limit}`);
+  const c = data.counts;
+  document.getElementById('counts').textContent = `top 名单 ${c.kept} 款 · 被筛掉 ${c.dropped} · 已打标 ${c.tagged} · 已归格 ${c.gridded}`;
+  document.getElementById('pager').replaceChildren(`${data.total} 条 `, h('button.btn.small', { disabled: offset === 0, onclick: () => { offset = Math.max(0, offset - limit); load(); } }, '上一页'), ` ${offset + 1}–${Math.min(offset + limit, data.total)} `, h('button.btn.small', { disabled: offset + limit >= data.total, onclick: () => { offset += limit; load(); } }, '下一页'));
+  document.querySelector('#table tbody').replaceChildren(...data.products.map((p) => h('tr',
+    h('td.num', p.rank ?? ''), h('td', TK.img(p.cover_url)),
+    h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, p.title.slice(0, 90)), h('div.small.muted', `${p.shop} · ${p.id}`), p.filterReason ? h('div.small', h('span.tag.orange', p.filterReason)) : null),
+    h('td.num', TK.money(p.price)), h('td.num', TK.compact(p.sales_30d)), h('td.num', TK.compact(p.sales_90d)), h('td.num', TK.money(p.gmv_30d)), h('td.num', TK.num(p.creators)),
+    h('td', h('div.chips', Object.entries(p.tags || {}).filter(([k]) => ['length', 'dress_shape', 'motif', 'texture', 'collar', 'sleeve_length'].includes(k)).map(([k, v]) => h(`span.tag${(p.review || []).includes(k) ? '.orange' : ''}`, v))), p.tagSource ? h('div.small.muted', p.tagSource) : null),
+    h('td.small', p.grid ? [h('div', `${p.grid.crowd} · ${p.grid.scene}`), h('div.muted', `${p.grid.style} ${p.grid.styleName || ''}`)] : ''),
+    h('td', h('button.btn.small', { onclick: () => editTags(p) }, '改标签')))));
+}
+
+async function editTags(p) {
+  config = config || await api('/api/config');
+  const selects = Object.entries(config.axes).map(([axis, def]) => h('label.field', h('span', def.label), h('select', { name: axis }, h('option', { value: '' }, '—'), def.values.map((v) => h('option', { value: v, selected: p.tags?.[axis] === v }, v)))));
+  const form = h('form', h('div.row', TK.img(p.cover_url, 'thumb.lg'), h('div.grow.small', p.title)), h('div.grid3', selects),
+    h('label.inline', h('input', { type: 'checkbox', name: 'sp3' }), '3 秒内能看出卖点'), h('div.row', h('button.btn.primary', '保存（人工确认的标签优先）')));
+  const m = TK.modal(`改标签 · ${p.id}`, form);
+  form.onsubmit = act(null, async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const axes = Object.fromEntries(Object.keys(config.axes).map((k) => [k, fd.get(k) || '']));
+    await api(`/api/products/${p.id}/tags`, { method: 'PUT', body: { axes, sellingPoint3s: fd.get('sp3') === 'on' ? true : undefined } });
+    m.close(); toast('已保存，重新跑归格/漏斗后生效'); load();
+  });
+}
+
+async function importFile(form) {
+  const pid = TK.projectId();
+  const r = await api(`/api/projects/${pid}/products/import`, { method: 'POST', ...(form instanceof FormData ? { form } : { body: form }) });
+  toast(`导入 ${r.imported} 款${r.tagged ? `，带标签 ${r.tagged}` : ''}${r.enriched ? `，补月销/差评 ${r.enriched}` : ''}${r.job ? '，已排队筛选' : ''}`);
+  load();
+}
+document.getElementById('fileImport').onchange = act(null, async (e) => {
+  const fd = new FormData(); fd.append('file', e.target.files[0]); fd.append('chain', document.getElementById('iChain').checked ? '1' : '0');
+  await importFile(fd); e.target.value = '';
+});
+document.querySelectorAll('[data-repo]').forEach((b) => { b.onclick = act(b, () => importFile({ repoFile: b.dataset.repo, chain: document.getElementById('iChain').checked ? '1' : '0', autoFilter: b.dataset.repo === 'echotik142' ? '0' : '1' })); });
+document.getElementById('btnCollect').onclick = act(document.getElementById('btnCollect'), async () => {
+  const job = await TK.runJob('echotik.collect', { chain: document.getElementById('cChain').checked, params: {
+    listPath: document.getElementById('cListPath').value, dateRange: Number(document.getElementById('cRange').value), maxPages: Number(document.getElementById('cPages').value) || 20,
+    categoryId: document.getElementById('cCategory').value.trim(), keyword: document.getElementById('cKeyword').value.trim() } });
+  document.getElementById('collectJob').replaceChildren(TK.jobLine(job));
+});
+document.getElementById('btnCheck').onclick = act(document.getElementById('btnCheck'), async () => {
+  const r = await api('/api/host/ego/check', { method: 'POST' });
+  toast(r.loggedIn ? 'Echotik 已登录' : `Echotik 没有登录或被拦：${JSON.stringify(r.gate || {}).slice(0, 160)}`, { error: !r.loggedIn });
+});
+document.getElementById('btnFilter').onclick = act(document.getElementById('btnFilter'), () => TK.runJob('products.filter'));
+document.getElementById('btnTag').onclick = act(document.getElementById('btnTag'), () => TK.runJob('products.tag', { params: { limit: Number(document.getElementById('tagLimit').value) || 0 } }));
+document.getElementById('btnGrid').onclick = act(document.getElementById('btnGrid'), () => TK.runJob('grid.assign'));
+document.getElementById('q').oninput = TK.debounce(() => { offset = 0; load(); }, 300);
+document.getElementById('included').onchange = () => { offset = 0; load(); };
+window.addEventListener('tk:project', () => { offset = 0; load().catch(fail); });
+TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && e.type === 'echotik.collect', (e) => api(`/api/jobs/${e.id}`).then((r) => document.getElementById('collectJob').replaceChildren(TK.jobLine(r.job))).catch(() => {}), 300);
+TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && ['done', 'failed', 'blocked'].includes(e.status), () => load().catch(fail));
+TK.projectPicker(document.getElementById('picker')).catch(fail);
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+# 仓库根目录把所有文件都交给 Git LFS；这个目录是源代码，按普通文本/二进制存。
+* !filter !diff !merge text=auto
+*.png -text binary
+*.jpg -text binary
+*.jpeg -text binary
+*.webp -text binary
+*.xlsx -text binary
+deploy/windows/*.ps1 text eol=crlf
+deploy/windows/*.bat text eol=crlf

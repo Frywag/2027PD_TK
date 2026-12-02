@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>任务监控 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>任务监控</h1>
+  <p class="lead">所有后台任务（采集、打标、归格、漏斗、竞品、素材、生图、文案）。“待人工处理”是遇到了滑块、登录、配额、有人在用窗口等情况，处理完点“继续”接着跑；“被中断”是服务重启时还在跑的任务，确认后再继续（生图这类收费动作不会自动重发）。</p>
+  <div class="split">
+    <section class="block" style="padding:0">
+      <div class="row" style="padding:10px 12px;border-bottom:1px solid var(--line)">
+        <select id="status" style="width:auto"><option value="">全部状态</option><option value="queued,running">进行中</option><option value="blocked,interrupted">待处理</option><option value="failed">失败</option><option value="done">已完成</option></select>
+        <label class="inline"><input type="checkbox" id="onlyProject">只看当前项目</label>
+      </div>
+      <div id="list"></div>
+    </section>
+    <section class="block" id="detail"><div class="empty">左边选一个任务看日志。</div></section>
+  </div>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let current = new URLSearchParams(location.search).get('id') || '';
+let lastLogId = 0;
+
+async function loadList() {
+  const status = document.getElementById('status').value;
+  const projectId = document.getElementById('onlyProject').checked ? TK.projectId() : '';
+  const { jobs } = await api(`/api/jobs?status=${status}&projectId=${projectId}&limit=200`);
+  document.getElementById('list').replaceChildren(...(jobs.length ? jobs.map((j) => h(`div.list-item${j.id === current ? '.on' : ''}`, { onclick: () => { current = j.id; lastLogId = 0; history.replaceState(null, '', `?id=${j.id}`); loadList(); loadDetail(true); } },
+    h('div.grow', h('div.row', h(`span.tag.${TK.jobTone(j.status)}`, TK.JOB[j.status]), h('b.small', j.title)), h('div.small.muted', `${TK.ago(j.createdAt)} · ${j.createdBy || '系统'} · ${j.message || ''}`.slice(0, 120)),
+      ['running', 'queued'].includes(j.status) && j.total ? h('div.progress', h('i', { style: { width: `${Math.round((j.progress / j.total) * 100)}%` } })) : null))) : [h('div.empty', { style: { padding: '12px' } }, '没有任务')]));
+}
+
+async function loadDetail(reset = false) {
+  if (!current) return;
+  const { job, logs } = await api(`/api/jobs/${current}?after=${reset ? 0 : lastLogId}`);
+  const box = document.getElementById('detail');
+  if (reset || !box.querySelector('.logs')) {
+    box.replaceChildren(
+      h('div.row', h('h2.grow', job.title), h(`span.tag.${TK.jobTone(job.status)}`, TK.JOB[job.status])),
+      h('dl.kv', h('dt', '类型'), h('dd.mono', job.type), h('dt', '创建'), h('dd', `${TK.time(job.createdAt)} · ${job.createdBy || '系统'}`), h('dt', '开始 / 结束'), h('dd', `${TK.time(job.startedAt)} → ${TK.time(job.finishedAt)}`),
+        h('dt', '进度'), h('dd#prog', job.total ? `${job.progress}/${job.total}` : '–'), h('dt', '状态说明'), h('dd#msg', job.message || ''), job.error ? h('dt', '错误') : null, job.error ? h('dd', { style: { color: 'var(--red)' } }, job.error) : null,
+        h('dt', '参数'), h('dd.mono', JSON.stringify(job.params).slice(0, 400)), Object.keys(job.result || {}).length ? h('dt', '结果') : null, Object.keys(job.result || {}).length ? h('dd.mono', JSON.stringify({ ...job.result, ids: job.result.ids ? `[${job.result.ids.length} 个]` : undefined }).slice(0, 600)) : null),
+      h('div.row', { style: { margin: '10px 0' } },
+        ['failed', 'blocked', 'interrupted', 'canceled'].includes(job.status) ? h('button.btn.primary', { onclick: act(null, async () => { await api(`/api/jobs/${job.id}/resume`, { method: 'POST' }); toast('已重新排队'); loadDetail(true); loadList(); }) }, job.status === 'blocked' ? '已处理，继续' : '继续 / 重试') : null,
+        ['queued', 'running', 'blocked', 'interrupted'].includes(job.status) ? h('button.btn.danger', { onclick: act(null, async () => { await api(`/api/jobs/${job.id}/cancel`, { method: 'POST' }); loadDetail(true); loadList(); }) }, '取消') : null,
+        job.projectId ? h('a.btn', { href: `/?project=${job.projectId}` }, '回到项目') : null),
+      h('h3', '日志'), h('div.logs'));
+    lastLogId = 0;
+  } else {
+    document.getElementById('prog').textContent = job.total ? `${job.progress}/${job.total}` : '–';
+    document.getElementById('msg').textContent = job.message || '';
+  }
+  const pane = box.querySelector('.logs');
+  const atBottom = pane.scrollTop + pane.clientHeight >= pane.scrollHeight - 20;
+  for (const l of logs) { pane.append(h(`div.${l.level}`, `${TK.time(l.createdAt).slice(11)}  ${l.message}`)); lastLogId = Math.max(lastLogId, l.id); }
+  if (!pane.children.length) pane.textContent = '（还没有日志）';
+  if (atBottom) pane.scrollTop = pane.scrollHeight;
+}
+
+document.getElementById('status').onchange = () => loadList().catch(fail);
+document.getElementById('onlyProject').onchange = () => loadList().catch(fail);
+TK.onLive((e) => e.kind === 'job', () => { loadList().catch(() => {}); if (current) loadDetail(true).catch(() => {}); }, 400);
+setInterval(() => { if (current && !document.hidden) loadDetail().catch(() => {}); }, 3000);
+loadList().then(() => loadDetail(true)).catch(fail);
+</script>
+</body>
+</html>

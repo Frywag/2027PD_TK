@@ -1,0 +1,112 @@
+# 后手跟款工作台（tk-follow-workbench）
+
+把《选品工作流程》思维导图**第二部分「后手跟随爆款」**的 8 个步骤串成一个服务：服务常驻在一台 Mac 主机上，团队在局域网里用浏览器打开网页使用，所有长任务在主机后台跑，页面实时看进度、日志和卡点。
+
+> 确定性来自 TikTok 已验证的爆款，但滞后性强——所以要把“抓榜 → 比对 → 筛选 → 定价 → 素材 → 溶图 → 文案”尽量自动化，人只在需要判断的地方介入。
+
+仓库里已有的阶段成果（`产品自动化文件整理/` 下的品牌清单、P5 采集结果、Echotik skill、格子标准、漏斗规则、BuddyLove 实跑结果、P001 算价模型、产品档案模板）都被接进来复用，见 [docs/流程与代码对照.md](docs/流程与代码对照.md)。
+
+## 8 个步骤在哪里做
+
+| # | 思维导图 | 页面 | 后台任务 | 做法 |
+|---|---|---|---|---|
+| 1 | 找到中位价 ≥ $180 的品牌，下载类目图片全量打标，抽象设计语言 | 1 品牌语言 | `brand.import` `brand.crawl` `brand.tag` `brand.language` | 24 个种子品牌（P5 brands.csv + 官网中位价），门槛可调（$180 → 13 个目标品牌）；导入 P5 采集结果或在主机上重跑 P5 脚本；打标 = 标题关键词（免费）+ 视觉大模型只看判不出的款（按图缓存、先估花费）；按“签名 DNA / 特色点缀 / 通用基础 / 刻意回避”算画像 |
+| 2 | Echotik 商品榜 top1000，近 90 天动销筛选，图片打标 | 2 榜单 | `echotik.collect` `products.filter` `products.tag` | Ego Lite 打开 echotik.live，借页面自己的请求头逐页拉商品榜（一页 50，20 页），遇滑块/登录/配额/过频停下等人；也能导入 Echotik 导出 xlsx、skill 的 json、已有匹配 CSV |
+| 3 | 人群 × 场景格子匹配机会 | 3 格子 | `grid.assign` | 《女装消费需求格子划分标准 v1》：人群 3 格、场景 11 格、风格 S1–S8；算每格“有大牌语言 vs 没有”的 GMV 倍数和机会格子六条 |
+| 4 | top1000 过 8 轮漏斗，每个目标品牌重复 | 4 漏斗 | `funnel.run` | 品牌语言 × 商品打分（BuddyLove 公式，回归残差 < 0.002）→ 8 轮：打标可行性、语言匹配、否决、平替成立度、需求证据、能拍出来、综合分档、供应链审查；需要人看的轮次逐项改判 |
+| 5 | 补一轮竞品数据，给定价和成本核算 | 5·6·8 打样名单 →「竞品与定价」 | `competitors.collect` `competitors.python` | Ego 里 Echotik 以图搜款 → 到手价 P25/P50/P75、锚点、低价拥挤度；三套算价口径（P001 / Echotik C_max / TK 旧公式）+ Go/No-Go；也能跑仓库里的 echotik-pricing-workflow |
+| 6 | 整理 TK 详细图片、视频和链接 | 「TK 素材与链接」 | `assets.collect` | 下载主图/规格图/详情图到主机（`{款号}_{TK ID}_ref_{n}`），视频链接、商品页链接；上传补充；一键下载开品资料包 |
+| 7 | 溶图：保存大牌参考链接，出对照图和单独图 | 7 溶图 | `seedream.generate` | 火山方舟 Seedream 5.5：参考图排序（图1、图2…，≤10 张）、提示词模板（TK 版型 + 品牌语言）、档位 × 比例、每张独立请求；定稿、对照图（TK | 大牌 | 我们）、成品尺寸裁切 |
+| 8 | 整理卖点文案 | 「卖点文案」 | `copy.generate` | 按《产品档案》4 个工作表：自动字段 + 大模型初稿（没配模型用模板草稿）+ 合规检查（品牌名/款名/绝对化用语）→ 导出 xlsx |
+
+首页「流程看板」把每个项目的 8 步状态（未开始 / 进行中 / 运行中 / 待人工处理 / 已完成）、计数和卡点从数据里算出来；「一键推进」会在上一步成功后自动排下一步，到需要人判断的地方停下。
+
+## 结构
+
+```
+使用端（Windows / Mac 浏览器）            主机（常开的 Mac）
+┌───────────────────────┐  局域网 HTTP  ┌──────────────────────────────────────────┐
+│ 桌面快捷方式            │ ───────────▶ │ Node 22 服务 :4320（launchd 常驻，零依赖）   │
+│  └ 默认浏览器打开网页   │ ◀─────────── │  ├ 网页 + JSON 接口 + 实时推送（SSE）       │
+│   （不装任何程序）      │   SSE        │  ├ 后台任务：按车道限并发、可停下/继续/取消   │
+└───────────────────────┘              │  ├ SQLite（data/workbench.sqlite）          │
+                                       │  ├ ego-browser ─▶ Ego Lite ─▶ echotik.live  │
+                                       │  ├ 火山方舟：Seedream 5.5、视觉/文字模型      │
+                                       │  └ python3 ─▶ 仓库里已有的 skill 脚本         │
+                                       └──────────────────────────────────────────┘
+```
+
+- 服务端零依赖：`node:http`、`node:sqlite`、`node --test`；主机上不用 `npm install`。
+- 浏览器操作照搬 [Frywag/1688-inquiry-agent](https://github.com/Frywag/1688-inquiry-agent) 已在真机跑通的做法：每个动作起一次 `ego-browser nodejs`、同一窗口排队、窗口只开在账号绑定的浏览器配置里、后台任务不抢人正在用的窗口、只识别滑块不破解、按账号控制节奏。
+- 数据团队共享（开发、图片视频、运营在同一批款上协作），账号用于登录、记录操作人、绑定各自的 Ego 配置。第一个注册的是管理员。
+
+## 在 Mac 主机上安装
+
+1. 装 Node.js 22.13+；装好 Ego Lite 并启用命令行工具，在 Ego Lite 里登录 echotik.live。
+2. `git clone` 本仓库，放在“桌面 / 文稿 / 下载”**以外**的位置；`git lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4"` 拉下数据文件（安装脚本也会尝试）。
+3. 双击 `tk-follow-workbench/deploy/mac/安装并启动.command`：检查环境、生成 `.env` 和邀请码、装成 launchd 后台服务、等服务起来、打印给同事的地址。
+4. 编辑 `tk-follow-workbench/.env`：填 `ARK_API_KEYS`（Seedream），按控制台实际开通的模型填 `LLM_MODEL` / `VLM_MODEL`，再双击一次安装脚本。
+5. 浏览器打开 `http://127.0.0.1:4320`，注册第一个账号（管理员）。想先看已有成果：`npm run import:existing`。
+6. 其他脚本：`停止并卸载.command`、`导出诊断包.command`（打码后的日志、任务、异常，发给维护的人）。
+
+Windows 同事：拷走 `deploy/windows/`，双击 `open-workbench.bat`（第一次问主机地址，`-CreateShortcut` 建桌面快捷方式）。
+
+临时开发运行：
+
+```bash
+cd tk-follow-workbench
+cp .env.example .env
+npm test
+npm start
+```
+
+## 配置
+
+全部在 `.env`，说明见 [.env.example](.env.example)。要点：
+
+- **Seedream**：`ARK_API_KEYS`（逗号分隔，按请求轮询）、`SEEDREAM_MODEL=doubao-seedream-5-5-261028`、档位 `1K/1.5K/2K`、总像素 `921600–4624220`（官方 5.5 上限 8294400，扩大前先验证费用）、参考图 ≤10 张 ≤25MB、`watermark=false`、PNG、`b64_json`。Key 只在主机上，不下发到浏览器、不进日志和诊断包。
+- **大模型**：OpenAI 兼容 `/chat/completions`，默认用方舟地址和第一条 ARK Key；模型名必须按控制台填写。没配时：打标只做关键词，文案用模板草稿。
+- **Ego / Echotik**：`EGO_DISABLED=1` 时只能用导入功能；节奏 `ECHOTIK_PACE_MS`、`ECHOTIK_PAGES_PER_REST`、`ECHOTIK_REST_MS`。
+
+## Seedream 接入约定（按《Seedream 5.5 接入说明》）
+
+- 同一个 `POST {ARK_BASE_URL}/images/generations`：没有参考图省略 `image`，一张传字符串，多张传数组保持顺序；不发旧版 `stream` / `sequential_image_generation`（ep- 接入点确需时设 `SEEDREAM_LEGACY_FIELDS=1`）。
+- `size` 发像素：档位 × 比例按 16 的倍数换算（1.5K·3:4 → 1328×1760，1K·970×300 → 1840×560），页面上的 `quality` 不会原样发给上游。
+- 参考图按文件头识别格式；浏览器里先缩到长边 1600、白底 JPEG 85（≥1MB 且长边 >1600 或 ≥2MB 时），主机上有 `sips` 时对链接取来的图做同样处理。
+- 每张图一个独立请求、单独计费；只发一次，不自动重试。先写 `*.metadata.json`（请求 ID、usage、请求摘要），再解码保存 PNG；文件已存在拒绝覆盖。
+- 错误：401/403 鉴权、400 参数、404 模型、429 区分限流和余额不足、5xx/超时/断线标“结果不确定”（要先到控制台核对，确认后才能重新提交）、HTTP 200 无图保留证据、写盘失败把原图放到临时目录。
+- 命令行示例：`node scripts/seedream-example.mjs --prompt "…" --size 1.5K --dry-run`（不发请求）。
+
+## 测试
+
+```bash
+npm test     # 28 个测试，约 10 秒，不访问外网、不花钱
+```
+
+- Seedream：尺寸表、参考图、请求体、先写 metadata、拒绝覆盖、Key 轮询、429 两种、5xx/超时/无图、并发排队（模拟上游 `test/helpers/mock-upstream.mjs`）。
+- BuddyLove 回归：用 `BuddyLove匹配结果.csv` 复原画像后重新打分，1197 款里 1195 款分档一致（2 款正好落在 0.50 四舍五入边界），最大残差 0.002。
+- 格子、漏斗、定价（P001 例子 $33 → ¥87.3188）、商品导入、xlsx/csv。
+- Ego 动作脚本：配置核对、人工占用、`echotik-ranking` 在 Chromium 假页面里“拦请求头 → 带头翻页 → 滑块停下”（没装 Playwright 时自动跳过）。
+- 整条接口链路：假 Ego + 模拟方舟，从品牌打标一直跑到资料包下载，含账号权限。
+
+## 验证情况
+
+- **测试**：上面列的都在单元测试、模拟上游或 Chromium 假页面里跑过；页面在无头 Chromium 里点过一遍（登录、看板、各步骤页、加入打样、算价、上传素材、生图、定稿、对照图、文案、资料包）。
+- **未验证（要在主机上核对）**：Echotik 真实接口和页面（`dateRange=90` 是否可用、商品库的类目参数名、能否翻过 1000 条、以图搜款上传、视频/趋势接口的返回结构）、Seedream 和大模型的真实调用、Python skill 在 Mac 上跑、launchd 安装脚本、Windows 启动脚本。步骤见 [docs/真机核对清单.md](docs/真机核对清单.md)。
+
+## 目录
+
+```
+src/
+  server.mjs  app.mjs  config.mjs  store.mjs  repo.mjs
+  host/       accounts.mjs（账号、会话）  monitor.mjs（Ego 健康、异常、诊断包、钉钉）
+  pipeline/   jobs.mjs（后台任务）  handlers.mjs（每种任务做什么）  steps.mjs（8 步定义和状态）
+  domain/     brands  tagging  matching  grid  funnel  products  pricing  fusion  copywriting
+  providers/  seedream.mjs  llm.mjs  ego-adapter.mjs  echotik-page.mjs  python-runner.mjs  fetch-image.mjs
+  lib/        http  xlsx  csv  image-info
+public/       index（流程看板） brands products grid funnel selections studio jobs host login account + shell.js common.js app.css
+scripts/      import-existing.mjs  seedream-example.mjs  echotik-probe.mjs
+deploy/       mac/*.command  windows/open-workbench.*
+test/         *.test.mjs  helpers/mock-upstream.mjs
+docs/         流程与代码对照.md  真机核对清单.md
+```

@@ -1,0 +1,188 @@
+/* 页面公共函数：接口、元素、提示框、格式化、实时推送、当前项目。每个页面先引用本文件，再引用 shell.js。 */
+(() => {
+  const TK = {};
+
+  TK.api = async function api(path, { method = 'GET', body, form } = {}) {
+    const opts = { method, headers: {} };
+    if (form) opts.body = form;
+    else if (body !== undefined) { opts.headers['content-type'] = 'application/json'; opts.body = JSON.stringify(body); }
+    const res = await fetch(path, opts);
+    if (res.status === 401) { location.href = `/login.html?next=${encodeURIComponent(location.pathname + location.search + location.hash)}`; throw new Error('需要登录'); }
+    const text = await res.text();
+    let data;
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  };
+
+  /** h('div.cls#id', {attrs}, ...children) */
+  TK.h = function h(tag, attrs = {}, ...children) {
+    const [name, ...rest] = String(tag).split(/(?=[.#])/);
+    const el = document.createElement(name || 'div');
+    for (const part of rest) {
+      if (part.length < 2) continue; // 'span.tag.' 这种空类名直接跳过
+      if (part[0] === '.') el.classList.add(part.slice(1)); else if (part[0] === '#') el.id = part.slice(1);
+    }
+    if (attrs && (typeof attrs !== 'object' || attrs instanceof Node || Array.isArray(attrs))) { children.unshift(attrs); attrs = {}; }
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (k === 'html') el.innerHTML = v;
+      else if (k === 'style' && typeof v === 'object') Object.assign(el.style, v);
+      else if (k === 'value') el.value = v; // textarea 不认 value 属性，只认属性值
+      else if (k in el && typeof v !== 'string') el[k] = v;
+      else el.setAttribute(k, v === true ? '' : String(v));
+    }
+    for (const child of children.flat(Infinity)) {
+      if (child == null || child === false) continue;
+      el.append(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return el;
+  };
+  TK.$ = (sel, root = document) => root.querySelector(sel);
+  TK.$$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+  let toastTimer = null;
+  TK.toast = function toast(message, { error = false } = {}) {
+    let el = document.getElementById('tkToast');
+    if (!el) { el = TK.h('div.toast#tkToast'); document.body.append(el); el.addEventListener('mouseenter', () => clearTimeout(toastTimer)); el.addEventListener('mouseleave', () => { toastTimer = setTimeout(() => el.classList.remove('show'), 2500); }); }
+    el.textContent = String(message);
+    el.classList.toggle('error', Boolean(error));
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), Math.min(20000, 2500 + String(message).length * 60));
+  };
+  TK.fail = (error) => TK.toast(error?.message || String(error), { error: true });
+
+  /** 按钮点击：执行期间禁用，出错弹提示。 */
+  TK.act = (button, fn) => async (event) => {
+    const el = button || event?.currentTarget;
+    if (el) el.disabled = true;
+    try { return await fn(event); } catch (error) { TK.fail(error); } finally { if (el) el.disabled = false; }
+  };
+
+  const nf = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 });
+  TK.num = (n) => (n == null || n === '' || Number.isNaN(Number(n)) ? '–' : nf.format(Number(n)));
+  TK.money = (n) => (n == null || n === '' ? '–' : `$${nf.format(Number(n))}`);
+  TK.compact = (n) => {
+    if (n == null || n === '') return '–';
+    const v = Number(n);
+    if (Math.abs(v) >= 1e4) return `${nf.format(Math.round(v / 100) / 100)}万`;
+    return nf.format(v);
+  };
+  TK.time = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const pad = (x) => String(x).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  TK.ago = (iso) => {
+    if (!iso) return '';
+    const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+    if (s < 60) return `${s} 秒前`;
+    if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
+    if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
+    return TK.time(iso);
+  };
+  TK.STATE = { todo: '未开始', partial: '进行中', done: '已完成', running: '运行中', blocked: '待人工处理' };
+  TK.JOB = { queued: '排队中', running: '运行中', done: '已完成', failed: '失败', canceled: '已取消', blocked: '待人工处理', interrupted: '被中断' };
+  TK.jobTone = (s) => ({ done: 'green', running: 'violet', queued: 'blue', failed: 'red', blocked: 'red', interrupted: 'orange', canceled: '' }[s] || '');
+  TK.tierTone = (t) => (/^A/.test(t || '') ? 'green' : /^B/.test(t || '') ? 'blue' : /^C/.test(t || '') ? 'orange' : 'red');
+  TK.destTone = (d) => ({ 稳妥款: 'green', 可做款: 'blue', 待供应链审查: 'violet', 保留: 'green', 观察池: 'orange', 淘汰: 'red', 出局: 'red' }[d] || '');
+
+  /** 实时推送：一个页面一个连接，回调按 kind 分发。 */
+  const listeners = new Set();
+  let source = null;
+  TK.live = function live(fn) {
+    listeners.add(fn);
+    if (!source) {
+      source = new EventSource('/api/live');
+      source.onmessage = (event) => {
+        let payload = null;
+        try { payload = JSON.parse(event.data); } catch { return; }
+        for (const l of listeners) { try { l(payload); } catch (e) { console.error(e); } }
+      };
+    }
+    return () => listeners.delete(fn);
+  };
+  /** 合并短时间内的多次刷新。 */
+  TK.debounce = (fn, ms = 400) => { let t = null; return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); }; };
+  /** 先筛选、再合并：一串推送里只要有一条相关，就在安静下来后刷新一次。 */
+  TK.onLive = (filter, fn, ms = 500) => {
+    const run = TK.debounce(fn, ms);
+    return TK.live((event) => { if (filter(event)) run(event); });
+  };
+
+  // 当前项目：存在 URL（?project=）和本机 localStorage
+  TK.projectId = () => new URLSearchParams(location.search).get('project') || (() => { try { return localStorage.getItem('tkf:project') || ''; } catch { return ''; } })();
+  TK.setProject = (id) => {
+    try { localStorage.setItem('tkf:project', id); } catch { /* ignore */ }
+    const u = new URL(location.href);
+    u.searchParams.set('project', id);
+    history.replaceState(null, '', u);
+    window.dispatchEvent(new CustomEvent('tk:project', { detail: id }));
+  };
+  /** 项目下拉框：挂到 container 里，选中后触发 tk:project。 */
+  TK.projectPicker = async function projectPicker(container) {
+    const { projects } = await TK.api('/api/projects');
+    const current = TK.projectId();
+    const select = TK.h('select', { style: { maxWidth: '320px' }, onchange: () => TK.setProject(select.value) },
+      projects.length ? null : TK.h('option', { value: '' }, '还没有项目，先到首页新建'),
+      projects.map((p) => TK.h('option', { value: p.id, selected: p.id === current }, `${p.name}${p.category ? ` · ${p.category}` : ''}`)));
+    container.replaceChildren(TK.h('label.inline', '项目', select));
+    if (projects.length && !projects.some((p) => p.id === current)) TK.setProject(projects[0].id);
+    else if (current) TK.setProject(current);
+    return projects;
+  };
+
+  TK.modal = function modal(title, body, { width } = {}) {
+    const close = () => back.remove();
+    const box = TK.h('div.modal', { style: width ? { width } : null }, TK.h('header', TK.h('h2', title), TK.h('button.btn.small', { onclick: close }, '关闭')), body);
+    const back = TK.h('div.modal-back', { onclick: (e) => { if (e.target === back) close(); } }, box);
+    document.body.append(back);
+    document.addEventListener('keydown', function esc(e) { if (e.key === 'Escape') { close(); document.removeEventListener('keydown', esc); } });
+    return { close, box };
+  };
+
+  /** 启动一个后台任务。 */
+  TK.runJob = async (type, { projectId = TK.projectId(), params = {}, chain = false } = {}) => {
+    const { job } = await TK.api('/api/jobs', { method: 'POST', body: { type, projectId, params, chain } });
+    TK.toast(`已排队：${job.title}${chain ? '（完成后自动推进下一步）' : ''}`);
+    return job;
+  };
+
+  /** 进度条 + 状态。 */
+  TK.jobLine = (job) => {
+    if (!job) return null;
+    const pct = job.total ? Math.round((job.progress / job.total) * 100) : (job.status === 'done' ? 100 : 0);
+    return TK.h('div.col', { style: { gap: '3px' } },
+      TK.h('div.row.small', TK.h(`span.tag.${TK.jobTone(job.status)}`, TK.JOB[job.status] || job.status), TK.h('span.grow', job.title), TK.h('a', { href: `/jobs.html?id=${job.id}` }, '日志')),
+      ['running', 'queued'].includes(job.status) ? TK.h('div.progress', TK.h('i', { style: { width: `${pct}%` } })) : null,
+      job.message ? TK.h('div.small.muted', job.message) : null);
+  };
+
+  /** 浏览器里缩图：长边超过 maxSide 或文件 ≥2MB 时缩到 maxSide，白底 JPEG（和 8099 的参考图策略一致）。 */
+  TK.shrinkImage = async function shrinkImage(file, { maxSide = 1600, quality = 0.85 } = {}) {
+    if (!/^image\/(png|jpe?g|webp|bmp|gif)$/i.test(file.type) || file.size < 1024 * 1024) return file;
+    const bitmap = await createImageBitmap(file).catch(() => null);
+    if (!bitmap) return file;
+    const long = Math.max(bitmap.width, bitmap.height);
+    if (long <= maxSide && file.size < 2 * 1024 * 1024) return file;
+    const k = Math.min(1, maxSide / long);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(bitmap.width * k);
+    canvas.height = Math.round(bitmap.height * k);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', quality));
+    return blob ? new File([blob], file.name.replace(/\.\w+$/, '.jpg'), { type: 'image/jpeg' }) : file;
+  };
+
+  TK.imgFallback = (img) => { img.onerror = null; img.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="80"><rect width="60" height="80" fill="%23ddd"/><text x="30" y="44" font-size="10" text-anchor="middle" fill="%23888">无图</text></svg>'; };
+  TK.img = (src, cls = 'thumb') => TK.h(`img.${cls}`, { src: src || '', loading: 'lazy', referrerpolicy: 'no-referrer', onerror: (e) => TK.imgFallback(e.target) });
+
+  window.TK = TK;
+})();

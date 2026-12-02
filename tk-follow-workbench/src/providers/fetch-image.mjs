@@ -1,0 +1,65 @@
+// 服务端下载图片：带浏览器一样的请求头，Referer 用图片所在的网站；检查下回来的真是图片。
+// macOS 上可选用系统自带的 sips 把大图缩到最长边 1600、转 JPEG（和 8099 项目参考图压缩策略一致）。
+import { execFile } from 'node:child_process';
+import { writeFileSync, readFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { imageInfo } from '../lib/image-info.mjs';
+
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+
+function refererFor(url) {
+  try {
+    const u = new URL(url);
+    if (/echotik/.test(u.hostname)) return 'https://echotik.live/';
+    if (/tiktok|ibyteimg|byteimg|tiktokcdn/.test(u.hostname)) return 'https://www.tiktok.com/';
+    return `${u.protocol}//${u.hostname}/`;
+  } catch { return ''; }
+}
+
+export async function downloadImage(url, { maxBytes = 30 * 1024 * 1024, timeoutMs = 30_000, fetchImpl = fetch } = {}) {
+  if (!/^https?:\/\//i.test(String(url || ''))) throw new Error(`不是图片链接：${String(url).slice(0, 80)}`);
+  const response = await fetchImpl(url, {
+    headers: { 'user-agent': UA, accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8', referer: refererFor(url) },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!response.ok) throw new Error(`下载图片失败 HTTP ${response.status}`);
+  const length = Number(response.headers.get('content-length') || 0);
+  if (length > maxBytes) throw new Error(`图片太大（${Math.round(length / 1024 / 1024)}MB）`);
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length > maxBytes) throw new Error('图片太大');
+  const info = imageInfo(buffer);
+  if (!info) {
+    const type = response.headers.get('content-type') || '';
+    // 链接是商品页：取 og:image 再下一次
+    if (/text\/html/.test(type)) {
+      const og = buffer.toString('utf8').match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/i);
+      if (og) return downloadImage(new URL(og[1], url).toString(), { maxBytes, timeoutMs, fetchImpl });
+    }
+    throw new Error(`下载回来的不是图片（${type || '未知类型'}）`);
+  }
+  return { buffer, info };
+}
+
+/** 参考图压缩：<1MB 原样；≥1MB 且长边 >1600，或 ≥2MB → 最长边 1600、JPEG 85（只在 macOS 有 sips 时做）。 */
+export async function shrinkForReference(buffer, { platform = process.platform } = {}) {
+  const info = imageInfo(buffer);
+  if (!info) return { buffer, shrunk: false };
+  const long = Math.max(info.width, info.height);
+  const need = buffer.length >= 2 * 1024 * 1024 || (buffer.length >= 1024 * 1024 && long > 1600);
+  if (!need || platform !== 'darwin') return { buffer, shrunk: false };
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-sips-'));
+  try {
+    const src = join(dir, `in.${info.format === 'jpeg' ? 'jpg' : info.format}`);
+    const out = join(dir, 'out.jpg');
+    writeFileSync(src, buffer);
+    await new Promise((resolve, reject) => execFile('sips', ['-Z', '1600', '-s', 'format', 'jpeg', '-s', 'formatOptions', '85', src, '--out', out], { timeout: 30_000 }, (e) => (e ? reject(e) : resolve())));
+    const next = readFileSync(out);
+    return imageInfo(next) ? { buffer: next, shrunk: true } : { buffer, shrunk: false };
+  } catch {
+    return { buffer, shrunk: false };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

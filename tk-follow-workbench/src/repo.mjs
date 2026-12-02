@@ -1,0 +1,328 @@
+// 业务表的读写（项目、品牌、商品、匹配、漏斗、打样名单、素材、生图）。
+import { newId, nowIso, parseJson, toJson } from './store.mjs';
+
+const num = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+
+export const parseProject = (r) => r && ({
+  id: r.id, name: r.name, category: r.category, notes: r.notes, brandIds: parseJson(r.brand_ids_json, []), params: parseJson(r.params_json, {}),
+  stepState: parseJson(r.step_state_json, {}), status: r.status, createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+export const parseBrand = (r) => r && ({
+  id: r.id, name: r.name, url: r.url, medianPrice: r.median_price, priceMin: r.price_min, priceMax: r.price_max, audience: r.audience, tier: r.tier,
+  status: r.status, source: r.source, notes: r.notes, language: parseJson(r.language_json, {}), languageUpdatedAt: r.language_updated_at,
+  meta: parseJson(r.meta_json, {}), createdAt: r.created_at, updatedAt: r.updated_at,
+});
+export const parseBrandProduct = (r) => r && ({
+  id: r.id, brandId: r.brand_id, externalId: r.external_id, title: r.title, url: r.url, price: r.price, currency: r.currency, category: r.category,
+  imageUrl: r.image_url, images: parseJson(r.images_json, []), description: r.description, tags: parseJson(r.tags_json, {}), tagSource: r.tag_source, taggedAt: r.tagged_at,
+});
+export const parseProduct = (r) => r && ({
+  id: r.id, title: r.title, cn_name: r.cn_name, shop: r.shop, shop_id: r.shop_id, category: r.category, categories: r.categories,
+  price: r.price, price_min: r.price_min, price_max: r.price_max, sales_7d: r.sales_7d, sales_30d: r.sales_30d, sales_90d: r.sales_90d, sales_total: r.sales_total,
+  gmv_7d: r.gmv_7d, gmv_30d: r.gmv_30d, gmv_90d: r.gmv_90d, gmv_total: r.gmv_total, creators: r.creators, videos: r.videos, lives: r.lives,
+  rating: r.rating, reviews: r.reviews, commission: r.commission, listed_at: r.listed_at, cover_url: r.cover_url, images: parseJson(r.images_json, []),
+  url: r.url, region: r.region, seller_type: r.seller_type, tags: parseJson(r.tags_json, {}), tagSource: r.tag_source, taggedAt: r.tagged_at,
+  grid: parseJson(r.grid_json, {}), monthly: parseJson(r.monthly_json, {}), reviewStats: parseJson(r.reviews_json, {}), media: parseJson(r.media_json, {}),
+  source: r.source, collectedAt: r.collected_at, updatedAt: r.updated_at,
+});
+export const parseSelection = (r) => r && ({
+  id: r.id, projectId: r.project_id, productId: r.product_id, brandId: r.brand_id, status: r.status, styleCode: r.style_code,
+  pricing: parseJson(r.pricing_json, {}), competitors: parseJson(r.competitors_json, {}), copy: parseJson(r.copy_json, {}), fusion: parseJson(r.fusion_json, {}),
+  supply: parseJson(r.supply_json, {}), notes: r.notes, owner: r.owner, createdBy: r.created_by, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+export const parseAsset = (r) => r && ({
+  id: r.id, selectionId: r.selection_id, productId: r.product_id, kind: r.kind, url: r.url, localPath: r.local_path, source: r.source, label: r.label,
+  meta: parseJson(r.meta_json, {}), createdBy: r.created_by, createdAt: r.created_at,
+});
+export const parseGeneration = (r) => r && ({
+  id: r.id, projectId: r.project_id, selectionId: r.selection_id, kind: r.kind, prompt: r.prompt, model: r.model, size: r.size, quality: r.quality, ratio: r.ratio,
+  refs: parseJson(r.refs_json, []), status: r.status, requestId: r.request_id, usage: parseJson(r.usage_json, {}), outputPath: r.output_path, metadataPath: r.metadata_path,
+  width: r.width, height: r.height, errorCode: r.error_code, error: r.error, isFinal: Boolean(r.is_final), parentId: r.parent_id, jobId: r.job_id,
+  createdBy: r.created_by, createdAt: r.created_at, finishedAt: r.finished_at,
+});
+
+export function createRepo(store) {
+  const { db } = store;
+  const touch = (kind, payload) => store.notify({ kind, ...payload });
+
+  const repo = {
+    // ---------- 项目 ----------
+    listProjects: () => db.prepare('SELECT * FROM projects ORDER BY created_at DESC').all().map(parseProject),
+    getProject: (id) => parseProject(db.prepare('SELECT * FROM projects WHERE id=?').get(id)),
+    createProject({ name, category = '', notes = '', brandIds = [], params = {}, createdBy = '' }) {
+      if (!String(name || '').trim()) throw new Error('项目名不能为空');
+      const id = newId('p_');
+      const t = nowIso();
+      db.prepare('INSERT INTO projects(id,name,category,notes,brand_ids_json,params_json,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(id, String(name).trim(), category, notes, toJson(brandIds), toJson(params), createdBy, t, t);
+      touch('project', { id });
+      return repo.getProject(id);
+    },
+    updateProject(id, patch = {}) {
+      const p = repo.getProject(id);
+      if (!p) return null;
+      const next = { ...p, ...patch, params: patch.params ? { ...p.params, ...patch.params } : p.params, stepState: patch.stepState ? { ...p.stepState, ...patch.stepState } : p.stepState };
+      db.prepare('UPDATE projects SET name=?,category=?,notes=?,brand_ids_json=?,params_json=?,step_state_json=?,status=?,updated_at=? WHERE id=?')
+        .run(next.name, next.category, next.notes, toJson(next.brandIds), toJson(next.params), toJson(next.stepState), next.status, nowIso(), id);
+      touch('project', { id, projectId: id });
+      return repo.getProject(id);
+    },
+    setStepState(projectId, step, state) {
+      const p = repo.getProject(projectId);
+      if (!p) return null;
+      return repo.updateProject(projectId, { stepState: { [step]: { ...(p.stepState[step] || {}), ...state, updatedAt: nowIso() } } });
+    },
+
+    // ---------- 品牌 ----------
+    listBrands: () => db.prepare('SELECT * FROM brands ORDER BY median_price DESC NULLS LAST, name').all().map(parseBrand),
+    getBrand: (id) => parseBrand(db.prepare('SELECT * FROM brands WHERE id=?').get(id)),
+    getBrandByName: (name) => parseBrand(db.prepare('SELECT * FROM brands WHERE lower(name)=lower(?)').get(String(name || '').trim())),
+    upsertBrand(input = {}) {
+      const existing = input.id ? repo.getBrand(input.id) : repo.getBrandByName(input.name);
+      const t = nowIso();
+      if (existing) {
+        const n = { ...existing, ...Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined)) };
+        db.prepare('UPDATE brands SET name=?,url=?,median_price=?,price_min=?,price_max=?,audience=?,tier=?,status=?,source=?,notes=?,meta_json=?,updated_at=? WHERE id=?')
+          .run(n.name, n.url || '', num(n.medianPrice), num(n.priceMin), num(n.priceMax), n.audience || '', n.tier || '', n.status || 'candidate', n.source || '', n.notes || '', toJson(n.meta || {}), t, existing.id);
+        touch('brand', { id: existing.id });
+        return repo.getBrand(existing.id);
+      }
+      if (!String(input.name || '').trim()) throw new Error('品牌名不能为空');
+      const id = newId('b_');
+      db.prepare('INSERT INTO brands(id,name,url,median_price,price_min,price_max,audience,tier,status,source,notes,meta_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, String(input.name).trim(), input.url || '', num(input.medianPrice), num(input.priceMin), num(input.priceMax), input.audience || '', input.tier || '', input.status || 'candidate', input.source || '', input.notes || '', toJson(input.meta || {}), t, t);
+      touch('brand', { id });
+      return repo.getBrand(id);
+    },
+    setBrandLanguage(id, language) {
+      db.prepare('UPDATE brands SET language_json=?, language_updated_at=?, updated_at=? WHERE id=?').run(toJson(language), nowIso(), nowIso(), id);
+      touch('brand', { id });
+      return repo.getBrand(id);
+    },
+    deleteBrand(id) {
+      db.prepare('DELETE FROM brand_products WHERE brand_id=?').run(id);
+      db.prepare('DELETE FROM brands WHERE id=?').run(id);
+    },
+    brandStats: () => Object.fromEntries(db.prepare("SELECT brand_id, COUNT(*) n, SUM(CASE WHEN tagged_at<>'' THEN 1 ELSE 0 END) tagged, SUM(CASE WHEN image_url<>'' THEN 1 ELSE 0 END) withImage FROM brand_products GROUP BY brand_id").all()
+      .map((r) => [r.brand_id, { products: r.n, tagged: r.tagged, withImage: r.withImage }])),
+
+    // ---------- 品牌商品 ----------
+    upsertBrandProduct(brandId, p) {
+      const existing = db.prepare('SELECT id FROM brand_products WHERE brand_id=? AND external_id=?').get(brandId, p.externalId);
+      if (existing) {
+        db.prepare('UPDATE brand_products SET title=?,url=?,price=?,currency=?,category=?,image_url=?,images_json=?,description=?,raw_json=? WHERE id=?')
+          .run(p.title, p.url || '', num(p.price), p.currency || 'USD', p.category || '', p.imageUrl || '', toJson(p.images || []), p.description || '', toJson(p.raw || {}), existing.id);
+        return existing.id;
+      }
+      const id = newId('bp_');
+      db.prepare('INSERT INTO brand_products(id,brand_id,external_id,title,url,price,currency,category,image_url,images_json,description,raw_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, brandId, p.externalId, p.title, p.url || '', num(p.price), p.currency || 'USD', p.category || '', p.imageUrl || '', toJson(p.images || []), p.description || '', toJson(p.raw || {}), nowIso());
+      return id;
+    },
+    listBrandProducts(brandId, { limit = 5000, offset = 0, untaggedOnly = false } = {}) {
+      return db.prepare(`SELECT * FROM brand_products WHERE brand_id=? ${untaggedOnly ? "AND tagged_at=''" : ''} ORDER BY created_at LIMIT ? OFFSET ?`).all(brandId, limit, offset).map(parseBrandProduct);
+    },
+    setBrandProductTags(id, tags, source) {
+      db.prepare('UPDATE brand_products SET tags_json=?, tag_source=?, tagged_at=? WHERE id=?').run(toJson(tags), source, nowIso(), id);
+    },
+    brandPrices: (brandId) => db.prepare('SELECT price FROM brand_products WHERE brand_id=? AND price IS NOT NULL').all(brandId).map((r) => r.price),
+
+    // ---------- TK 商品 ----------
+    upsertProduct(p, { keepTags = true } = {}) {
+      const t = nowIso();
+      const existing = db.prepare('SELECT id FROM tk_products WHERE id=?').get(p.id);
+      const fields = ['title', 'cn_name', 'shop', 'shop_id', 'category', 'categories', 'price', 'price_min', 'price_max', 'sales_7d', 'sales_30d', 'sales_90d', 'sales_total', 'gmv_7d', 'gmv_30d', 'gmv_90d', 'gmv_total', 'creators', 'videos', 'lives', 'rating', 'reviews', 'commission', 'listed_at', 'cover_url', 'url', 'region', 'seller_type', 'source'];
+      if (existing) {
+        // 只覆盖有值的字段：后一次导入缺的列不会把前一次的数据清空
+        const sets = []; const args = [];
+        for (const f of fields) {
+          const v = p[f];
+          if (v == null || v === '') continue;
+          sets.push(`${f}=?`); args.push(typeof v === 'number' ? v : String(v));
+        }
+        if (p.images?.length) { sets.push('images_json=?'); args.push(toJson(p.images)); }
+        if (p.raw) { sets.push('raw_json=?'); args.push(toJson(p.raw)); }
+        sets.push('updated_at=?'); args.push(t);
+        db.prepare(`UPDATE tk_products SET ${sets.join(',')} WHERE id=?`).run(...args, p.id);
+      } else {
+        db.prepare(`INSERT INTO tk_products(id,${fields.join(',')},images_json,raw_json,collected_at,updated_at) VALUES(?,${fields.map(() => '?').join(',')},?,?,?,?)`)
+          .run(p.id, ...fields.map((f) => (p[f] == null ? (['price', 'price_min', 'price_max', 'sales_7d', 'sales_30d', 'sales_90d', 'sales_total', 'gmv_7d', 'gmv_30d', 'gmv_90d', 'gmv_total', 'creators', 'videos', 'lives', 'rating', 'reviews'].includes(f) ? null : '') : p[f])), toJson(p.images || []), toJson(p.raw || {}), t, t);
+      }
+      if (!keepTags && p.tags) repo.setProductTags(p.id, p.tags, 'imported');
+      return p.id;
+    },
+    getProduct: (id) => parseProduct(db.prepare('SELECT * FROM tk_products WHERE id=?').get(id)),
+    setProductTags(id, tags, source) { db.prepare('UPDATE tk_products SET tags_json=?, tag_source=?, tagged_at=?, updated_at=? WHERE id=?').run(toJson(tags), source, nowIso(), nowIso(), id); },
+    setProductGrid(id, grid) { db.prepare('UPDATE tk_products SET grid_json=?, updated_at=? WHERE id=?').run(toJson(grid), nowIso(), id); },
+    mergeProductEnrichment(id, { monthly, reviews, media } = {}) {
+      const p = repo.getProduct(id);
+      if (!p) return;
+      if (monthly && Object.keys(monthly).length) db.prepare('UPDATE tk_products SET monthly_json=? WHERE id=?').run(toJson({ ...p.monthly, ...monthly }), id);
+      if (reviews && Object.keys(reviews).length) db.prepare('UPDATE tk_products SET reviews_json=? WHERE id=?').run(toJson({ ...p.reviewStats, ...reviews }), id);
+      if (media && Object.keys(media).length) db.prepare('UPDATE tk_products SET media_json=? WHERE id=?').run(toJson({ ...p.media, ...media }), id);
+    },
+    countProducts: () => db.prepare('SELECT COUNT(*) n FROM tk_products').get().n,
+    listAllProducts: ({ limit = 100000 } = {}) => db.prepare('SELECT * FROM tk_products ORDER BY sales_30d DESC NULLS LAST LIMIT ?').all(limit).map(parseProduct),
+
+    // ---------- 项目里的商品（top1000） ----------
+    setProjectProducts(projectId, kept, dropped = []) {
+      store.transaction(() => {
+        db.prepare('DELETE FROM project_products WHERE project_id=?').run(projectId);
+        const ins = db.prepare('INSERT INTO project_products(project_id,product_id,rank,included,filter_reason,added_at) VALUES(?,?,?,?,?,?)');
+        const t = nowIso();
+        for (const k of kept) ins.run(projectId, k.product.id, k.rank, 1, k.fallback ? '缺近 90 天销量，按近 30 天排' : '', t);
+        for (const d of dropped) ins.run(projectId, d.product.id, null, 0, d.reason, t);
+      });
+      touch('project', { id: projectId, projectId });
+    },
+    /** 采集/导入进来的候选商品先挂到项目上（未筛选），筛选时统一重算。 */
+    addProjectCandidates(projectId, ids = []) {
+      const ins = db.prepare("INSERT OR IGNORE INTO project_products(project_id,product_id,rank,included,filter_reason,added_at) VALUES(?,?,NULL,0,'待筛选',?)");
+      const t = nowIso();
+      store.transaction(() => { for (const id of ids) ins.run(projectId, id, t); });
+      touch('project', { id: projectId, projectId });
+    },
+    projectCandidateIds: (projectId) => db.prepare('SELECT product_id FROM project_products WHERE project_id=?').all(projectId).map((r) => r.product_id),
+    listProjectProducts(projectId, { included = true, limit = 5000, offset = 0 } = {}) {
+      return db.prepare(`SELECT p.*, pp.rank pp_rank, pp.included pp_included, pp.filter_reason pp_reason FROM project_products pp JOIN tk_products p ON p.id=pp.product_id
+        WHERE pp.project_id=? ${included === null ? '' : 'AND pp.included=?'} ORDER BY pp.rank IS NULL, pp.rank LIMIT ? OFFSET ?`)
+        .all(...[projectId, ...(included === null ? [] : [included ? 1 : 0]), limit, offset])
+        .map((r) => ({ ...parseProduct(r), rank: r.pp_rank, included: Boolean(r.pp_included), filterReason: r.pp_reason }));
+    },
+    countProjectProducts(projectId) {
+      const r = db.prepare("SELECT SUM(included) kept, SUM(1-included) dropped, SUM(CASE WHEN included=1 AND p.tagged_at<>'' THEN 1 ELSE 0 END) tagged, SUM(CASE WHEN included=1 AND p.grid_json<>'{}' THEN 1 ELSE 0 END) gridded FROM project_products pp JOIN tk_products p ON p.id=pp.product_id WHERE pp.project_id=?").get(projectId);
+      return { kept: r.kept || 0, dropped: r.dropped || 0, tagged: r.tagged || 0, gridded: r.gridded || 0 };
+    },
+
+    // ---------- 匹配 ----------
+    saveMatches(projectId, brandId, rows) {
+      store.transaction(() => {
+        db.prepare('DELETE FROM matches WHERE project_id=? AND brand_id=?').run(projectId, brandId);
+        const ins = db.prepare('INSERT INTO matches(project_id,brand_id,product_id,score,tier,hits_json,computed_at) VALUES(?,?,?,?,?,?,?)');
+        const t = nowIso();
+        for (const r of rows) ins.run(projectId, brandId, r.productId, r.score, r.tier, toJson({ sub: r.sub, signature: r.signature, hits: r.hits, missing: r.missing, negative: r.negative }), t);
+      });
+    },
+    listMatches(projectId, { brandId = '', productId = '' } = {}) {
+      const where = ['project_id=?']; const args = [projectId];
+      if (brandId) { where.push('brand_id=?'); args.push(brandId); }
+      if (productId) { where.push('product_id=?'); args.push(productId); }
+      return db.prepare(`SELECT * FROM matches WHERE ${where.join(' AND ')} ORDER BY score DESC`).all(...args)
+        .map((r) => ({ projectId: r.project_id, brandId: r.brand_id, productId: r.product_id, score: r.score, tier: r.tier, ...parseJson(r.hits_json, {}), computedAt: r.computed_at }));
+    },
+    matchTierCounts(projectId) {
+      return db.prepare('SELECT brand_id, tier, COUNT(*) n FROM matches WHERE project_id=? GROUP BY brand_id, tier').all(projectId);
+    },
+
+    // ---------- 漏斗 ----------
+    saveFunnel(projectId, brandId, productId, result, manual) {
+      db.prepare(`INSERT INTO funnel(project_id,brand_id,product_id,rounds_json,reached,verdict,reason,manual_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(project_id,brand_id,product_id) DO UPDATE SET rounds_json=excluded.rounds_json, reached=excluded.reached, verdict=excluded.verdict, reason=excluded.reason, manual_json=excluded.manual_json, updated_at=excluded.updated_at`)
+        .run(projectId, brandId, productId, toJson(result.rounds), result.reached, result.destination, result.reason, toJson(manual || {}), nowIso());
+    },
+    getFunnel(projectId, brandId, productId) {
+      const r = db.prepare('SELECT * FROM funnel WHERE project_id=? AND brand_id=? AND product_id=?').get(projectId, brandId, productId);
+      return r && { projectId, brandId, productId, rounds: parseJson(r.rounds_json, []), reached: r.reached, destination: r.verdict, reason: r.reason, manual: parseJson(r.manual_json, {}), updatedAt: r.updated_at };
+    },
+    listFunnel(projectId, { brandId = '', destination = '' } = {}) {
+      const where = ['project_id=?']; const args = [projectId];
+      if (brandId) { where.push('brand_id=?'); args.push(brandId); }
+      if (destination) { where.push('verdict=?'); args.push(destination); }
+      return db.prepare(`SELECT * FROM funnel WHERE ${where.join(' AND ')}`).all(...args)
+        .map((r) => ({ projectId, brandId: r.brand_id, productId: r.product_id, rounds: parseJson(r.rounds_json, []), reached: r.reached, destination: r.verdict, reason: r.reason, manual: parseJson(r.manual_json, {}), updatedAt: r.updated_at }));
+    },
+    manualFor(projectId, brandId) {
+      return Object.fromEntries(db.prepare('SELECT product_id, manual_json FROM funnel WHERE project_id=? AND brand_id=?').all(projectId, brandId).map((r) => [r.product_id, parseJson(r.manual_json, {})]));
+    },
+
+    // ---------- 打样名单 ----------
+    listSelections: (projectId) => db.prepare(`SELECT * FROM selections ${projectId ? 'WHERE project_id=?' : ''} ORDER BY style_code, created_at`).all(...(projectId ? [projectId] : [])).map(parseSelection),
+    getSelection: (id) => parseSelection(db.prepare('SELECT * FROM selections WHERE id=?').get(id)),
+    getSelectionByProduct: (projectId, productId) => parseSelection(db.prepare('SELECT * FROM selections WHERE project_id=? AND product_id=?').get(projectId, productId)),
+    nextStyleCode(prefix = 'QYFTK') {
+      const rows = db.prepare('SELECT style_code FROM selections WHERE style_code LIKE ?').all(`${prefix}%`);
+      const max = rows.reduce((m, r) => Math.max(m, Number(String(r.style_code).slice(prefix.length)) || 0), 0);
+      return `${prefix}${String(max + 1).padStart(2, '0')}`;
+    },
+    createSelection({ projectId, productId, brandId = '', createdBy = '', styleCodePrefix = 'QYFTK', notes = '' }) {
+      const existing = repo.getSelectionByProduct(projectId, productId);
+      if (existing) return existing;
+      const id = newId('s_');
+      const t = nowIso();
+      db.prepare('INSERT INTO selections(id,project_id,product_id,brand_id,status,style_code,notes,created_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)')
+        .run(id, projectId, productId, brandId, 'selected', repo.nextStyleCode(styleCodePrefix), notes, createdBy, t, t);
+      touch('selection', { id, projectId });
+      return repo.getSelection(id);
+    },
+    updateSelection(id, patch = {}) {
+      const s = repo.getSelection(id);
+      if (!s) return null;
+      const n = { ...s, ...patch };
+      for (const key of ['pricing', 'competitors', 'copy', 'fusion', 'supply']) if (patch[key] && typeof patch[key] === 'object' && !patch[`replace_${key}`]) n[key] = { ...s[key], ...patch[key] };
+      db.prepare('UPDATE selections SET brand_id=?,status=?,style_code=?,pricing_json=?,competitors_json=?,copy_json=?,fusion_json=?,supply_json=?,notes=?,owner=?,updated_at=? WHERE id=?')
+        .run(n.brandId || '', n.status, n.styleCode || '', toJson(n.pricing), toJson(n.competitors), toJson(n.copy), toJson(n.fusion), toJson(n.supply), n.notes || '', n.owner || '', nowIso(), id);
+      touch('selection', { id, projectId: s.projectId });
+      return repo.getSelection(id);
+    },
+    deleteSelection(id) {
+      const s = repo.getSelection(id);
+      db.prepare('DELETE FROM selections WHERE id=?').run(id);
+      if (s) touch('selection', { id, projectId: s.projectId });
+    },
+
+    // ---------- 素材 ----------
+    addAsset({ selectionId = '', productId = '', kind, url = '', localPath = '', source = '', label = '', meta = {}, createdBy = '' }) {
+      if (url) {
+        const dup = db.prepare('SELECT id FROM assets WHERE selection_id=? AND kind=? AND url=?').get(selectionId, kind, url);
+        if (dup) {
+          if (localPath) db.prepare('UPDATE assets SET local_path=?, meta_json=? WHERE id=?').run(localPath, toJson(meta), dup.id);
+          return repo.getAsset(dup.id);
+        }
+      }
+      const id = newId('a_');
+      db.prepare('INSERT INTO assets(id,selection_id,product_id,kind,url,local_path,source,label,meta_json,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, selectionId, productId, kind, url, localPath, source, label, toJson(meta), createdBy, nowIso());
+      touch('asset', { id, selectionId });
+      return repo.getAsset(id);
+    },
+    getAsset: (id) => parseAsset(db.prepare('SELECT * FROM assets WHERE id=?').get(id)),
+    listAssets: (selectionId) => db.prepare('SELECT * FROM assets WHERE selection_id=? ORDER BY kind, created_at').all(selectionId).map(parseAsset),
+    updateAsset(id, patch = {}) {
+      const a = repo.getAsset(id);
+      if (!a) return null;
+      const n = { ...a, ...patch };
+      db.prepare('UPDATE assets SET kind=?,url=?,local_path=?,label=?,meta_json=? WHERE id=?').run(n.kind, n.url, n.localPath, n.label, toJson(n.meta), id);
+      return repo.getAsset(id);
+    },
+    deleteAsset: (id) => db.prepare('DELETE FROM assets WHERE id=?').run(id),
+
+    // ---------- 生图 ----------
+    createGeneration(g) {
+      const id = g.id || newId('g_');
+      db.prepare('INSERT INTO generations(id,project_id,selection_id,kind,prompt,model,size,quality,ratio,refs_json,status,parent_id,job_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(id, g.projectId || '', g.selectionId || '', g.kind || 'fusion', g.prompt || '', g.model || '', g.size || '', g.quality || '', g.ratio || '', toJson(g.refs || []), g.status || 'queued', g.parentId || '', g.jobId || '', g.createdBy || '', nowIso());
+      touch('generation', { id, selectionId: g.selectionId });
+      return repo.getGeneration(id);
+    },
+    getGeneration: (id) => parseGeneration(db.prepare('SELECT * FROM generations WHERE id=?').get(id)),
+    listGenerations({ selectionId, projectId, limit = 200 } = {}) {
+      const where = []; const args = [];
+      if (selectionId != null) { where.push('selection_id=?'); args.push(selectionId); }
+      if (projectId) { where.push('project_id=?'); args.push(projectId); }
+      return db.prepare(`SELECT * FROM generations ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC LIMIT ?`).all(...args, limit).map(parseGeneration);
+    },
+    updateGeneration(id, patch = {}) {
+      const g = repo.getGeneration(id);
+      if (!g) return null;
+      const map = { status: 'status', requestId: 'request_id', outputPath: 'output_path', metadataPath: 'metadata_path', width: 'width', height: 'height', errorCode: 'error_code', error: 'error', finishedAt: 'finished_at', jobId: 'job_id', size: 'size', model: 'model' };
+      const sets = []; const args = [];
+      for (const [k, c] of Object.entries(map)) if (k in patch) { sets.push(`${c}=?`); args.push(patch[k] ?? ''); }
+      if ('usage' in patch) { sets.push('usage_json=?'); args.push(toJson(patch.usage)); }
+      if ('isFinal' in patch) { sets.push('is_final=?'); args.push(patch.isFinal ? 1 : 0); }
+      if (sets.length) db.prepare(`UPDATE generations SET ${sets.join(',')} WHERE id=?`).run(...args, id);
+      touch('generation', { id, selectionId: g.selectionId });
+      return repo.getGeneration(id);
+    },
+  };
+  return repo;
+}

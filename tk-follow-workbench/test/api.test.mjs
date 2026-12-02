@@ -1,0 +1,187 @@
+// 整条链路的接口测试：假的 Ego 浏览器 + 模拟方舟上游，不碰真实网站、不花钱。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { loadConfig } from '../src/config.mjs';
+import { createApp } from '../src/app.mjs';
+import { createEgoAdapter } from '../src/providers/ego-adapter.mjs';
+import { unzip } from '../src/lib/xlsx.mjs';
+import { toCsv } from '../src/lib/csv.mjs';
+import { startMockUpstream, makePng } from './helpers/mock-upstream.mjs';
+
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function client(base) {
+  let cookie = '';
+  return async function call(path, { method = 'GET', body, form, raw = false } = {}) {
+    const headers = { cookie };
+    let payload;
+    if (form) payload = form;
+    else if (body !== undefined) { headers['content-type'] = 'application/json'; payload = JSON.stringify(body); }
+    const res = await fetch(base + path, { method, headers, body: payload });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    if (raw) return res;
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { const e = new Error(`${path} → ${res.status} ${data.error}`); e.status = res.status; throw e; }
+    return data;
+  };
+}
+
+test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → 打样 → 竞品 → 素材 → 溶图 → 文案 → 资料包', async (t) => {
+  const mock = await startMockUpstream();
+  const img = (id) => `${mock.url.replace('/api/v3', '')}/img/${id}.png`;
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-api-'));
+  const config = loadConfig({ DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), ARK_API_KEYS: 'test-key-1', ARK_BASE_URL: mock.url, LLM_MODEL: 'mock-text', VLM_MODEL: 'mock-vision', PORT: '0', TRUST_LOOPBACK: '0' });
+  const titles = ['Floral Lace Puff Sleeve Mini Dress V Neck', 'Ditsy Floral Flutter Sleeve Mini Dress', 'Solid Satin Maxi Slip Dress Wedding Guest', 'Bodycon Club Party Dress', 'Plus Size Crochet Lace Mini Dress Brunch'];
+  const rows = (page) => (page > 2 ? [] : titles.map((title, i) => ({ pid: `17320000000000${page}${i}`, title, price: '$29.99', sales_nd: String(3000 - page * 100 - i), sales_30d: String(900 - i), gmv_30d: '$2.5万', creators: '25', videos: '40', cover: img(`p${page}${i}`), shop: `Shop${i}` })));
+  const egoCalls = [];
+  const ego = createEgoAdapter({
+    execute: async (action, payload) => {
+      egoCalls.push({ action, payload });
+      if (action === 'echotik-ranking') {
+        const pages = [];
+        for (let p = payload.startPage; p < payload.startPage + payload.pages; p++) { const r = rows(p); pages.push({ page: p, status: 200, code: 0, rows: r }); if (!r.length) break; }
+        return { pages, headers: { has: true } };
+      }
+      if (action === 'echotik-image-search') return { upload: { url: 'https://static.echotik.live/upload/x.jpg' }, pages: [{ page: 1, rows: [{ pid: '1799000000000001', title: 'Similar lace dress', price: '$24.99', sales_nd: '5000', shop: 'A', shipping_price: '$0' }, { pid: '1799000000000002', title: 'Similar 2', price: '$12.99', sales_nd: '800', shop: 'B' }] }] };
+      if (action === 'echotik-product-media') return { items: payload.productIds.map((pid) => ({ pid, videos: { data: [{ video_id: '7400000000000000001', unique_id: 'creator1', play_count: 120000, sales: 300 }] }, page: { images: [img(`${pid}-detail`)], listedAt: '2025-08-01' }, trend: { monthly: { '2026-02': 100, '2026-03': 400, '2026-04': 500, '2026-05': 600 } } })) };
+      if (action === 'status') return { ok: true };
+      throw new Error(`unexpected ${action}`);
+    },
+  });
+  const app = createApp(config, { ego, notify: () => {} });
+  app.start();
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  t.after(async () => { app.stop(); await new Promise((r) => app.server.close(r)); app.store.close(); await mock.close(); });
+  const admin = client(base);
+  const member = client(base);
+  const anon = client(base);
+  const settle = async (projectId, ms = 15000) => {
+    const start = Date.now();
+    await wait(100);
+    while (Date.now() - start < ms) {
+      const { jobs } = await admin(`/api/jobs?projectId=${projectId}&status=queued,running`);
+      if (!jobs.length) return;
+      await wait(100);
+    }
+    throw new Error('任务一直没跑完');
+  };
+
+  // 账号：第一个是管理员；有账号以后匿名写操作被拒；成员不能做管理员操作
+  const reg = await admin('/api/auth/register', { method: 'POST', body: { username: 'alice', password: 'secret1' } });
+  assert.equal(reg.first, true);
+  await member('/api/auth/register', { method: 'POST', body: { username: 'bob', password: 'secret2' } });
+  await assert.rejects(anon('/api/projects', { method: 'POST', body: { name: 'x' } }), (e) => e.status === 401);
+  await assert.rejects(member('/api/users'), (e) => e.status === 403);
+
+  // 步骤 1：种子品牌 + 品牌商品 + 看图打标 + 设计语言
+  const seed = await admin('/api/brands/seed', { method: 'POST' });
+  assert.equal(seed.added, 24);
+  const brandCsv = toCsv(['brand_id', 'brand', '商品名', '原价', '现价', '主图URL', '商品URL'], Array.from({ length: 12 }, (_, i) => ['BR-09', 'Buddy Love', `Lace Puff Sleeve Mini Dress ${i}`, '220', '188', img(`b${i}`), `https://buddylove.com/products/${i}`]));
+  const fd = new FormData();
+  fd.append('file', new Blob([brandCsv], { type: 'text/csv' }), 'p5.csv');
+  await admin('/api/brands/import', { method: 'POST', form: fd });
+  await settle('');
+  const { brands } = await admin('/api/brands');
+  const bl = brands.find((b) => b.name === 'Buddy Love');
+  assert.equal(bl.stats.products, 12);
+  await admin('/api/jobs', { method: 'POST', body: { type: 'brand.tag', params: { brandIds: [bl.id], limit: 20 } } });
+  await settle('');
+  await admin('/api/jobs', { method: 'POST', body: { type: 'brand.language', params: { brandIds: [bl.id] } } });
+  await settle('');
+  const brand = (await admin(`/api/brands/${bl.id}`)).brand;
+  assert.equal(brand.language.sampleCount, 12);
+  assert.ok(brand.language.signatureWords.includes('lace'));
+
+  // 项目 + 步骤 2–4：采集后自动推进
+  const { project } = await admin('/api/projects', { method: 'POST', body: { name: '2027 春夏连衣裙', category: '连衣裙', brandIds: [bl.id], params: { filter: { window: 90, topN: 8, minSales: 1, minSales30d: 1 } } } });
+  await admin('/api/jobs', { method: 'POST', body: { type: 'echotik.collect', projectId: project.id, chain: true, params: { dateRange: 90, maxPages: 5, chunk: 2, categoryId: '842504' } } });
+  await settle(project.id);
+  const { jobs } = await admin(`/api/jobs?projectId=${project.id}`);
+  const types = jobs.map((j) => `${j.type}:${j.status}`);
+  for (const type of ['echotik.collect', 'products.filter', 'products.tag', 'grid.assign', 'funnel.run']) assert.ok(types.includes(`${type}:done`), `${type} 没跑完：${types.join(', ')}`);
+  assert.equal(egoCalls.filter((c) => c.action === 'echotik-ranking')[0].payload.query.categoryId, '842504');
+  const products = await admin(`/api/projects/${project.id}/products?limit=50`);
+  assert.equal(products.total, 8, 'top N 生效');
+  assert.equal(products.counts.dropped, 2);
+  assert.ok(products.products.every((p) => p.grid && p.tags.length));
+  const funnel = await admin(`/api/projects/${project.id}/funnel?brandId=${bl.id}`);
+  assert.equal(funnel.summary.total, 8);
+  const candidates = funnel.rows.filter((r) => ['稳妥款', '可做款', '待供应链审查'].includes(r.destination));
+  assert.ok(candidates.length >= 1, JSON.stringify(funnel.summary.destinations));
+  assert.ok(funnel.rows.some((r) => r.destination === '出局' && /贴身|bodycon/.test(r.reason)), 'Bodycon 款被否决');
+  const detail = await admin(`/api/projects/${project.id}`);
+  assert.equal(detail.steps.find((s) => s.key === 'funnel').state, 'done');
+
+  // 人工改判 + 加入打样名单（成员也能操作：数据团队共享）
+  const pid = candidates[0].productId;
+  const manual = await member(`/api/projects/${project.id}/funnel/${bl.id}/${pid}`, { method: 'PUT', body: { round: 'supply', checks: { 成本: '通过', 工艺难度: '通过', 特殊面料: '通过', 上身效果: '通过' } } });
+  assert.equal(manual.funnel.destination, '保留');
+  const { selections } = await member(`/api/projects/${project.id}/selections`, { method: 'POST', body: { productId: pid, brandId: bl.id } });
+  const sel = selections[0];
+  assert.equal(sel.styleCode, 'QYFTK01');
+
+  // 步骤 5、6、8：以图搜款 → 素材 → 文案（一键推进）
+  await admin('/api/jobs', { method: 'POST', body: { type: 'competitors.collect', projectId: project.id, chain: true } });
+  await settle(project.id);
+  let ctx = await admin(`/api/selections/${sel.id}`);
+  assert.equal(ctx.selection.competitors.stats.n, 2);
+  assert.equal(ctx.selection.pricing.suggestedPrice, 24.99);
+  assert.ok(ctx.assets.some((a) => a.kind === 'tk_image' && a.localPath));
+  assert.ok(ctx.assets.some((a) => a.kind === 'video' && /tiktok\.com\/@creator1\/video\//.test(a.url)));
+  assert.equal(ctx.product.monthly['2026-04'], 500);
+  assert.equal(ctx.dossier.sellingPoints.positioning.en, 'The sweet floral mini for every spring date.');
+  const priced = await admin(`/api/selections/${sel.id}/pricing`, { method: 'POST', body: { price: 33, qualityCostCny: 80, formula: 'P001' } });
+  assert.equal(priced.selection.pricing.decision.limitCny, 87.32);
+  assert.equal(priced.selection.pricing.decision.go, true);
+
+  // 步骤 7：Seedream 溶图（模拟上游）+ 大牌参考链接 + 对照图
+  const tkAsset = ctx.assets.find((a) => a.kind === 'tk_image' && a.localPath);
+  const brandForm = new FormData();
+  brandForm.append('kind', 'brand_image');
+  brandForm.append('file', new Blob([makePng(40, 50)], { type: 'image/png' }), 'brand.png');
+  const { assets: [brandAsset] } = await admin(`/api/selections/${sel.id}/assets`, { method: 'POST', form: brandForm });
+  await admin(`/api/selections/${sel.id}`, { method: 'PUT', body: { brandRefs: [{ url: 'https://buddylove.com/products/1', title: 'Reference' }] } });
+  const gen = await admin('/api/generations', { method: 'POST', body: { selectionId: sel.id, prompt: '图1是版型参考，图2是设计语言参考……', quality: '1K', ratio: '3:4', count: 2, refs: [{ assetId: tkAsset.id, label: '版型' }, { assetId: brandAsset.id, label: '语言' }] } });
+  assert.equal(gen.generations.length, 2);
+  assert.equal(gen.size.size, '880x1168');
+  await settle(project.id);
+  let { generations } = await admin(`/api/generations?selectionId=${sel.id}`);
+  assert.ok(generations.every((g) => g.status === 'done' && g.requestId && g.width === 880));
+  const imageRes = await admin(`/files/generations/${generations[0].id}`, { raw: true });
+  assert.equal(imageRes.headers.get('content-type'), 'image/png');
+  const seedreamCall = mock.calls.find((c) => c.path.endsWith('/images/generations'));
+  assert.equal(seedreamCall.body.image.length, 2, '两张参考图按顺序传数组');
+  assert.equal(seedreamCall.body.watermark, false);
+  await admin(`/api/generations/${generations[0].id}`, { method: 'PUT', body: { isFinal: true } });
+  const cmp = new FormData();
+  cmp.append('selectionId', sel.id);
+  cmp.append('sources', JSON.stringify([`a:${tkAsset.id}`, `a:${brandAsset.id}`, `g:${generations[0].id}`]));
+  cmp.append('file', new Blob([makePng(300, 120)], { type: 'image/png' }), 'compare.png');
+  await admin('/api/generations/compare', { method: 'POST', form: cmp });
+  ctx = await admin(`/api/selections/${sel.id}`);
+  assert.equal(ctx.readiness.ready, true);
+  assert.equal((await admin(`/api/projects/${project.id}`)).steps.find((s) => s.key === 'fusion').state, 'done');
+
+  // 没配 Key 的报错是中文说明；不确定的请求不能直接重提
+  await assert.rejects(admin('/api/generations', { method: 'POST', body: { prompt: 'x', width: 100, height: 100 } }), /总像素/);
+
+  // 资料包：TK 图、大牌图、定稿溶图、对照图、档案、链接清单
+  const zipRes = await admin(`/api/selections/${sel.id}/package.zip`, { raw: true });
+  const files = Object.keys(unzip(Buffer.from(await zipRes.arrayBuffer())));
+  assert.ok(files.some((f) => f.startsWith('1_TK参考图/QYFTK01_')));
+  assert.ok(files.some((f) => f.startsWith('2_大牌参考图/')));
+  assert.ok(files.some((f) => /^3_溶图\/QYFTK01_fusion_compare/.test(f)));
+  assert.ok(files.includes('QYFTK01_产品档案.xlsx'));
+  assert.ok(files.includes('链接清单.csv'));
+
+  // 主机状态和诊断包（打码）
+  const host = await admin('/api/host/status');
+  assert.equal(host.seedream.configured, true);
+  const diag = await (await admin('/api/diag/export?hours=1', { raw: true })).text();
+  assert.ok(!diag.includes('test-key-1'));
+});

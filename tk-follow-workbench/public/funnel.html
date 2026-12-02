@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>8 轮漏斗 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+</head>
+<body>
+<main>
+  <div class="row"><h1 class="grow">步骤 4 · 品牌语言比对 + 8 轮漏斗</h1><div id="picker"></div></div>
+  <p class="lead">① 用品牌语言和 top1000 逐款比对（总分 = 0.22 图案 + 0.20 面料 + 0.18 袖子 + 0.14 裙型 + 0.12 色彩 + 0.10 长度 + 0.04 领口；A ≥0.72 且有签名，B 0.62–0.72，C 0.50–0.62）→ ② 放进人群×场景格子 → ③ 按漏斗筛 → ④ 每个目标品牌重复一遍。每轮只给 强/中/弱，出局后不再往下看；需要人看的轮次可以逐项改。</p>
+  <section class="block">
+    <header><div><h2>品牌</h2><p id="brandHint"></p></div><div class="row"><button class="btn primary" id="btnRun">重新比对 + 跑漏斗（全部品牌）</button></div></header>
+    <div class="tabs" id="brandTabs"></div>
+    <div class="grid2">
+      <div id="bars"></div>
+      <div><h3>去向</h3><div class="chips" id="dest"></div><p class="small muted" style="margin-top:8px">稳妥款 = 平替/需求/能拍三项全强；可做款 = 有一项为中；待供应链审查 = 等成本、工艺、特殊面料、上身效果四项人工审查。</p></div>
+    </div>
+  </section>
+  <section class="block">
+    <header><div><h2>逐款留痕</h2><p id="tableHint"></p></div>
+      <div class="row"><label class="inline">去向<select id="destFilter"><option value="">全部</option><option>稳妥款</option><option>可做款</option><option>待供应链审查</option><option>保留</option><option>观察池</option><option>淘汰</option><option>出局</option></select></label>
+        <button class="btn" id="btnAddAll">把筛出的稳妥/可做款加入打样名单</button></div></header>
+    <div class="table-wrap"><table class="data" id="table"><thead><tr><th></th><th>商品</th><th class="num">分</th><th>档</th><th>轮次</th><th>去向</th><th>原因</th><th></th></tr></thead><tbody></tbody></table></div>
+  </section>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let project;
+let brandId = '';
+let config;
+let rows = [];
+
+async function load() {
+  const pid = TK.projectId();
+  if (!pid) return;
+  config = config || await api('/api/config');
+  const p = await api(`/api/projects/${pid}`);
+  project = p.project;
+  if (!brandId || !project.brandIds.includes(brandId)) brandId = project.brandIds[0] || '';
+  document.getElementById('brandTabs').replaceChildren(...p.brands.map((b) => h('button', { class: b.id === brandId ? 'on' : '', onclick: () => { brandId = b.id; load(); } }, `${b.name}${b.languageSummary ? '' : '（无画像）'}`)));
+  const brand = p.brands.find((b) => b.id === brandId);
+  document.getElementById('brandHint').textContent = brand ? `${brand.name} · 中位价 $${brand.medianPrice} · ${brand.languageSummary?.text || '还没有设计语言，先到步骤 1'}` : '项目还没有目标品牌';
+  if (!brandId) return;
+  const dest = document.getElementById('destFilter').value;
+  const data = await api(`/api/projects/${pid}/funnel?brandId=${brandId}&destination=${encodeURIComponent(dest)}&limit=600`);
+  rows = data.rows;
+  const total = data.summary.total || 1;
+  document.getElementById('bars').replaceChildren(h('h3', '漏斗'), ...data.summary.rounds.map((r) => h('div', { style: { margin: '4px 0' } },
+    h('div.row.small', h('b', `${r.no} ${r.name}`), h('span.muted', `进 ${r.entered} · 过 ${r.passed}${r.failed ? ` · 出局 ${r.failed}` : ''}${r.pooled ? ` · 观察池 ${r.pooled}` : ''}${r.pending ? ` · 待人工 ${r.pending}` : ''}`)),
+    h('div.progress', h('i', { style: { width: `${Math.round((r.entered / total) * 100)}%`, background: 'var(--green)' } })))));
+  document.getElementById('dest').replaceChildren(...Object.entries(data.summary.destinations).map(([k, v]) => h(`span.tag.${TK.destTone(k)}`, { style: { cursor: 'pointer' }, onclick: () => { document.getElementById('destFilter').value = k; load(); } }, `${k} ${v}`)));
+  document.getElementById('tableHint').textContent = `${data.total} 款${dest ? `（${dest}）` : ''}，按去向和分数排序`;
+  const tbody = document.querySelector('#table tbody');
+  tbody.replaceChildren(...rows.map((r) => rowEl(r)));
+}
+
+function rowEl(r) {
+  const p = r.product || {};
+  const tr = h('tr',
+    h('td', TK.img(p.cover_url)),
+    h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || r.productId).slice(0, 80)), h('div.small.muted', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · ${p.grid ? `${p.grid.crowd}·${p.grid.scene}` : ''}`)),
+    h('td.num', r.match?.score ?? ''),
+    h('td', r.match ? h(`span.tag.${TK.tierTone(r.match.tier)}`, r.match.tier) : ''),
+    h('td', r.rounds.map((x) => h(`span.round-chip.${x.result}`, { title: `${x.name}：${x.reason || ''}` }, x.no))),
+    h('td', h(`span.tag.${TK.destTone(r.destination)}`, r.destination)),
+    h('td.small', r.reason),
+    h('td', h('div.row', h('button.btn.small', { onclick: () => toggle(tr, r) }, '详情'),
+      r.selectionId ? h('a.btn.small', { href: `/selections.html?project=${project.id}&selection=${r.selectionId}` }, '已入名单')
+        : ['稳妥款', '可做款', '待供应链审查', '保留'].includes(r.destination) ? h('button.btn.small.primary', { onclick: act(null, async () => { await api(`/api/projects/${project.id}/selections`, { method: 'POST', body: { productId: r.productId, brandId } }); toast('已加入打样名单'); load(); }) }, '加入打样') : null)));
+  return tr;
+}
+
+function toggle(tr, r) {
+  if (tr.nextSibling?.classList?.contains('detail')) { tr.nextSibling.remove(); return; }
+  const grades = ['强', '中', '弱'];
+  const roundsBox = r.rounds.map((x) => {
+    const def = config.funnel.rounds.find((d) => d.key === x.key) || {};
+    const checks = Object.entries(x.checks || {}).filter(([k]) => k !== 'vetoes');
+    const editable = ['dupe', 'shootable', 'demand'].includes(x.key);
+    return h('div', { style: { padding: '6px 0', borderBottom: '1px dashed var(--line)' } },
+      h('div.row', h(`span.round-chip.${x.result}`, x.no), h('b', x.name), x.grade ? h('span.tag', x.grade) : null, h('span.small', x.reason || ''), x.manual ? h('span.tag.violet', `人工 ${x.by || ''}`) : null, x.needsReview ? h('span.tag.orange', '建议人工确认') : null),
+      checks.length ? h('div.chips', { style: { marginTop: '4px' } }, checks.map(([name, c]) => h('span.tag', { title: c.detail || '' },
+        `${name}：`, editable ? h('select', { style: { width: 'auto', padding: '0 2px', border: 0, background: 'transparent' }, onchange: act(null, async (e) => { await saveManual(r, x.key, { checks: { [name]: { grade: e.target.value, detail: `人工：${c.detail || ''}` } } }); }) }, grades.map((g) => h('option', { selected: (c.grade || c) === g }, g))) : (c.grade || c),
+        c.detail ? h('span.muted', ` ${c.detail}`) : null))) : null,
+      def.key === 'veto' && x.result === 'fail' ? h('button.btn.small', { onclick: act(null, () => saveManual(r, 'veto', { result: 'pass', note: '人工放行' })) }, '人工放行') : null,
+      x.manual ? h('button.btn.small.ghost', { onclick: act(null, () => saveManual(r, x.key, { clear: true })) }, '撤销人工') : null);
+  });
+  const supply = r.manual?.supply?.checks || {};
+  const supplyBox = ['稳妥款', '可做款', '待供应链审查', '保留', '淘汰'].includes(r.destination) ? h('div', { style: { paddingTop: '6px' } }, h('b', '8 供应链审查：'),
+    ['成本', '工艺难度', '特殊面料', '上身效果'].map((name) => h('label.inline', { style: { marginLeft: '8px' } }, name, h('select', { style: { width: 'auto' }, onchange: act(null, async (e) => saveManual(r, 'supply', { checks: { [name]: e.target.value } })) }, ['', '通过', '不通过'].map((v) => h('option', { value: v, selected: supply[name] === v }, v || '待审')))))) : null;
+  const detail = h('tr.detail', h('td', { colspan: 8 }, h('div', roundsBox, supplyBox)));
+  tr.after(detail);
+}
+
+async function saveManual(r, round, patch) {
+  await api(`/api/projects/${project.id}/funnel/${brandId}/${r.productId}`, { method: 'PUT', body: { round, ...patch } });
+  toast('已保存，重新判定了这款');
+  load();
+}
+
+document.getElementById('btnRun').onclick = act(document.getElementById('btnRun'), () => TK.runJob('funnel.run'));
+document.getElementById('destFilter').onchange = () => load().catch(fail);
+document.getElementById('btnAddAll').onclick = act(document.getElementById('btnAddAll'), async () => {
+  const picks = rows.filter((r) => ['稳妥款', '可做款', '待供应链审查', '保留'].includes(r.destination) && !r.selectionId).map((r) => r.productId);
+  if (!picks.length) return toast('当前列表里没有可加入的款');
+  if (!confirm(`把 ${picks.length} 款加入打样名单？`)) return;
+  await api(`/api/projects/${project.id}/selections`, { method: 'POST', body: { productIds: picks, brandId } });
+  toast(`已加入 ${picks.length} 款`); load();
+});
+window.addEventListener('tk:project', () => load().catch(fail));
+TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && e.type === 'funnel.run' && e.status === 'done', () => load().catch(fail));
+TK.projectPicker(document.getElementById('picker')).catch(fail);
+</script>
+</body>
+</html>
