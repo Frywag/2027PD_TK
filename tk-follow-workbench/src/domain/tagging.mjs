@@ -107,7 +107,8 @@ export function visionUserText({ title = '', description = '', text = {}, fields
     .map((id) => [id, textEntry(text, id)]).filter(([, e]) => textSettled(e) && e.source !== 'default')
     .map(([id, e]) => `${t.axes[id].label}=${e.value}${e.hit ? `（${e.hit}）` : ''}`);
   if (settled.length) parts.push(`标题已确定（不用输出）：${settled.join('；')}`);
-  const hints = asked.filter((k) => t.keys[k]).map((k) => [k, candidatesFor(text, t.keys[k][1], t)]).filter(([, c]) => c).map(([k, c]) => `${k} 只在 ${c.join('/')} 里选`);
+  const hints = asked.filter((k) => t.keys[k]).map((k) => [k, candidatesFor(text, t.keys[k][1], t), textEntry(text, t.keys[k][1])?.note])
+    .filter(([, c]) => c).map(([k, c, note]) => `${k} 只在 ${c.join('/')} 里选${note ? `（${note}）` : ''}`);
   if (hints.length) parts.push(`候选：${hints.join('；')}`);
   parts.push(`要输出的键：${asked.join(',')}`);
   return parts.join('\n');

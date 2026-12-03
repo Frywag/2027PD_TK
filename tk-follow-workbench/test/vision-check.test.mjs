@@ -73,9 +73,9 @@ test('看图准的模型：两组都全对，标题优先每款问的轴更少�
   assert.ok(asked('real') < asked('image') * 0.75, '标题优先每款问的轴明显更少');
   assert.equal(v.level, 'good');
   assert.ok(v.lines.some((l) => /标题直接定下的判断 \d+ 个，对 \d+ 个/.test(l)));
-  // 只说到大类（floral）的款，模型只在候选里选
+  // 只说 floral 的款（06 是同色立体花），模型在候选里选：候选里要有纯色/暗纹提花
   const r06 = results.find((r) => r.id === '06' && r.mode === 'real');
-  assert.deepEqual(r06.candidates.motif, ['大花卉', '小碎花']);
+  assert.deepEqual(r06.candidates.motif, ['大花卉', '小碎花', '暗纹提花', '纯色']);
 });
 
 test('看不懂图的模型：标题优先靠标题撑住，结论指出模型补的判断差', async () => {

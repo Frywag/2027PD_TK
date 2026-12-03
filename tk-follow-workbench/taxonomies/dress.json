@@ -124,7 +124,7 @@
       "ask": "both",
       "core": true,
       "multi_hit": "first",
-      "hint": "看布料表面：光泽、厚薄、透不透、有没有孔洞或亮片",
+      "hint": "看底布表面：光泽、厚薄、透不透、有没有孔洞或亮片；缝上去的立体花不算面料，写进 d",
       "ignore": ["lace up", "lace trim", "lace trimmed", "lace hem", "lace edge", "lace detail", "lace splice", "lace spliced", "lace panel", "lace insert", "mesh lining", "chiffon lining", "contrast lace", "lace patchwork", "lace splicing", "lace splice", "lace stitching", "lace sleeve", "lace collar"],
       "values": [
         {
@@ -163,7 +163,7 @@
           "name": "镂空花型",
           "en": "lace / crochet / eyelet",
           "priority": 5,
-          "hint": "布料本身有镂空花型：蕾丝、钩针、刺绣孔",
+          "hint": "布料本身有孔洞的花型：蕾丝、钩针、刺绣孔（缝上去的立体花不算）",
           "keywords": ["lace dress", "all over lace", "allover lace", "full lace", "lace maxi dress", "lace mini dress", "lace midi dress", "floral lace dress", "crochet", "eyelet", "broderie", "cutwork", "openwork", "guipure", "macrame", "pointelle", "/\\blace (?:a line |bodycon |long |short |maxi |mini |midi )?(?:dress|gown)(?:es)?\\b/"],
           "weak": ["lace", "hollow out", "hollowed out"]
         },
@@ -200,12 +200,12 @@
       "core": true,
       "multi_hit": "ask",
       "hint": "看布面上的图案；立体装饰（立体花、亮片）不算印花",
-      "ignore": ["solid/print", "solid or print", "solid & print", "solid and print", "print/solid", "solid/printed", "plain surface", "rose gold", "3d floral", "3d flower", "flower applique", "floral applique"],
+      "ignore": ["solid/print", "solid or print", "solid & print", "solid and print", "print/solid", "solid/printed", "plain surface", "rose gold", "3d floral", "3d flower", "flower applique", "floral applique", "floral embellished", "flower embellished", "floral embellishment", "flower embellishment"],
       "values": [
         {
           "name": "纯色",
           "en": "solid",
-          "hint": "整件一个颜色，没有印花",
+          "hint": "整件一个颜色，没有印花（只点缀几朵立体花或刺绣也算）",
           "keywords": ["solid", "solid color", "solid colour", "plain", "plain color", "monochrome", "single color"]
         },
         {
@@ -224,7 +224,7 @@
         {
           "name": "暗纹提花",
           "en": "jacquard / texture pattern",
-          "hint": "同色系的织纹、压花、提花，远看接近纯色",
+          "hint": "同色系的织纹、压花、提花，或满身和布同色的立体花，远看接近纯色",
           "keywords": ["jacquard", "brocade", "damask", "embossed", "swiss dot", "clip dot", "dobby", "matelasse", "self pattern", "tone on tone"],
           "weak": ["textured"]
         },
@@ -268,7 +268,16 @@
         }
       ],
       "broad": [
-        {"keywords": ["floral", "flower print", "flowers", "flower pattern", "flower", "florals"], "values": ["大花卉", "小碎花"]}
+        {
+          "keywords": ["floral print", "printed floral", "print floral", "flower print", "printed flower", "floral pattern", "flower pattern", "/\\bflor(?:al|als)[\\s\\-]+(?:[a-z&']+[\\s\\-]+){1,2}print(?:ed|s)?\\b/"],
+          "values": ["大花卉", "小碎花"],
+          "note": "标题写明是印花：单朵花比硬币大选大花卉，比硬币小选小碎花"
+        },
+        {
+          "keywords": ["floral", "florals", "flower", "flowers", "flowery"],
+          "values": ["大花卉", "小碎花", "暗纹提花", "纯色"],
+          "note": "标题只说 floral，没说是印花：印出来的花，单朵比硬币大选大花卉、小选小碎花；满身和布同色的立体花、压花、蕾丝花选暗纹提花；底布纯色只点缀几朵立体花或刺绣选纯色"
+        }
       ]
     },
     {
@@ -366,7 +375,7 @@
       "ask": "both",
       "core": true,
       "multi_hit": "first",
-      "hint": "看领口和肩带的形状",
+      "hint": "看领口和肩带的形状；肩膀整个露出、带子或领圈套在脖子上的是挂脖（高领挂脖也算挂脖）",
       "values": [
         {
           "name": "V领",
@@ -654,7 +663,7 @@
       {"name": "wrap", "label": "裹身", "keywords": ["wrap dress", "faux wrap", "wrap front", "wrap style", "wrap around", "surplice"]},
       {"name": "corset", "label": "胸衣式", "keywords": ["corset", "bustier", "boned"]},
       {"name": "asymmetric", "label": "不对称", "keywords": ["asymmetric", "asymmetrical", "irregular hem", "high low", "hi lo", "one shoulder"]},
-      {"name": "3d-flower", "label": "立体花", "keywords": ["3d floral", "3d flower", "flower applique", "floral applique", "rosette"]},
+      {"name": "3d-flower", "label": "立体花", "keywords": ["3d floral", "3d flower", "3d petal", "flower applique", "floral applique", "petal applique", "rosette", "floral embellished", "flower embellished", "floral embellishment", "flower embellishment"]},
       {"name": "pearl", "label": "珍珠", "keywords": ["pearl", "pearl button"]}
     ]
   },

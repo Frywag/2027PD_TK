@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import {
   validateTaxonomy, compileTaxonomy, compileKeyword, extractFromText, createTaxonomyRegistry, templateTaxonomy, defaultTaxonomy, BUILTIN_DIR, TaxonomyError,
 } from '../src/domain/taxonomy.mjs';
-import { tagFromText, planFields, mergeTags, parseVisionTags, visionSystemPrompt, visionSchema } from '../src/domain/tagging.mjs';
+import { tagFromText, planFields, mergeTags, parseVisionTags, visionSystemPrompt, visionSchema, visionUserText } from '../src/domain/tagging.mjs';
 import { computeLanguage, scoreProduct, scoreKeys } from '../src/domain/matching.mjs';
 import { evaluateProduct, funnelCoreOf } from '../src/domain/funnel.mjs';
 import { loadConfig } from '../src/config.mjs';
@@ -94,6 +94,29 @@ test('通用：别的品类的库也能打标、出提示词和 schema、打分'
   assert.ok(s.score > 0.8, `同语言的款分数高：${s.score}`);
   const res = evaluateProduct({ product: { title: 'x', cover_url: 'u', price: 30 }, tags: merged, match: s, coreAxes: funnelCoreOf(tx) });
   assert.equal(res.rounds[0].result, 'pass', `漏斗第 1 轮按这个库的核心轴算：${res.rounds[0].reason}`);
+});
+
+test('只说到大类（broad）：note 跟着候选发给模型；写明了具体值就听具体值；几处大类取共有的候选', () => {
+  const lib = topsLibrary();
+  lib.axes[2].broad = [
+    { keywords: ['floral print'], values: ['大花', '小花'], note: '写明是印花' },
+    { keywords: ['floral'], values: ['大花', '小花', '纯色'], note: '可能是立体花' },
+  ];
+  const tx = compileTaxonomy(lib);
+  const p = (title) => extractFromText(tx, title).all.pattern;
+  assert.deepEqual(p('Floral Blouse').candidates, ['大花', '小花', '纯色']);
+  assert.equal(p('Floral Blouse').note, '可能是立体花');
+  assert.deepEqual(p('Floral Print Blouse').candidates, ['大花', '小花'], 'floral print 包住 floral');
+  assert.deepEqual(p('Floral Print Blouse, Floral Top').candidates, ['大花', '小花'], '两处都说：取共有的');
+  assert.equal(p('Floral Print Blouse, Floral Top').note, '写明是印花', '说明用最窄那处的');
+  assert.equal(p('Ditsy Floral Print Blouse').value, '小花');
+  assert.equal(p('Ditsy Floral Print Blouse').candidates, undefined, '写明了 ditsy：不给候选');
+  const text = extractFromText(tx, 'Floral Blouse');
+  const fields = planFields(text, { tx });
+  assert.match(visionUserText({ title: 'Floral Blouse', text, fields, tx }), /p 只在 大花\/小花\/纯色 里选（可能是立体花）/);
+  const bad = topsLibrary();
+  bad.axes[2].broad = [{ keywords: ['floral'], values: ['大花', '小花'], note: 3 }];
+  assert.ok(validateTaxonomy(bad).errors.some((e) => /note 要写成一句话/.test(e)));
 });
 
 test('连衣裙的打分和以前一样（BuddyLove 公式的组合键不变）', () => {

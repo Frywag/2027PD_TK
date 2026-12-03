@@ -116,6 +116,8 @@ export function validateTaxonomy(json) {
       if (!isObj(b) || !Array.isArray(b.values) || b.values.length < 2) { errors.push(`${at} 的 broad 第 ${j + 1} 组要写成 { "keywords": [...], "values": [至少两个取值] }`); continue; }
       for (const v of b.values) if (!names.has(v)) errors.push(`${at} 的 broad 第 ${j + 1} 组用到的取值 ${v} 不存在`);
       checkKeywords(`${at} 的 broad 第 ${j + 1} 组`, b.keywords);
+      if (b.note != null && typeof b.note !== 'string') errors.push(`${at} 的 broad 第 ${j + 1} 组的 note 要写成一句话（字符串）`);
+      else if (typeof b.note === 'string' && b.note.length > 160) warnings.push(`${at} 的 broad 第 ${j + 1} 组的 note 有 ${b.note.length} 个字，太长会拖慢模型，建议 160 字以内`);
       kwCount += (b.keywords || []).length;
     }
     valuesOf[axis.id] = names;
@@ -198,10 +200,10 @@ export function compileTaxonomy(json, { source = 'builtin', file = '' } = {}) {
       values: valueDefs.map((v) => v.name), valueDefs,
       matchers: [
         ...valueDefs.flatMap((v) => [...compileMatchers(v.keywords, v.name, false), ...compileMatchers(v.weak, v.name, true)]),
-        // broad：标题只说到大类（floral 不分大花小花），命中后这几个取值都是候选，让模型看图在里面选
-        ...(Array.isArray(raw.broad) ? raw.broad : []).flatMap((b) => strList(b.keywords).map((kw) => ({ values: [...b.values], weak: false, broad: true, kw, re: compileKeyword(kw) }))).filter((m) => m.re),
+        // broad：标题只说到大类（floral 没说是印花还是立体花），命中后这几个取值都是候选，让模型看图在里面选；note 跟着候选一起发给模型
+        ...(Array.isArray(raw.broad) ? raw.broad : []).flatMap((b) => strList(b.keywords).map((kw) => ({ values: [...b.values], weak: false, broad: true, note: typeof b.note === 'string' ? b.note.trim() : '', kw, re: compileKeyword(kw) }))).filter((m) => m.re),
       ],
-      broad: (Array.isArray(raw.broad) ? raw.broad : []).map((b) => ({ keywords: strList(b.keywords), values: [...b.values] })),
+      broad: (Array.isArray(raw.broad) ? raw.broad : []).map((b) => ({ keywords: strList(b.keywords), values: [...b.values], note: typeof b.note === 'string' ? b.note.trim() : '' })),
       ignore: strList(raw.ignore).map(compileKeyword).filter(Boolean),
     };
     axes[axis.id] = axis;
@@ -258,14 +260,33 @@ function findHits(text, matchers) {
     let r;
     while ((r = m.re.exec(text))) {
       if (!r[0]) { m.re.lastIndex += 1; continue; }
-      for (const value of m.values || [m.value]) hits.push({ value, weak: m.weak, broad: Boolean(m.broad), start: r.index, end: r.index + r[0].length, text: r[0].trim() });
+      for (const value of m.values || [m.value]) hits.push({ value, weak: m.weak, broad: Boolean(m.broad), size: m.values?.length || 1, note: m.note || '', start: r.index, end: r.index + r[0].length, text: r[0].trim() });
     }
   }
   // 被另一个取值更长的命中整个包住的不算（ditsy floral 里的 floral、lace up 里的 lace、shirt dress 里的 dress）
   return hits.filter((h) => !hits.some((g) => g !== h && g.value !== h.value && g.start <= h.start && g.end >= h.end && g.end - g.start > h.end - h.start));
 }
 
-function resolveAxis(axis, hits) {
+const spanOf = (h) => `${h.start}:${h.end}`;
+
+/** 大类命中（broad）互相收窄：标题另外写明了大类里的某个值，就听写明的；同一标题几处大类命中，取它们共有的候选。 */
+function narrowBroad(allHits) {
+  // ditsy floral print 里的 ditsy floral、hibiscus floral print 里的 hibiscus：写明了是哪一个，这处大类命中就不算了
+  const specific = new Set(allHits.filter((h) => !h.broad && !h.weak).map((h) => h.value));
+  const refined = new Set(allHits.filter((h) => h.broad && specific.has(h.value)).map(spanOf));
+  let hits = refined.size ? allHits.filter((h) => !(h.broad && refined.has(spanOf(h)))) : allHits;
+  // Floral Print ... Floral Dress：两处都说的是同一件，候选取交集（大花卉/小碎花）；交集为空就不收窄
+  const sets = new Map();
+  for (const h of hits) if (h.broad) (sets.get(spanOf(h)) || sets.set(spanOf(h), new Set()).get(spanOf(h))).add(h.value);
+  if (sets.size > 1) {
+    const common = [...sets.values()].reduce((a, b) => new Set([...a].filter((v) => b.has(v))));
+    if (common.size) hits = hits.filter((h) => !h.broad || common.has(h.value));
+  }
+  return hits;
+}
+
+function resolveAxis(axis, allHits) {
+  const hits = narrowBroad(allHits);
   if (!hits.length) return null;
   const strong = hits.filter((h) => !h.weak);
   const pool = strong.length ? strong : hits;
@@ -277,7 +298,12 @@ function resolveAxis(axis, hits) {
   const top = ranked[0];
   const entry = { value: top.value, conf: strong.length ? 0.85 : 0.5, source: 'text', hit: top.text.toLowerCase() };
   if (!strong.length) entry.weak = true;
-  if (byPosition.length > 1 && (axis.multiHit === 'ask' || pool.some((h) => h.broad))) { entry.weak = true; entry.conf = 0.5; entry.candidates = byPosition.map((h) => h.value); }
+  if (byPosition.length > 1 && (axis.multiHit === 'ask' || pool.some((h) => h.broad))) {
+    entry.weak = true; entry.conf = 0.5; entry.candidates = byPosition.map((h) => h.value);
+    // 说明跟着最窄的那处大类命中走（Floral Print 和 Floral 都有时，用“写明是印花”那句）
+    const note = pool.filter((h) => h.broad && h.note).sort((a, b) => a.size - b.size)[0]?.note;
+    if (note) entry.note = note;
+  }
   return entry;
 }
 

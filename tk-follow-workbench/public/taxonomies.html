@@ -65,7 +65,7 @@ const CLAUDE_PROMPT = (name) => `请按下面的格式，为「${name || '（品
    - core: true 标出最重要的 5–8 个轴；multi_hit：同一个标题里常出现几个值、要模型看图挑的用 ask，否则 first；
    - hint：看图时看哪里（一句话）；
    - values：每个取值写 name（中文）、en（英文说法）、hint（容易混的值写一句图上长什么样）、keywords（TikTok 标题里卖家会写的英文词组，尽量写全：同义词、连字符写法、常见拼法）、weak（含糊、不一定对的词）、priority（同一标题命中多个值时谁优先，数字大的优先）；
-   - 标题只说到大类、要模型在几个值里选的（比如 floral 不分大花小花），写进轴的 broad：[{ "keywords": [...], "values": [...] }]；
+   - 标题只说到大类、要模型在几个值里选的，写进轴的 broad：[{ "keywords": [...], "values": [...], "note": "给模型的一句说明" }]。一个词有几种意思时把可能的值都列进 values，note 说清楚图上怎么分（比如 floral：写明 floral print 的只在大花/小花里选；只说 floral 的也可能是同色立体花、蕾丝花，要把暗纹提花、纯色也列进去）；
    - 会误命中的词组写进轴的 ignore（比如颜色轴里的 "black friday"）。
 3. decorations：这个品类常见的装饰工艺，name 用小写英文、label 中文、keywords 英文。
 4. signature_words（有设计感的工艺词）和 negative_words（不做的款会出现的词）。
@@ -98,7 +98,8 @@ function axisBlock(axis) {
     h('div.vals',
       ...vals.map((v) => h('div.val', h('div', h('b', v.name), v.en ? h('div.small.muted', v.en) : null, v.priority ? h('div.small.muted', `优先级 ${v.priority}`) : null),
         h('div', v.hint ? h('div.small', `图上：${v.hint}`) : null, ...kws(v.keywords), ...kws(v.weak, '.weak'), !(v.keywords || []).length && !(v.weak || []).length ? h('span.small.muted', '没有关键词（只能看图）') : null))),
-      ...(axis.broad || []).map((b) => h('div.val', h('div', h('b', '只说到大类'), h('div.small.muted', `候选 ${b.values.join('/')}`)), h('div', ...kws(b.keywords, '.broad')))),
+      ...(axis.broad || []).map((b) => h('div.val', h('div', h('b', '只说到大类'), h('div.small.muted', `候选 ${b.values.join('/')}`)),
+        h('div', b.note ? h('div.small', `给模型的说明：${b.note}`) : null, ...kws(b.keywords, '.broad')))),
       axis.ignore?.length ? h('div.val', h('div', h('b', '忽略'), h('div.small.muted', '这些词组不算')), h('div', ...kws(axis.ignore))) : null));
 }
 

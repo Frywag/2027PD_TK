@@ -27,7 +27,7 @@ test('打标 v3：标题定下的轴不问；只说到大类的给候选；含�
   assert.equal(text.axes.collar.value, 'V领');
   assert.equal(text.axes.sleeve_shape.value, '蓬起袖');
   assert.equal(text.axes.dress_shape.value, '收腰扩摆');
-  assert.deepEqual(text.axes.motif.candidates, ['大花卉', '小碎花'], 'floral 不分大花小花：两个都是候选');
+  assert.deepEqual(text.axes.motif.candidates, ['大花卉', '小碎花', '暗纹提花', '纯色'], '只说 floral 没说印花：印花、同色立体花/蕾丝花、纯色点缀都有可能');
   assert.equal(text.axes.texture.weak, true, '单独一个 lace 可能只是花边：弱命中');
   assert.equal(text.axes.sleeve_length.weak, true, 'puff sleeve 多半是短袖，但不一定');
   const fields = planFields(text);
@@ -37,9 +37,9 @@ test('打标 v3：标题定下的轴不问；只说到大类的给候选；含�
   assert.equal(planFields(text, { all: true }).filter((k) => KEYS[k]).length, 18);
   const user = visionUserText({ title: 'x', text, fields });
   assert.match(user, /标题已确定（不用输出）：[^\n]*裙长=大腿中（mini）/);
-  assert.match(user, /候选：m 只在 大花卉\/小碎花 里选/);
+  assert.match(user, /候选：m 只在 大花卉\/小碎花\/暗纹提花\/纯色 里选（标题只说 floral/);
   assert.match(user, new RegExp(`要输出的键：${fields.join(',')}`));
-  assert.deepEqual(visionSchema(fields, { text }).properties.m.enum, ['大花卉', '小碎花'], '候选写进 json_schema，模型只能在里面选');
+  assert.deepEqual(visionSchema(fields, { text }).properties.m.enum, ['大花卉', '小碎花', '暗纹提花', '纯色'], '候选写进 json_schema，模型只能在里面选');
   assert.ok(visionSchema(fields).properties.m.enum.length > 10);
   assert.ok(visionSystemPrompt().includes('n 领口：V领/圆领'));
   assert.match(visionSystemPrompt(), /标题是卖家写的卖点/);
@@ -62,10 +62,10 @@ test('打标 v3：标题定下的轴不问；只说到大类的给候选；含�
   assert.equal(merged.extra.season, '秋冬');
   assert.deepEqual(merged.review, []);
   assert.equal(needsVision(merged), false);
-  // 候选外的答案：标题说 floral，模型说纯色 → 仍按标题的候选，记待复核
-  const off = mergeTags(text, parseVisionTags({ m: '纯色', u: [] }));
+  // 候选外的答案：标题说 floral，模型说条纹 → 仍按标题的候选，记待复核
+  const off = mergeTags(text, parseVisionTags({ m: '条纹', u: [] }));
   assert.equal(off.axes.motif.value, '大花卉');
-  assert.equal(off.axes.motif.alt, '纯色');
+  assert.equal(off.axes.motif.alt, '条纹');
   assert.deepEqual(off.review, ['motif']);
   // 人工改过的不动
   const manual = mergeTags(text, v, { axes: { motif: { value: '条纹', source: 'manual' } } });
@@ -93,6 +93,7 @@ test('连衣裙库的关键词：推导、忽略词、包含关系、描述只�
   assert.equal(val('Ditsy Floral Print Dress').motif, '小碎花');
   assert.equal(tagFromText('Ditsy Floral Print Dress').all.motif.candidates, undefined, 'ditsy floral 已经说清楚了');
   assert.equal(val('Solid/Print Swing Dress, Check Size Chart').motif, undefined, '“Solid/Print” 是有两种款，不算纯色');
+  assert.equal(val('Hibiscus Floral Leaf Print Maxi Dress').motif, '大花卉', '写明了 hibiscus：不再给候选');
   assert.equal(val('Women Mini Floral Maxi Dress').length, '及踝', 'mini floral 是小碎花，不是短裙');
   assert.equal(val('Long Sleeve Dress').length, undefined, 'long sleeve 不是长裙');
   assert.equal(val('Long Summer Dress').length, '及踝');
@@ -122,9 +123,9 @@ test('复核：模型拿不准的核心轴 ≥2 个才复核；复核结果覆�
   assert.equal(after.rechecked, true);
   assert.deepEqual(recheckPlan(after), [], '复核过的不再复核');
   // 候选外的答案进待复核，复核时同样只在候选里选
-  const off = mergeTags(text, parseVisionTags({ m: '纯色', u: [] }));
+  const off = mergeTags(text, parseVisionTags({ m: '条纹', u: [] }));
   assert.equal(recheckPlan(off)[0].key, 'm');
-  assert.match(recheckPlan(off)[0].note, /标题说 大花卉，图上看着像 纯色/);
+  assert.match(recheckPlan(off)[0].note, /标题说 大花卉，图上看着像 条纹/);
 });
 
 test('json_schema：只含要输出的键，取值限定在词表', () => {
@@ -354,4 +355,35 @@ test('整条打标：LM Studio 原生接口 + 图片放进请求 + 复核 + 按�
   assert.equal(status.llm.reasoning, 'off');
   assert.ok(status.llm.tokensPerSecond > 0);
   assert.ok(!JSON.stringify(status).includes('lm-token'), '主机状态里不出现 Key');
+});
+
+test('floral 有好几种意思：写明印花只在大小花里选；只说 floral 也可能是立体花、蕾丝花、纯色点缀', () => {
+  const cands = (title) => tagFromText(title).all.motif?.candidates;
+  // 06 那种：满身同色立体花的挂脖裙，标题只写 Floral
+  const t06 = "HYZ Women's Summer Wedding Guest Formal Dresses Floral Halter Swing Dress Cute A Line Mini Homecoming Dress";
+  const text = tagFromText(t06);
+  assert.deepEqual(text.all.motif.candidates, ['大花卉', '小碎花', '暗纹提花', '纯色']);
+  assert.match(text.all.motif.note, /立体花/);
+  const fields = planFields(text);
+  assert.match(visionUserText({ title: t06, text, fields }), /m 只在 大花卉\/小碎花\/暗纹提花\/纯色 里选（标题只说 floral，没说是印花：.*立体花.*）/);
+  assert.deepEqual(visionSchema(fields, { text }).properties.m.enum, ['大花卉', '小碎花', '暗纹提花', '纯色']);
+  // 模型看图说暗纹提花，在候选里：听模型
+  assert.equal(mergeTags(text, parseVisionTags({ m: '暗纹提花', d: ['3d-flower'], u: [] })).axes.motif.value, '暗纹提花');
+  // 写明是印花：只在大小花里选，说明换成“写明是印花”那句
+  for (const t of ['Women Floral Print V Neck Dress', 'Printed Floral Midi Dress', 'Floral-Print Mini Dress', 'Floral Graphic Print Vneck Dress', 'Boho Garden Floral Print Maxi Dress']) {
+    assert.deepEqual(cands(t), ['大花卉', '小碎花'], t);
+    assert.match(tagFromText(t).all.motif.note, /写明是印花/, t);
+  }
+  // 同一标题既有 Floral Print 又有单独的 Floral：取两处共有的候选
+  const both = tagFromText('Women Floral Print Backless Dress, Boho Floral Summer Dress');
+  assert.deepEqual(both.all.motif.candidates, ['大花卉', '小碎花']);
+  assert.match(both.all.motif.note, /写明是印花/);
+  // 两处大类没有共同候选时不收窄
+  assert.deepEqual(cands('Floral Print Dress with Polka Dot'), ['大花卉', '小碎花', '波点']);
+  // 立体花、缝上去的花饰：进装饰工艺，不当印花
+  const d3 = tagFromText('Striped Halter Dress, Floral Embellished Long Dress');
+  assert.equal(d3.all.motif.value, '条纹');
+  assert.equal(d3.all.motif.candidates, undefined);
+  assert.ok(d3.decorations.includes('3d-flower'));
+  assert.ok(tagFromText('Sequin 3D Flower Satin Dress').decorations.includes('3d-flower'));
 });
