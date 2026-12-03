@@ -66,12 +66,13 @@ const RULES = [
   ['motif', '大花卉', /floral|flower print|botanical|rose print/i],
   ['motif', '条纹', /stripe|striped|pinstripe/i],
   ['motif', '波点', /polka|dot print|dotted/i],
-  ['motif', '格纹', /plaid|gingham|check(?:ed|ered)?\b|tartan/i],
+  // 不认单独的 check：TikTok 标题常带“Check Size Chart”
+  ['motif', '格纹', /plaid|gingham|\bcheck(?:ed|ered)\b|checkerboard|tartan/i],
   ['motif', '动物纹', /leopard|zebra|snake|cheetah|animal print|cow print/i],
   ['motif', '佩斯利', /paisley/i],
   ['motif', '扎染', /tie[- ]?dye/i],
   ['motif', '几何', /geometric|abstract print/i],
-  ['motif', '纯色', /\bsolid\b|plain\b/i],
+  ['motif', '纯色', /\b(?:solid|plain)\b/i],
   ['collar', 'V领', /v[- ]?neck|deep v|wrap dress|surplice/i],
   ['collar', '方领', /square neck/i],
   ['collar', '挂脖', /halter/i],
@@ -94,10 +95,11 @@ const RULES = [
   ['sleeve_shape', '落肩', /drop shoulder/i],
 ];
 
+// 整词匹配（\b 要包住整组，不然 tan 会命中 Elastane、sage 会命中 message）
 const COLOR_WORDS = [
-  ['黑', /\bblack\b/i], ['白', /\bwhite|ivory\b/i], ['米杏', /\bbeige|cream|apricot|nude|oatmeal\b/i], ['棕卡其', /\bbrown|khaki|tan|camel|coffee|chocolate\b/i],
-  ['红', /\bred|burgundy|wine|maroon\b/i], ['粉', /\bpink|blush|rose\b/i], ['橙', /\borange|rust|coral\b/i], ['黄', /\byellow|mustard\b/i],
-  ['绿', /\bgreen|sage|olive|emerald\b/i], ['蓝', /\bblue|navy|denim\b/i], ['紫', /\bpurple|lavender|lilac\b/i], ['灰', /\bgr[ae]y\b/i],
+  ['黑', /\bblack\b/i], ['白', /\b(?:white|ivory)\b/i], ['米杏', /\b(?:beige|cream|apricot|nude|oatmeal)\b/i], ['棕卡其', /\b(?:brown|khaki|tan|camel|coffee|chocolate)\b/i],
+  ['红', /\b(?:red|burgundy|wine|maroon)\b/i], ['粉', /\b(?:pink|blush|rose)\b/i], ['橙', /\b(?:orange|rust|coral)\b/i], ['黄', /\b(?:yellow|mustard)\b/i],
+  ['绿', /\b(?:green|sage|olive|emerald)\b/i], ['蓝', /\b(?:blue|navy|denim)\b/i], ['紫', /\b(?:purple|lavender|lilac)\b/i], ['灰', /\bgr[ae]y\b/i],
 ];
 
 /** 标题/描述关键词打标。返回 { axes: {axis: {value, conf, source}}, signatureWords, negativeWords }。 */
