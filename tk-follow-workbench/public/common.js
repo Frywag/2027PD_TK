@@ -91,19 +91,65 @@
   TK.tierTone = (t) => (/^A/.test(t || '') ? 'green' : /^B/.test(t || '') ? 'blue' : /^C/.test(t || '') ? 'orange' : 'red');
   TK.destTone = (d) => ({ 稳妥款: 'green', 可做款: 'blue', 待供应链审查: 'violet', 保留: 'green', 观察池: 'orange', 淘汰: 'red', 出局: 'red' }[d] || '');
 
-  /** 实时推送：一个页面一个连接，回调按 kind 分发。 */
+  /**
+   * 实时推送，回调按 kind 分发。
+   * 同一个浏览器里的所有工作台标签页只开一条实时连接：浏览器对同一台主机最多同时开 6 条连接，
+   * 以前每个标签页各占一条长连接，开到第 6 个标签页，所有页面的请求都排不上队，页面卡住并提示“连不上 Mac 主机”。
+   * 现在由抢到锁（Web Locks）的那一页负责连，收到的推送用 BroadcastChannel 转给其他标签页；
+   * 这一页关掉或跳走，锁自动放开，下一页接手。不支持的浏览器退回：页面切到后台就断开，回到前台再连。
+   */
   const listeners = new Set();
-  let source = null;
-  TK.live = function live(fn) {
-    listeners.add(fn);
-    if (!source) {
-      source = new EventSource('/api/live');
+  let liveStarted = false;
+  const dispatch = (payload) => { for (const l of listeners) { try { l(payload); } catch (e) { console.error(e); } } };
+  function startLive() {
+    if (liveStarted) return;
+    liveStarted = true;
+    let channel = null;
+    try { channel = new BroadcastChannel('tk-live'); channel.onmessage = (e) => dispatch(e.data); } catch { channel = null; }
+    const connect = () => {
+      const source = new EventSource('/api/live');
       source.onmessage = (event) => {
         let payload = null;
         try { payload = JSON.parse(event.data); } catch { return; }
-        for (const l of listeners) { try { l(payload); } catch (e) { console.error(e); } }
+        dispatch(payload);
+        try { channel?.postMessage(payload); } catch { /* ignore */ }
       };
-    }
+      return source;
+    };
+    // 退回方案：各页自己连，但藏到后台就断开，把连接名额让出来
+    let fallback = false;
+    const ownConnection = () => {
+      if (fallback) return;
+      fallback = true;
+      let source = document.hidden ? null : connect();
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) { source?.close(); source = null; } else if (!source) source = connect();
+      });
+    };
+    if (!channel || !navigator.locks?.request) { ownConnection(); return; }
+    // 负责连的那一页：一直拿着锁，直到页面关掉、跳走或被浏览器冻结；其他页排队等锁
+    let release = null;
+    let waiting = false;
+    const lead = () => {
+      if (waiting || release || fallback) return;
+      waiting = true;
+      navigator.locks.request('tk-live', () => {
+        waiting = false;
+        return new Promise((resolve) => {
+          const source = connect();
+          release = () => { source.close(); release = null; resolve(); };
+        });
+      }).catch(() => { waiting = false; if (!release) ownConnection(); });
+    };
+    lead();
+    document.addEventListener('freeze', () => release?.());
+    document.addEventListener('resume', () => { if (!release) lead(); });
+    window.addEventListener('pagehide', () => release?.());
+    window.addEventListener('pageshow', (e) => { if (e.persisted && !release) lead(); });
+  }
+  TK.live = function live(fn) {
+    listeners.add(fn);
+    startLive();
     return () => listeners.delete(fn);
   };
   /** 合并短时间内的多次刷新。 */
