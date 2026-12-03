@@ -152,9 +152,11 @@ for (const v of variants) {
     const out = outTokensOf(r.json);
     const tps = r.json?.stats?.tokens_per_second;
     const content = textOf(r.json);
-    const row = { name: v.name, kind: v.kind, extra: v.extra || null, suffix: v.suffix || '', body: v.body, seconds: r.seconds, outputTokens: out, reasoningTokens: reasoning, tokensPerSecond: tps || null, content: short(content, 40) };
+    // 有的接口把思考吃掉不返回：输出 token 远多于正文的长度，也算在思考
+    const hidden = !reasoning && out > Math.max(40, content.length * 2.5) ? out - content.length : 0;
+    const row = { name: v.name, kind: v.kind, extra: v.extra || null, suffix: v.suffix || '', body: v.body, seconds: r.seconds, outputTokens: out, reasoningTokens: reasoning || hidden, hiddenReasoning: Boolean(hidden), tokensPerSecond: tps || null, content: short(content, 40) };
     result.steps.thinking.push(row);
-    (reasoning === 0 && content.trim() ? ok : bad)(`${v.name}：${r.seconds.toFixed(1)} 秒，输出 ${out} token${reasoning ? `（其中思考 ${reasoning}）` : '，没有思考'}${tps ? `，${tps.toFixed(1)} token/秒` : ''} → “${short(content, 30)}”`);
+    (!row.reasoningTokens && content.trim() ? ok : bad)(`${v.name}：${r.seconds.toFixed(1)} 秒，输出 ${out} token${reasoning ? `（其中思考 ${reasoning}）` : hidden ? `（正文只有 ${content.length} 字，其余约 ${hidden} token 是没返回的思考）` : '，没有思考'}${tps ? `，${tps.toFixed(1)} token/秒` : ''} → “${short(content, 30)}”`);
   } catch (error) {
     bad(`${v.name}：${error.name === 'TimeoutError' ? '超时' : error.message}`);
   }
@@ -251,6 +253,13 @@ try {
   (r.parsed.keys.length >= fields.length - 6 ? ok : bad)(`${r.seconds.toFixed(1)} 秒，输出 ${r.reply.outputTokens} token，问了 ${fields.length - 3} 个键、拿到 ${r.parsed.keys.length} 个（JSON 方式：${r.reply.jsonMode}）`);
   info(`模型原文：${short(r.reply.text, 200)}`);
   info(`合并结果：${Object.entries(merged.axes).map(([k, v]) => `${k}=${v.value}`).join(' ')}；尺子 ${Object.values(merged.rulers).join('')}；待复核 ${merged.review.join('、') || '无'}`);
+  // 看模型是看图还是抄标题：标题关键词也判断了、又让模型看图判断的轴，各自给了什么
+  const both = Object.keys(r.parsed.axes).filter((a) => text.axes[a]);
+  if (both.length) {
+    const same = both.filter((a) => text.axes[a].value === r.parsed.axes[a].value);
+    info(`标题关键词也判断了的 ${both.length} 个轴：和图判一致 ${same.length} 个（${same.join('、') || '无'}），不一致 ${both.length - same.length} 个（${both.filter((a) => !same.includes(a)).map((a) => `${a} 图判 ${r.parsed.axes[a].value} / 标题 ${text.axes[a].value}`).join('、') || '无'}）`);
+    result.steps.tag.titleAgreement = { axes: both.length, same: same.length };
+  }
 } catch (error) {
   bad(`打标失败：${short(error.message, 240)}`);
   result.steps.tag = { error: short(error.message, 240) };
@@ -292,6 +301,7 @@ if (!inlineOk && !remoteOk) {
   result.advice.push(visionCap ? '看图没通：把第 3 步的报错发回来' : '这个模型不能看图：看图打标改走方舟（VLM_API=openai、VLM_BASE_URL=https://ark.cn-beijing.volces.com/api/v3、VLM_MODEL=方舟里开通的视觉模型），文案仍用本地模型');
 } else if (inlineOk) lines.push('VLM_IMAGE_TRANSPORT=inline');
 else if (remoteOk) { lines.push('LLM_API=openai', 'VLM_IMAGE_TRANSPORT=host'); result.advice.push('base64 图片不通、图床链接能通：看图走图床'); }
+if (inlineOk && result.steps.imageHost?.uploaded && !remoteOk) result.advice.push('这个模型服务只收 base64 图片，不能用图床链接：保持 VLM_IMAGE_TRANSPORT=inline（图床留给以后换云端模型时用）');
 if (!inlineOpenai && chosen.api === 'lmstudio') result.advice.push('OpenAI 接口传 base64 图片不通，保持 LLM_API=lmstudio');
 lines.push(`LLM_CONCURRENCY=${bestLevel}`);
 lines.push('LLM_TIMEOUT_MS=300000');

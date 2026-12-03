@@ -28,7 +28,8 @@ test('打标 v2：文字可信的轴有就不问、短键解析、冲突时按�
   assert.deepEqual(planFields(text, { all: true }).length, 21);
   const user = visionUserText({ title: 'Mini Dress', text, fields });
   assert.match(user, /要输出的键：s,m,/);
-  assert.match(user, /裙长=大腿中（mini）/);
+  assert.match(user, /标题已确定（不用输出）：[^\n]*裙长=大腿中（mini）/);
+  assert.ok(!/V领|大花卉|蓬起袖/.test(user), '要模型看图判断的轴不给文字答案，免得照抄');
   assert.ok(visionSystemPrompt().includes('n 领口：V领/圆领'));
 
   const v = parseVisionTags({ l: '及膝', n: '方领', m: '小碎花', c: '粉', ln: '柔', ss: '秋冬', d: ['lace', 'ruffle'], sp: false, u: ['m'], x: 'ignored', s: '火星裙' });

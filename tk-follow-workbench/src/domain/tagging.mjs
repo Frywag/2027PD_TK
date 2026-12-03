@@ -148,7 +148,7 @@ export function visionSystemPrompt() {
   const lines = Object.entries(KEYS).map(([k, [, axis]]) => `${k} ${labelOf(axis)}：${vocabOf(axis).join('/')}`);
   return `你是服装电商的视觉打标员。每次给你商品图和它的标题、描述，按词表给“要输出的键”选值。
 规则：
-1. 以图为准，只看主体那件衣服；标题和描述用来补看不清的地方（面料、被裁掉的下摆、背面）。
+1. 先看图再判断，只看主体那件衣服；标题和描述只用来补图上看不清的地方（面料、被裁掉的下摆、背面），图和标题不一致时以图为准。
 2. 只能用词表里的原词，不自造词；看不准就选最接近的，并把这个键写进 u。
 3. 只输出一行 JSON，只含要输出的键，不解释、不换行、不加代码块。
 词表（键 名称：取值）：
@@ -161,7 +161,9 @@ u 拿不准的键（数组，通常为空）
 
 /** 每款的用户消息文字：标题、描述、文字已判断的轴、这次要输出的键。 */
 export function visionUserText({ title = '', description = '', text = {}, fields = planFields(text), recheck = null } = {}) {
-  const known = Object.entries(text.axes || {}).filter(([axis, a]) => a?.value && KEY_OF[axis]).map(([axis, a]) => `${labelOf(axis)}=${a.value}${a.hit ? `（${a.hit}）` : ''}`);
+  // 只告诉模型“不用它判断”的轴（文字可信、这次没问的）。要它看图判断的轴不给文字答案，免得它照抄标题——
+  // 两边各判各的，冲突才查得出来（探针用纯色测试图时，模型把标题里的 floral / V neck 原样抄成了 大花卉 / V领）。
+  const known = Object.entries(text.axes || {}).filter(([axis, a]) => a?.value && KEY_OF[axis] && !fields.includes(KEY_OF[axis])).map(([axis, a]) => `${labelOf(axis)}=${a.value}${a.hit ? `（${a.hit}）` : ''}`);
   const parts = [`标题：${String(title).replace(/\s+/g, ' ').slice(0, 200)}`];
   const desc = String(description || '').replace(/\s+/g, ' ').trim();
   if (desc) parts.push(`描述：${desc.slice(0, 300)}`);
@@ -169,7 +171,7 @@ export function visionUserText({ title = '', description = '', text = {}, fields
     parts.push(`复核：上一轮这几个轴有争议，请放大看图后重新判断——${recheck.map((r) => `${r.key} ${labelOf(r.axis)}（${r.note}）`).join('；')}`);
     parts.push(`要输出的键：${recheck.map((r) => r.key).join(',')},u`);
   } else {
-    if (known.length) parts.push(`文字已判断（仅供参考）：${known.join('；')}`);
+    if (known.length) parts.push(`标题已确定（不用输出）：${known.join('；')}`);
     parts.push(`要输出的键：${fields.join(',')}`);
   }
   return parts.join('\n');

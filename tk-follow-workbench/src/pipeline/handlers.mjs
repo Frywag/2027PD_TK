@@ -43,7 +43,8 @@ export function registerHandlers(runner, deps) {
   const ALL_FIELDS = planFields({}, { all: true });
   const transport = () => {
     const t = config.vlm.imageTransport;
-    if (t === 'host' && !imageHost?.configured) return 'inline';
+    // LM Studio 只收 base64 图片（实测 /v1 也回 "'url' field must be a base64 encoded image"）
+    if (t === 'host' && (!imageHost?.configured || llm.visionApi?.() === 'lmstudio' || /^http:\/\//.test(llm.visionBaseUrl?.() || ''))) return 'inline';
     if (t !== 'auto') return t;
     return llm.visionApi?.() === 'lmstudio' ? 'inline' : 'url';
   };
