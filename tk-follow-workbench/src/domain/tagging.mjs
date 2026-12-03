@@ -1,318 +1,263 @@
-// 打标方案 v2：本地大模型输出慢（20–30 token/秒），时间主要花在“模型往外吐字”上，所以按下面的顺序省：
-//  1) 先用标题/描述关键词打一遍（免费、秒出）。品类、裙长、袖长、面料这 4 个轴标题写得准、图上反而难判（面料看不出、下摆常被裁掉），
-//     文字有就直接用，不再问模型；其余轴（颜色、图案、领口、裙型、袖型、风格尺子…）以图为准，一律看图。
-//  2) 看图时一次把图和文字都给模型：图 + 标题 + 描述 + “文字已判断的轴”，只让它输出还没定的键。
-//     输出用短键 + 词表原词的一行 JSON（约 60–120 token，旧版每款约 350 token），不要每轴的把握分，拿不准的键放进 u。
-//  3) 两边都有且不一致：文字可信的轴听文字，其余听图；都记“待复核”。有争议（不一致或拿不准 ≥2 个）的款，
-//     第二轮只就争议的轴用更大的图（必要时加第二张图）再问一次，输出只有几个键。
-//  4) 同一张图按“图片内容”缓存（TikTok 图片链接带签名、每次导出都变，按链接缓存会白跑），换项目、重跑都不重复看图。
-//  5) 品牌商品按品牌轮流看图，每个品牌看到分布稳定就停（自适应抽样），品牌画像要的是分布，不必每款都看。
-//  6) 跑之前估时间（本地模型不花钱，估的是分钟），跑的时候按实测速度更新剩余时间；可以给时间上限，到点停、下次接着跑。
-// 轴和取值沿用 BuddyLove 匹配实跑用的视觉词表（漏斗_逐款留痕、BuddyLove匹配结果.csv），
-// 这样步骤 1 的品牌画像和步骤 2 的商品打标在同一套词表里，步骤 4 可以直接比对。
+// 打标方案 v3：标题优先 + 品类标签库。
+// 采集回来的标题是卖家写的卖点，几乎都和图一致，所以：
+//  1) 先按品类标签库（taxonomies/*.json，见 domain/taxonomy.mjs）从标题里取值：免费、秒出。
+//     标题里明确写了的轴（“强命中”）直接定下来，不再问模型——标题写 Puff Sleeve 就是蓬起袖。
+//  2) 标题没写的轴才让本地视觉模型看图补，一次把图和标题都给它，只让它输出还没定的键（输出越短越快）。
+//     标题只说到大类的（floral 不分大花小花）或同时写了几个矛盾值的（Black/White），只让模型在这几个候选里选。
+//     只在描述里出现、或者关键词本身含糊的（flowy → 收腰扩摆）是“弱命中”：先填上，模型答了听模型。
+//  3) 标题写了、模型也答了而且不一样（只在库里把某轴设成 ask: vision 时会出现）：默认听标题，记进待复核；库里 prefer: vision 的轴听图。
+//  4) 模型自己拿不准的核心轴 ≥2 个时，用更大的图（必要时加第二张图）只就这几个轴再问一次。
+//  5) 同一张图按“图片内容 + 标签库的看图部分”缓存；品牌商品按品牌轮流看图，分布稳定就停（自适应抽样）；跑之前估时间、可以给时间上限。
+// 品类不同用不同的库：项目在新建时选库，品牌商品按标题自动认品类（认不出用默认的连衣裙库）。
+import { defaultTaxonomy, extractFromText } from './taxonomy.mjs';
 
-export const AXES = {
-  garment_type: { label: '品类', values: ['连衣裙', '衬衫裙', '背带裙', '连体裤', '套装', '其他'] },
-  length: { label: '裙长', values: ['露腰', '及臀', '大腿中', '及膝', '小腿中', '及踝'] },
-  dress_shape: { label: '裙型', values: ['收腰扩摆', '直落不扩', '贴身包住'] },
-  texture: { label: '面料质感', values: ['光泽垂坠', '哑光平纹', '针织弹力', '轻薄透视', '镂空花型', '绒感厚实', '硬挺结构', '亮片闪光'] },
-  motif: { label: '图案', values: ['纯色', '大花卉', '小碎花', '暗纹提花', '条纹', '波点', '格纹', '动物纹', '几何', '手绘晕染', '拼接撞色', '扎染', '佩斯利', '字母logo'] },
-  color_family: { label: '主色', values: ['黑', '白', '米杏', '棕卡其', '红', '粉', '橙', '黄', '绿', '蓝', '紫', '灰', '多色', '金属'] },
-  color_saturation: { label: '饱和度', values: ['低饱和', '中饱和', '高饱和'] },
-  color_value: { label: '明度', values: ['浅', '中', '深'] },
-  collar: { label: '领口', values: ['V领', '圆领', '方领', '挂脖', '衬衫领', '心形领', '细吊带', '一字领', '抹胸', '半高领', 'U领', '高领', '翻领', '背心无领', '娃娃领'] },
-  sleeve_length: { label: '袖长', values: ['无袖', '短袖', '五分袖', '七分袖', '长袖'] },
-  sleeve_shape: { label: '袖型', values: ['无', '蓬起袖', '合身', '飞飞袖', '喇叭袖', '落肩'] },
-};
+const DEFAULT = defaultTaxonomy();
+const txOf = (tx) => tx || DEFAULT;
 
-// 风格三把尺子（步骤 3 风格格用），和属性标签
-export const RULERS = {
-  line: { label: '线条', values: ['柔', '直'] },
-  decoration: { label: '装饰', values: ['简', '繁'] },
-  era: { label: '时间感', values: ['经典', '潮流'] },
-};
-export const EXTRA = {
-  fit: { label: '合身度', values: ['宽松', '合身', '贴身'] },
-  skin: { label: '露肤度', values: ['低', '中', '高'] },
-  season: { label: '季节感', values: ['春夏', '秋冬', '四季'] },
-  body: { label: '主图模特身材', values: ['标准', '大码', '孕期'] },
-};
+// 旧接口：默认库（连衣裙）的轴和词表，给还没按项目区分品类的地方用
+export const AXES = DEFAULT.groups.axes;
+export const RULERS = DEFAULT.groups.rulers;
+export const EXTRA = DEFAULT.groups.extra;
+export const KEYS = DEFAULT.keys;
+export const CORE_AXES = DEFAULT.core;
+export const DECORATIONS = DEFAULT.decorations?.values || [];
+export const SIGNATURE_WORDS = DEFAULT.signatureWords.map((w) => w.word);
+export const HARD_NEGATIVE = DEFAULT.negativeWords.map((w) => w.word);
+export const TAG_PROMPT_VERSION = 3;
 
-// 签名工艺词：标题里出现这些词说明款上有可识别的设计点
-export const SIGNATURE_WORDS = ['lace', 'floral', 'flower', 'sequin', 'glitter', 'sparkle', 'puff', 'bow', 'ribbon', 'crochet', 'embroider', 'eyelet', 'ruffle', 'smocked', 'smocking', 'tiered', 'shirred', 'rosette', 'pearl', 'tulle', 'corset', 'bubble', 'balloon', 'fringe', 'tassel', 'patchwork', 'jacquard'];
-// 硬反信号：不是我们要的品类或款
-export const HARD_NEGATIVE = ['athletic', 'tennis', 'golf', 'sport', 'workout', 'hoodie', 'sweatshirt', 'sweater dress', 'cardigan', 'bolero', 'shrug', 'jumpsuit', 'romper', 'two piece', '2 piece', 'two-piece', 'pajama', 'nightgown', 'costume', 'cosplay'];
+const MANUAL_SOURCES = ['manual', 'imported'];
+const SEEN_SOURCES = ['vision', 'both', 'recheck', ...MANUAL_SOURCES];
 
-const RULES = [
-  ['garment_type', '衬衫裙', /\bshirt ?dress\b|button[- ]down dress/i],
-  ['garment_type', '背带裙', /\boverall dress|pinafore|suspender (?:dress|skirt)/i],
-  ['garment_type', '连体裤', /\bjumpsuit|romper|playsuit/i],
-  ['garment_type', '套装', /two[- ]piece|2[- ]piece|\bset\b|co-?ord/i],
-  ['length', '大腿中', /\bmini\b|short dress/i],
-  ['length', '小腿中', /\bmidi\b|tea[- ]length/i],
-  ['length', '及踝', /\bmaxi\b|floor[- ]length|\bgown\b|ankle[- ]length|long dress/i],
-  ['length', '及膝', /knee[- ]length/i],
-  ['dress_shape', '贴身包住', /bodycon|body con|pencil dress|sheath|fitted/i],
-  ['dress_shape', '收腰扩摆', /a[- ]line|fit (?:and|&) flare|skater|swing dress|flowy|babydoll|tiered/i],
-  ['dress_shape', '直落不扩', /\bshift\b|straight dress|column/i],
-  ['texture', '亮片闪光', /sequin|glitter|sparkl|metallic|rhinestone/i],
-  ['texture', '镂空花型', /\blace\b|crochet|eyelet|cut ?work|openwork/i],
-  ['texture', '光泽垂坠', /satin|silk|silky|charmeuse/i],
-  ['texture', '针织弹力', /\bknit|ribbed|sweater|jersey/i],
-  ['texture', '轻薄透视', /chiffon|mesh|sheer|tulle|organza|voile/i],
-  ['texture', '绒感厚实', /velvet|corduroy|fleece|wool/i],
-  ['texture', '哑光平纹', /linen|cotton|poplin|denim|chambray/i],
-  ['motif', '小碎花', /ditsy|ditzy|small floral|tiny floral|calico/i],
-  ['motif', '大花卉', /floral|flower print|botanical|rose print/i],
-  ['motif', '条纹', /stripe|striped|pinstripe/i],
-  ['motif', '波点', /polka|dot print|dotted/i],
-  // 不认单独的 check：TikTok 标题常带“Check Size Chart”
-  ['motif', '格纹', /plaid|gingham|\bcheck(?:ed|ered)\b|checkerboard|tartan/i],
-  ['motif', '动物纹', /leopard|zebra|snake|cheetah|animal print|cow print/i],
-  ['motif', '佩斯利', /paisley/i],
-  ['motif', '扎染', /tie[- ]?dye/i],
-  ['motif', '几何', /geometric|abstract print/i],
-  ['motif', '纯色', /\b(?:solid|plain)\b/i],
-  ['collar', 'V领', /v[- ]?neck|deep v|wrap dress|surplice/i],
-  ['collar', '方领', /square neck/i],
-  ['collar', '挂脖', /halter/i],
-  ['collar', '一字领', /off[- ]the[- ]shoulder|off shoulder|boat neck|bardot/i],
-  ['collar', '心形领', /sweetheart/i],
-  ['collar', '抹胸', /strapless|tube dress|bandeau/i],
-  ['collar', '细吊带', /spaghetti strap|\bcami\b|slip dress|strappy/i],
-  ['collar', '半高领', /mock neck/i],
-  ['collar', '高领', /turtleneck|high neck/i],
-  ['collar', '衬衫领', /collared|shirt collar|button[- ]down/i],
-  ['collar', '圆领', /crew neck|round neck|scoop neck/i],
-  ['sleeve_length', '无袖', /sleeveless|tank dress|strapless|spaghetti strap|halter/i],
-  ['sleeve_length', '长袖', /long[- ]sleeve/i],
-  ['sleeve_length', '短袖', /short[- ]sleeve|cap sleeve/i],
-  ['sleeve_length', '七分袖', /3\/4 sleeve|three[- ]quarter/i],
-  ['sleeve_length', '五分袖', /half sleeve|elbow sleeve/i],
-  ['sleeve_shape', '蓬起袖', /puff(?:ed)? sleeve|balloon sleeve|bubble sleeve|lantern sleeve/i],
-  ['sleeve_shape', '飞飞袖', /flutter sleeve|ruffle sleeve|angel sleeve/i],
-  ['sleeve_shape', '喇叭袖', /bell sleeve|flare sleeve|trumpet sleeve/i],
-  ['sleeve_shape', '落肩', /drop shoulder/i],
-];
+/** 标题/描述关键词打标。返回 { taxonomy, all, axes, rulers, extra, decorations, signatureWords, negativeWords }，每个轴是 { value, conf, source, hit, weak?, candidates? }。 */
+export function tagFromText(title = '', description = '', tx) {
+  return extractFromText(txOf(tx), title, description);
+}
 
-// 整词匹配（\b 要包住整组，不然 tan 会命中 Elastane、sage 会命中 message）
-const COLOR_WORDS = [
-  ['黑', /\bblack\b/i], ['白', /\b(?:white|ivory)\b/i], ['米杏', /\b(?:beige|cream|apricot|nude|oatmeal)\b/i], ['棕卡其', /\b(?:brown|khaki|tan|camel|coffee|chocolate)\b/i],
-  ['红', /\b(?:red|burgundy|wine|maroon)\b/i], ['粉', /\b(?:pink|blush|rose)\b/i], ['橙', /\b(?:orange|rust|coral)\b/i], ['黄', /\b(?:yellow|mustard)\b/i],
-  ['绿', /\b(?:green|sage|olive|emerald)\b/i], ['蓝', /\b(?:blue|navy|denim)\b/i], ['紫', /\b(?:purple|lavender|lilac)\b/i], ['灰', /\bgr[ae]y\b/i],
-];
+const textEntry = (text, id) => text?.all?.[id] || text?.axes?.[id] || text?.rulers?.[id] || text?.extra?.[id] || null;
+/** 标题已经定下来的（强命中、默认值、推导出来的强值）。 */
+export const textSettled = (entry) => Boolean(entry?.value) && !entry.weak;
 
-/** 标题/描述关键词打标。返回 { axes: {axis: {value, conf, source}}, signatureWords, negativeWords }。 */
-export function tagFromText(title = '', description = '') {
-  const text = `${title} ${description}`;
-  const axes = {};
-  for (const [axis, value, pattern] of RULES) {
-    if (axes[axis]) continue;
-    const hit = text.match(pattern);
-    if (hit) axes[axis] = { value, conf: 0.6, source: 'text', hit: hit[0].trim().toLowerCase() };
+/**
+ * 这一款要让模型输出哪些短键。
+ * ask=text 的轴从不问；ask=vision 的轴每次都问；ask=both 的轴标题没定下来才问。all=true 时 text 以外的轴全问（核对看图能力用）。
+ * d（装饰工艺）/ sp（3 秒卖点）/ u（拿不准）总是要。
+ */
+export function planFields(text = {}, { all = false, tx } = {}) {
+  const t = txOf(tx);
+  const keys = t.axisList.filter((id) => {
+    const ax = t.axes[id];
+    if (ax.ask === 'text') return false;
+    if (all || ax.ask === 'vision') return true;
+    return !textSettled(textEntry(text, id));
+  }).map((id) => t.keyOf[id]);
+  return [...keys, ...(t.decorations ? ['d'] : []), 'sp', 'u'];
+}
+
+/** 系统提示词：同一个库每款都一样，放在最前面，本地模型可以复用这段的计算缓存。 */
+export function visionSystemPrompt(tx) {
+  const t = txOf(tx);
+  const visual = t.axisList.filter((id) => t.axes[id].ask !== 'text');
+  const lines = visual.map((id) => {
+    const a = t.axes[id];
+    const values = a.valueDefs.map((v) => (v.hint && v.hint.length <= 40 && a.valueDefs.length <= 8 ? `${v.name}=${v.hint}` : v.name)).join(a.valueDefs.some((v) => v.hint) && a.valueDefs.length <= 8 ? '；' : '/');
+    return `${a.key} ${a.label}：${values}${a.hint ? `｜${a.hint}` : ''}`;
+  });
+  let example = t.raw.model_example;
+  if (!example || typeof example !== 'object') {
+    example = {};
+    for (const id of (t.core.length ? t.core : visual).filter((x) => t.axes[x].ask !== 'text').slice(0, 4)) example[t.keyOf[id]] = t.axes[id].values[0];
+    if (t.decorations) example.d = t.decorations.values.slice(0, 1);
+    Object.assign(example, { sp: true, u: [] });
   }
-  if (axes.sleeve_length?.value === '无袖' && !axes.sleeve_shape) axes.sleeve_shape = { value: '无', conf: 0.6, source: 'text' };
-  if (!axes.garment_type && /\bdress\b|连衣裙/i.test(text)) axes.garment_type = { value: '连衣裙', conf: 0.5, source: 'text' };
-  for (const [value, pattern] of COLOR_WORDS) { const hit = String(title).match(pattern); if (hit) { axes.color_family = { value, conf: 0.4, source: 'text', hit: hit[0].toLowerCase() }; break; } }
-  const lower = text.toLowerCase();
-  const signatureWords = SIGNATURE_WORDS.filter((w) => lower.includes(w));
-  const negativeWords = HARD_NEGATIVE.filter((w) => lower.includes(w));
-  return { axes, signatureWords, negativeWords };
-}
-
-// ---------- v2：短键、只问没定的键 ----------
-export const DECORATIONS = ['lace', 'embroidery', 'ruffle', 'bow', 'smocking', 'tiered', 'fringe', 'sequin', 'cutout', 'buttons', 'belt', 'pleats', 'ruching', 'puff'];
-/** 短键 → [组, 轴]。组：axes / rulers / extra。 */
-export const KEYS = {
-  g: ['axes', 'garment_type'], l: ['axes', 'length'], s: ['axes', 'dress_shape'], t: ['axes', 'texture'], m: ['axes', 'motif'],
-  c: ['axes', 'color_family'], cs: ['axes', 'color_saturation'], cv: ['axes', 'color_value'], n: ['axes', 'collar'],
-  sl: ['axes', 'sleeve_length'], sh: ['axes', 'sleeve_shape'],
-  ln: ['rulers', 'line'], dc: ['rulers', 'decoration'], er: ['rulers', 'era'],
-  fit: ['extra', 'fit'], skin: ['extra', 'skin'], ss: ['extra', 'season'], bd: ['extra', 'body'],
-};
-const KEY_OF = Object.fromEntries(Object.entries(KEYS).map(([k, [, axis]]) => [axis, k]));
-const vocabOf = (axis) => (AXES[axis] || RULERS[axis] || EXTRA[axis])?.values || [];
-const labelOf = (axis) => (AXES[axis] || RULERS[axis] || EXTRA[axis])?.label || axis;
-/** 标题写得准、图上难判的轴：文字有就不问模型；两边冲突时听文字。 */
-export const TEXT_TRUSTED = ['garment_type', 'length', 'texture', 'sleeve_length'];
-/** 复核和收敛判断看的核心轴。 */
-export const CORE_AXES = ['length', 'dress_shape', 'texture', 'motif', 'color_family', 'collar', 'sleeve_length', 'sleeve_shape'];
-export const TAG_PROMPT_VERSION = 2;
-
-/** 这一款要让模型输出哪些短键：文字可信且已判断的轴不问，其余都问；d / sp / u 总是要。 */
-export function planFields(text = {}, { all = false } = {}) {
-  const keys = Object.entries(KEYS).filter(([, [group, axis]]) => all || !(group === 'axes' && TEXT_TRUSTED.includes(axis) && text.axes?.[axis]?.value)).map(([k]) => k);
-  return [...keys, 'd', 'sp', 'u'];
-}
-
-/** 系统提示词：每款都一样，放在最前面，本地模型可以复用这段的计算缓存。 */
-export function visionSystemPrompt() {
-  const lines = Object.entries(KEYS).map(([k, [, axis]]) => `${k} ${labelOf(axis)}：${vocabOf(axis).join('/')}`);
-  return `你是服装电商的视觉打标员。每次给你商品图和它的标题、描述，按词表给“要输出的键”选值。
+  return `你是服装电商的视觉打标员，这一批商品是「${t.name}」。每次给你商品图和它的标题，你只给“要输出的键”选值。
 规则：
-1. 先看图再判断，只看主体那件衣服；标题和描述只用来补图上看不清的地方（面料、被裁掉的下摆、背面），图和标题不一致时以图为准。
-2. 只能用词表里的原词，不自造词；看不准就选最接近的，并把这个键写进 u。
-3. 只输出一行 JSON，只含要输出的键，不解释、不换行、不加代码块。
-词表（键 名称：取值）：
+1. 标题是卖家写的卖点，一般是准的。标题已经写明的属性已经替你填好了（列在“标题已确定”里），不用判断、不要输出。
+2. 要输出的键都看图判断。${t.modelNote || '只看主体那件商品，不看背景和配饰。'}
+3. 给了“候选”的键，只在候选里选一个。
+4. 只能用词表里的原词，不自造词；看不准就选最接近的，并把这个键写进 u。
+5. 只输出一行 JSON，只含要输出的键，不解释、不换行、不加代码块。
+词表（键 名称：取值｜看哪里）：
 ${lines.join('\n')}
-d 装饰工艺（数组，可空）：${DECORATIONS.join('/')}
-sp 3 秒内能否看出卖点：true/false
+${t.decorations ? `d ${t.decorations.label}（数组，可空，最多 ${t.decorations.max} 个）：${t.decorations.values.map((v) => `${v} ${t.decorations.labels[v]}`).join('/')}\n` : ''}sp 3 秒内能否看出卖点：true/false
 u 拿不准的键（数组，通常为空）
-示例：{"s":"收腰扩摆","m":"小碎花","c":"粉","n":"V领","d":["ruffle"],"sp":true,"u":[]}`;
+示例：${JSON.stringify(example)}`;
 }
 
-/** 每款的用户消息文字：标题、描述、文字已判断的轴、这次要输出的键。 */
-export function visionUserText({ title = '', description = '', text = {}, fields = planFields(text), recheck = null } = {}) {
-  // 只告诉模型“不用它判断”的轴（文字可信、这次没问的）。要它看图判断的轴不给文字答案，免得它照抄标题——
-  // 两边各判各的，冲突才查得出来（探针用纯色测试图时，模型把标题里的 floral / V neck 原样抄成了 大花卉 / V领）。
-  const known = Object.entries(text.axes || {}).filter(([axis, a]) => a?.value && KEY_OF[axis] && !fields.includes(KEY_OF[axis])).map(([axis, a]) => `${labelOf(axis)}=${a.value}${a.hit ? `（${a.hit}）` : ''}`);
-  const parts = [`标题：${String(title).replace(/\s+/g, ' ').slice(0, 200)}`];
+/** 候选：标题只说到大类或写了几个矛盾值时，模型只在这几个里选。 */
+function candidatesFor(text, id, tx) {
+  const e = textEntry(text, id);
+  const list = (e?.candidates || []).filter((v) => tx.axes[id].values.includes(v));
+  return list.length >= 2 ? list : null;
+}
+
+/** 每款的用户消息文字：标题、描述、标题已确定的轴、要输出的键（带候选）。 */
+export function visionUserText({ title = '', description = '', text = {}, fields, recheck = null, tx } = {}) {
+  const t = txOf(tx);
+  const asked = fields || planFields(text, { tx: t });
+  const parts = [`标题：${String(title).replace(/\s+/g, ' ').slice(0, 220)}`];
   const desc = String(description || '').replace(/\s+/g, ' ').trim();
   if (desc) parts.push(`描述：${desc.slice(0, 300)}`);
   if (recheck) {
-    parts.push(`复核：上一轮这几个轴有争议，请放大看图后重新判断——${recheck.map((r) => `${r.key} ${labelOf(r.axis)}（${r.note}）`).join('；')}`);
+    parts.push(`复核：上一轮这几个轴拿不准或有争议，请放大看图后重新判断——${recheck.map((r) => `${r.key} ${t.axes[r.axis]?.label || r.axis}（${r.note}）`).join('；')}`);
     parts.push(`要输出的键：${recheck.map((r) => r.key).join(',')},u`);
-  } else {
-    if (known.length) parts.push(`标题已确定（不用输出）：${known.join('；')}`);
-    parts.push(`要输出的键：${fields.join(',')}`);
+    return parts.join('\n');
   }
+  const settled = t.axisList
+    .filter((id) => t.axes[id].ask !== 'text' && !asked.includes(t.keyOf[id]))
+    .map((id) => [id, textEntry(text, id)]).filter(([, e]) => textSettled(e) && e.source !== 'default')
+    .map(([id, e]) => `${t.axes[id].label}=${e.value}${e.hit ? `（${e.hit}）` : ''}`);
+  if (settled.length) parts.push(`标题已确定（不用输出）：${settled.join('；')}`);
+  const hints = asked.filter((k) => t.keys[k]).map((k) => [k, candidatesFor(text, t.keys[k][1], t)]).filter(([, c]) => c).map(([k, c]) => `${k} 只在 ${c.join('/')} 里选`);
+  if (hints.length) parts.push(`候选：${hints.join('；')}`);
+  parts.push(`要输出的键：${asked.join(',')}`);
   return parts.join('\n');
 }
 
-/** 给支持 json_schema 的接口用：取值限定在词表里（LM Studio 用语法约束采样，输出一定合法）。 */
-export function visionSchema(fields = planFields()) {
+/** 给支持 json_schema 的接口用：取值限定在词表（或候选）里（LM Studio 用语法约束采样，输出一定合法）。 */
+export function visionSchema(fields, { tx, text = null } = {}) {
+  const t = txOf(tx);
   const properties = {};
-  for (const k of fields) {
-    if (KEYS[k]) properties[k] = { type: 'string', enum: vocabOf(KEYS[k][1]) };
-    else if (k === 'd') properties.d = { type: 'array', items: { type: 'string', enum: DECORATIONS }, maxItems: 6 };
+  for (const k of fields || planFields({}, { tx: t })) {
+    if (t.keys[k]) properties[k] = { type: 'string', enum: (text && candidatesFor(text, t.keys[k][1], t)) || t.axes[t.keys[k][1]].values };
+    else if (k === 'd' && t.decorations) properties.d = { type: 'array', items: { type: 'string', enum: t.decorations.values }, maxItems: t.decorations.max };
     else if (k === 'sp') properties.sp = { type: 'boolean' };
-    else if (k === 'u') properties.u = { type: 'array', items: { type: 'string', enum: Object.keys(KEYS) }, maxItems: 8 };
+    else if (k === 'u') properties.u = { type: 'array', items: { type: 'string', enum: Object.keys(t.keys) }, maxItems: 8 };
   }
   return { type: 'object', properties, required: Object.keys(properties), additionalProperties: false };
 }
 
-/** 旧版提示词（长 JSON，带每轴把握分）。云端模型想要更细的输出时还能用。 */
-export function visionPrompt({ title = '', extraAxes = true } = {}) {
-  const enumText = Object.entries(AXES).map(([k, a]) => `- ${k}（${a.label}）：${a.values.join(' / ')}`).join('\n');
-  const rulers = Object.entries({ ...RULERS, ...(extraAxes ? EXTRA : {}) }).map(([k, a]) => `- ${k}（${a.label}）：${a.values.join(' / ')}`).join('\n');
-  return `你是服装视觉打标员。看商品主图（只看主体那件衣服），按下面的词表给每个轴选一个值，不要自造词。
-商品标题（只作参考，以图为准）：${String(title).slice(0, 200)}
-
-视觉轴：
-${enumText}
-
-风格尺子与属性：
-${rulers}
-
-另外：
-- decorations：主体上能看见的装饰工艺，英文小写，从 ${DECORATIONS.join(', ')} 里选（可多个，没有就空数组）
-- selling_point_3s：3 秒内能不能看出这件衣服的卖点（true/false）
-- conf：每个视觉轴的把握 0–1
-
-只返回 JSON：
-{"axes":{"length":{"value":"大腿中","conf":0.9}, ...},"rulers":{"line":"柔","decoration":"繁","era":"经典"},"fit":"合身","skin":"中","season":"春夏","body":"标准","decorations":["lace"],"selling_point_3s":true}`;
-}
-
 function normalizeValue(axis, value) {
-  const vocab = (AXES[axis] || RULERS[axis] || EXTRA[axis])?.values || [];
   const v = String(value ?? '').trim();
-  if (vocab.includes(v)) return v;
-  if (axis === 'sleeve_shape' && (!v || /无|none/i.test(v))) return '无';
+  if (!axis || !v) return '';
+  if (axis.values.includes(v)) return v;
+  const lower = v.toLowerCase();
+  const byEn = axis.valueDefs.find((d) => d.name.toLowerCase() === lower || (d.en && d.en.toLowerCase() === lower));
+  if (byEn) return byEn.name;
+  if (axis.values.includes('无') && /^(none|no|无|没有)$/i.test(v)) return '无';
   return '';
 }
 
 /**
- * 解析视觉模型返回，丢掉词表外的值。认两种格式：v2 短键（{"s":"收腰扩摆",…,"u":["n"]}）和旧版长格式（{"axes":{…},"rulers":{…}}）。
- * 返回 { axes, rulers, extra, decorations, sellingPoint3s, unsure, keys }，keys 是模型实际给了值的短键。
+ * 解析视觉模型返回，丢掉词表外的值。认 v2/v3 短键（{"s":"收腰扩摆",…,"u":["n"]}）和旧版长格式（{"axes":{…},"rulers":{…}}）。
+ * fields 给了就只认这几个键。返回 { all, axes, rulers, extra, decorations, sellingPoint3s, unsure, keys }，keys 是模型实际给了值的短键。
  */
-export function parseVisionTags(json) {
-  const out = { axes: {}, rulers: {}, extra: {}, decorations: [], sellingPoint3s: null, unsure: [], keys: [] };
+export function parseVisionTags(json, tx, fields = null) {
+  const t = txOf(tx);
+  const out = { all: {}, axes: {}, rulers: {}, extra: {}, decorations: [], sellingPoint3s: null, unsure: [], keys: [] };
   if (!json || typeof json !== 'object') return out;
+  // 只认这次问了的键：没问的轴（标题已经定下来的）模型就算多答了也不要
+  const asked = fields ? new Set(fields) : null;
   const unsureKeys = new Set((Array.isArray(json.u) ? json.u : []).map((k) => String(k).trim()));
-  for (const [k, [group, axis]] of Object.entries(KEYS)) {
-    if (!(k in json)) continue;
-    const value = normalizeValue(axis, json[k]);
-    if (!value) continue;
-    const unsure = unsureKeys.has(k) || unsureKeys.has(axis);
-    if (group === 'axes') out.axes[axis] = { value, conf: unsure ? 0.45 : 0.8, source: 'vision' };
-    else out[group][axis] = value;
-    if (unsure) out.unsure.push(axis);
-    out.keys.push(k);
-  }
+  const put = (id, raw, conf) => {
+    const ax = t.axes[id];
+    if (asked && !asked.has(ax.key)) return;
+    const value = normalizeValue(ax, raw);
+    if (!value || out.all[id]) return;
+    const unsure = unsureKeys.has(ax.key) || unsureKeys.has(id);
+    out.all[id] = { value, conf: unsure ? 0.45 : conf, source: 'vision' };
+    if (ax.group === 'axes') out.axes[id] = out.all[id]; else out[ax.group][id] = value;
+    if (unsure) out.unsure.push(id);
+    out.keys.push(ax.key);
+  };
+  for (const [k, [, id]] of Object.entries(t.keys)) if (k in json) put(id, json[k], 0.8);
   // 旧版长格式
-  for (const axis of Object.keys(AXES)) {
-    const raw = json.axes?.[axis];
-    if (raw == null || out.axes[axis]) continue;
-    const value = normalizeValue(axis, typeof raw === 'object' ? raw?.value : raw);
-    if (value) { out.axes[axis] = { value, conf: Math.max(0, Math.min(1, Number(raw?.conf ?? 0.7) || 0.7)), source: 'vision' }; out.keys.push(KEY_OF[axis]); }
+  for (const id of t.axisList) {
+    const raw = json.axes?.[id] ?? json.rulers?.[id] ?? (t.axes[id].group === 'extra' ? json[id] : undefined);
+    if (raw == null) continue;
+    put(id, typeof raw === 'object' ? raw?.value : raw, Math.max(0, Math.min(1, Number(raw?.conf ?? 0.7) || 0.7)));
   }
-  for (const k of Object.keys(RULERS)) { const v = normalizeValue(k, json.rulers?.[k]); if (v && !out.rulers[k]) { out.rulers[k] = v; out.keys.push(KEY_OF[k]); } }
-  for (const k of Object.keys(EXTRA)) { const v = normalizeValue(k, json[k]); if (v && !out.extra[k]) { out.extra[k] = v; out.keys.push(KEY_OF[k]); } }
   const decorations = Array.isArray(json.d) ? json.d : (Array.isArray(json.decorations) ? json.decorations : []);
-  out.decorations = [...new Set(decorations.map((d) => String(d).toLowerCase().trim()).filter(Boolean))].slice(0, 10);
+  const allowed = t.decorations ? new Set(t.decorations.values) : null;
+  out.decorations = [...new Set(decorations.map((d) => String(d).toLowerCase().trim()).filter((d) => d && (!allowed || allowed.has(d))))].slice(0, 10);
   const sp = typeof json.sp === 'boolean' ? json.sp : json.selling_point_3s;
   out.sellingPoint3s = typeof sp === 'boolean' ? sp : null;
   return out;
 }
 
+const plain = (entry) => (entry && typeof entry === 'object' ? entry.value : entry) || '';
+
 /**
- * 合并关键词结果和看图结果。两边一致 → 高把握；不一致 → 文字可信的轴（或模型自己说拿不准的轴）听文字，其余听图，都记进 review。
- * recheck 是复核轮的结果：只覆盖它给了值的轴，并把这些轴从 review 里拿掉。
- * 返回存进数据库的 tags 对象。
+ * 合并标题结果和看图结果（标题优先）。
+ *  - 标题定下来的轴：用标题；模型也答了且不一样，默认仍听标题（库里 prefer: vision 的轴听图），记进 review。
+ *  - 标题只给了弱值/候选：模型答了就听模型（候选轴只认候选里的答案），没答就先用标题的弱值。
+ *  - 人工改过的（manual）和导入的看图结果（imported）不动。
+ * recheck 是复核轮的结果：只覆盖它给了值的轴，并把这些轴从 review 里拿掉。返回存进数据库的 tags 对象。
  */
-export function mergeTags(text, vision = null, previous = {}, recheck = null) {
-  const axes = { ...(previous.axes || {}) };
+export function mergeTags(text, vision = null, previous = {}, recheck = null, tx) {
+  const t = txOf(tx);
+  const out = { axes: { ...(previous.axes || {}) }, rulers: { ...(previous.rulers || {}) }, extra: { ...(previous.extra || {}) } };
   let review = vision ? [] : [...(previous.review || [])];
-  for (const axis of Object.keys(AXES)) {
-    const t = text?.axes?.[axis];
-    const v = vision?.axes?.[axis];
-    if (v && t) {
-      if (v.value === t.value) axes[axis] = { value: v.value, conf: 0.95, source: 'both' };
-      else {
-        const textWins = TEXT_TRUSTED.includes(axis) || (vision.unsure || []).includes(axis);
-        axes[axis] = textWins ? { ...t, alt: v.value } : { ...v, alt: t.value };
-        review.push(axis);
-      }
-    } else if (v) axes[axis] = v;
-    else if (t && !['vision', 'both', 'manual', 'recheck'].includes(axes[axis]?.source)) axes[axis] = t;
+  for (const id of t.axisList) {
+    const ax = t.axes[id];
+    const te = textEntry(text, id);
+    const ve = vision?.all?.[id] || vision?.axes?.[id] || (vision?.[ax.group]?.[id] ? { value: vision[ax.group][id], conf: 0.8, source: 'vision' } : null);
+    const prev = ax.group === 'axes' ? out.axes[id] : (out[ax.group][id] ? { value: out[ax.group][id], source: 'vision' } : null);
+    if (MANUAL_SOURCES.includes(prev?.source)) continue;
+    let next = null;
+    if (te?.source === 'default') next = ve || (SEEN_SOURCES.includes(prev?.source) ? prev : te);
+    else if (textSettled(te)) {
+      if (ve && ve.value === te.value) next = { value: te.value, conf: 0.95, source: 'both', ...(te.hit ? { hit: te.hit } : {}) };
+      else if (!ve) next = prev?.value === te.value && SEEN_SOURCES.includes(prev.source) ? prev : { ...te, ...(prev?.value && prev.value !== te.value && SEEN_SOURCES.includes(prev.source) ? { alt: prev.value } : {}) };
+      else if (ax.prefer === 'vision') { next = { ...ve, alt: te.value }; review.push(id); }
+      else { next = { ...te, alt: ve.value }; review.push(id); }
+    } else if (ve) {
+      const cands = te?.candidates || null;
+      if (cands && !cands.includes(ve.value)) { next = { ...te, alt: ve.value }; review.push(id); }
+      else next = te?.value === ve.value ? { value: ve.value, conf: 0.9, source: 'both' } : ve;
+    } else if (te) next = SEEN_SOURCES.includes(prev?.source) ? prev : te;
+    else next = prev;
+    if (!next?.value) continue;
+    if (ax.group === 'axes') out.axes[id] = next; else out[ax.group][id] = next.value;
   }
   if (recheck) {
-    for (const [axis, r] of Object.entries(recheck.axes || {})) {
-      const before = axes[axis];
-      axes[axis] = { value: r.value, conf: (recheck.unsure || []).includes(axis) ? 0.6 : 0.9, source: 'recheck', ...(before && before.value !== r.value ? { alt: before.value } : {}) };
-      if (!(recheck.unsure || []).includes(axis)) review = review.filter((a) => a !== axis);
+    for (const [id, r] of Object.entries(recheck.all || recheck.axes || {})) {
+      const ax = t.axes[id];
+      if (!ax) continue;
+      const unsure = (recheck.unsure || []).includes(id);
+      const before = ax.group === 'axes' ? out.axes[id] : null;
+      const value = plain(r);
+      // 标题给了候选的轴，复核答案也只认候选里的（接口不支持 json_schema 时模型可能答到候选外）
+      const cands = textEntry(text, id)?.candidates;
+      if (cands && !cands.includes(value)) continue;
+      if (ax.group === 'axes') out.axes[id] = { value, conf: unsure ? 0.6 : 0.9, source: 'recheck', ...(before && before.value !== value ? { alt: before.value } : {}) };
+      else out[ax.group][id] = value;
+      if (!unsure) review = review.filter((a) => a !== id);
     }
   }
-  const unsure = vision ? (vision.unsure || []).filter((a) => AXES[a] && axes[a]?.source === 'vision') : (previous.unsure || []);
+  const unsure = vision ? (vision.unsure || []).filter((id) => out.axes[id]?.source === 'vision') : (previous.unsure || []);
+  const textDec = text?.decorations || [];
+  const seenDec = vision?.decorations?.length ? vision.decorations : (previous.decorations || []);
   return {
-    axes,
-    rulers: { ...(previous.rulers || {}), ...(vision?.rulers || {}) },
-    extra: { ...(previous.extra || {}), ...(vision?.extra || {}) },
-    decorations: vision?.decorations?.length ? vision.decorations : (previous.decorations || []),
+    taxonomy: t.id,
+    axes: out.axes,
+    rulers: out.rulers,
+    extra: out.extra,
+    decorations: [...new Set([...textDec, ...seenDec])].slice(0, 12),
     sellingPoint3s: vision?.sellingPoint3s ?? previous.sellingPoint3s ?? null,
     signatureWords: text?.signatureWords || previous.signatureWords || [],
     negativeWords: text?.negativeWords || previous.negativeWords || [],
     review: [...new Set(review)],
-    unsure: recheck ? unsure.filter((a) => !recheck.axes?.[a]) : unsure,
+    unsure: recheck ? unsure.filter((a) => !(recheck.all || recheck.axes || {})[a]) : unsure,
     vision: Boolean(vision) || Boolean(previous.vision),
     ...(recheck || previous.rechecked ? { rechecked: true } : {}),
   };
 }
 
 /**
- * 第一轮看完后要不要复核、复核哪些轴：核心轴上文字和图不一致，或模型自己拿不准的核心轴 ≥2 个。
+ * 第一轮看完后要不要复核、复核哪些轴：核心轴上有争议（review），或模型自己拿不准的核心轴 ≥2 个。
  * 返回 [{ key, axis, note }]，没有就是空数组。
  */
-export function recheckPlan(tags = {}) {
+export function recheckPlan(tags = {}, tx) {
+  const t = txOf(tx);
   if (tags.rechecked) return [];
-  const disputed = (tags.review || []).filter((a) => CORE_AXES.includes(a));
-  const unsure = (tags.unsure || []).filter((a) => CORE_AXES.includes(a) && !disputed.includes(a));
+  const disputed = (tags.review || []).filter((a) => t.core.includes(a));
+  const unsure = (tags.unsure || []).filter((a) => t.core.includes(a) && !disputed.includes(a));
   if (!disputed.length && unsure.length < 2) return [];
   return [...disputed, ...unsure].map((axis) => {
     const a = tags.axes?.[axis] || {};
-    const note = disputed.includes(axis) ? `图判 ${a.source === 'text' ? a.alt : a.value}，文字说 ${a.source === 'text' ? a.value : a.alt}` : `初判 ${a.value || '无'}，拿不准`;
-    return { key: KEY_OF[axis], axis, note };
-  });
+    const note = disputed.includes(axis) ? `标题说 ${a.source === 'vision' ? a.alt : a.value}，图上看着像 ${a.source === 'vision' ? a.value : a.alt}` : `初判 ${a.value || '无'}，拿不准`;
+    return { key: t.keyOf[axis], axis, note };
+  }).filter((p) => p.key);
 }
 
 /** 扁平取值：tags → { axis: value }。 */
@@ -320,7 +265,7 @@ export function flatAxes(tags = {}) {
   return Object.fromEntries(Object.entries(tags.axes || {}).map(([k, v]) => [k, v?.value ?? v]).filter(([, v]) => v));
 }
 
-/** 哪些款要看图：还没看过图的都要（风格尺子、季节、3 秒卖点只能看图得到）；force 时全部重看。 */
+/** 哪些款要看图：还没看过图的都要（风格尺子、3 秒卖点只能看图得到）；force 时全部重看。 */
 export function needsVision(tags = {}, { force = false } = {}) {
   return force || !tags.vision;
 }
@@ -364,8 +309,8 @@ export function interleave(items, groupOf) {
   return out;
 }
 
-/** 花费预估（云端按 token 计费）：v2 每款输出约 120 token、输入约 900（系统提示词可缓存）+ 图。 */
-export function estimateVisionCost(count, { imagesPerItem = 1, tokensPerImage = 600, promptTokens = 900, outputTokens = 120, priceIn = 0.8, priceOut = 8 } = {}) {
+/** 花费预估（云端按 token 计费）：v3 每款输出约 80 token、输入约 1100（系统提示词可缓存）+ 图。 */
+export function estimateVisionCost(count, { imagesPerItem = 1, tokensPerImage = 600, promptTokens = 1100, outputTokens = 80, priceIn = 0.8, priceOut = 8 } = {}) {
   const input = count * (promptTokens + imagesPerItem * tokensPerImage);
   const output = count * outputTokens;
   return { items: count, inputTokens: input, outputTokens: output, yuan: Math.round(((input * priceIn + output * priceOut) / 1e6) * 100) / 100 };

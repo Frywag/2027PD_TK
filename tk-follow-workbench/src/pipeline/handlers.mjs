@@ -8,10 +8,10 @@ import { validateRange, rangeDays, DETAIL_DATASETS } from '../providers/echotik-
 import { runPython } from '../providers/python-runner.mjs';
 import { downloadImage, shrinkForReference, toJpeg } from '../providers/fetch-image.mjs';
 import { SeedreamError } from '../providers/seedream.mjs';
-import { tagFromText, planFields, visionSystemPrompt, visionUserText, visionSchema, parseVisionTags, mergeTags, recheckPlan, needsVision, createConvergence, interleave, estimateVisionCost, estimateVisionMinutes, TAG_PROMPT_VERSION } from '../domain/tagging.mjs';
+import { tagFromText, planFields, visionSystemPrompt, visionUserText, visionSchema, parseVisionTags, mergeTags, recheckPlan, needsVision, createConvergence, interleave, estimateVisionCost, estimateVisionMinutes, textSettled, TAG_PROMPT_VERSION } from '../domain/tagging.mjs';
 import { computeLanguage, scoreProduct, TIER } from '../domain/matching.mjs';
 import { assignGrid, opportunityCells } from '../domain/grid.mjs';
-import { evaluateProduct, funnelSummary } from '../domain/funnel.mjs';
+import { evaluateProduct, funnelSummary, funnelCoreOf } from '../domain/funnel.mjs';
 import { normalizeProduct, rankAndFilter } from '../domain/products.mjs';
 import { parseBrandProducts, median } from '../domain/brands.mjs';
 import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
@@ -29,7 +29,8 @@ function rethrowBrowser(error) {
 }
 
 export function registerHandlers(runner, deps) {
-  const { store, repo, config, ego, llm, seedream, imageHost = null, paths, notify = () => {} } = deps;
+  const { store, repo, config, ego, llm, seedream, imageHost = null, paths, notify = () => {}, taxonomies } = deps;
+  const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
   const spaceFor = (job) => {
     const user = job.createdBy ? store.getUserByUsername(job.createdBy) : null;
     return user ? `${config.ego.spacePrefix}u-${user.slug}-echotik` : `${config.ego.spacePrefix}-echotik`;
@@ -37,10 +38,9 @@ export function registerHandlers(runner, deps) {
 
   // ---------- 视觉打标（品牌商品和 TK 商品共用），方案见 domain/tagging.mjs 开头 ----------
   const sha1 = (v) => createHash('sha1').update(v).digest('hex');
-  const urlKey = (url) => `vtag2:u:${sha1(String(url))}`;
-  const contentKey = (hash) => `vtag2:c:${hash}`;
-  const legacyKey = (url) => `vtag:${sha1(String(url))}`;
-  const ALL_FIELDS = planFields({}, { all: true });
+  // 缓存按“标签库 + 库里看图那部分的指纹”分开：词表或看图要点改了就重看，只改关键词不用重看
+  const urlKey = (tx, url) => `vtag3:${tx.id}:${tx.visionHash}:u:${sha1(String(url))}`;
+  const contentKey = (tx, hash) => `vtag3:${tx.id}:${tx.visionHash}:c:${hash}`;
   const transport = () => {
     const t = config.vlm.imageTransport;
     // LM Studio 只收 base64 图片（实测 /v1 也回 "'url' field must be a base64 encoded image"）
@@ -50,7 +50,7 @@ export function registerHandlers(runner, deps) {
   };
   /** 缓存命中：缓存里问过的键覆盖这次要问的键才算。旧版缓存（vtag:）是全量输出，算全覆盖。 */
   const inflight = new Map();
-  const fromCache = (entry, fields) => (entry?.tags && fields.every((k) => ['d', 'sp', 'u'].includes(k) || (entry.fields || ALL_FIELDS).includes(k)) ? entry.tags : null);
+  const fromCache = (entry, fields) => (entry?.tags && Array.isArray(entry.fields) && fields.every((k) => ['d', 'sp', 'u'].includes(k) || entry.fields.includes(k)) ? entry.tags : null);
 
   /** 下载图片，转 JPEG 缩到 side，返回给模型的图片地址（Data URL 或图床链接）和原图内容 hash。 */
   async function imageForModel(url, side, mode, signal) {
@@ -64,55 +64,60 @@ export function registerHandlers(runner, deps) {
     return { url: `data:${jpg.mime};base64,${jpg.buffer.toString('base64')}`, hash, bytes: jpg.buffer.length };
   }
 
-  async function askVision(imageUrls, userText, fields, maxTokens, signal) {
+  async function askVision({ imageUrls, userText, fields, maxTokens, signal, tx, text = null }) {
     const content = [...imageUrls.map((url) => ({ type: 'image_url', image_url: { url, detail: 'low' } })), { type: 'text', text: userText }];
-    const reply = await llm.chat([{ role: 'system', content: visionSystemPrompt() }, { role: 'user', content }], { vision: true, json: true, schema: visionSchema(fields), maxTokens, temperature: 0.1, signal });
-    const parsed = parseVisionTags(reply.json);
+    const reply = await llm.chat([{ role: 'system', content: visionSystemPrompt(tx) }, { role: 'user', content }], { vision: true, json: true, schema: visionSchema(fields, { tx, text }), maxTokens, temperature: 0.1, signal });
+    const parsed = parseVisionTags(reply.json, tx, fields);
     if (!parsed.keys.length) throw new Error(`VLM_BAD_OUTPUT：模型没按格式返回（${String(reply.text).replace(/\s+/g, ' ').slice(0, 120)}）`);
     return { parsed, reply };
   }
 
   /** 第一轮看图：只问 fields 里的键。返回 { tags, cached, seconds, outputTokens }。 */
-  async function visionTag({ imageUrl, title, description, text, fields, signal }) {
-    const legacy = store.getSetting(legacyKey(imageUrl), null);
-    const byUrl = fromCache(store.getSetting(urlKey(imageUrl), null), fields) || (legacy && Object.keys(legacy.axes || {}).length ? legacy : null);
+  async function visionTag({ imageUrl, title, description, text, fields, signal, tx }) {
+    // 有候选限制（标题只说到大类）的款不走缓存：同一张图在别的标题下问出来的答案可能不在这次的候选里
+    const constrained = fields.some((k) => tx.keys[k] && text?.all?.[tx.keys[k][1]]?.candidates);
+    const byUrl = constrained ? null : fromCache(store.getSetting(urlKey(tx, imageUrl), null), fields);
     if (byUrl) return { tags: byUrl, cached: true };
     const mode = transport();
-    const userText = visionUserText({ title, description, text, fields });
+    const userText = visionUserText({ title, description, text, fields, tx });
+    const ask = (urls) => askVision({ imageUrls: urls, userText, fields, maxTokens: config.vlm.maxTokens, signal, tx, text });
     const started = Date.now();
     let image = null;
     let result;
     if (mode === 'url') {
-      try { result = await askVision([imageUrl], userText, fields, config.vlm.maxTokens, signal); } catch (error) {
+      try { result = await ask([imageUrl]); } catch (error) {
         // 云端模型取不到外链图（防盗链）：服务端下载后用 Data URL 再问一次
         if (!/HTTP 4\d\d/.test(error.message) || !/^https?:/.test(imageUrl)) throw error;
         image = await imageForModel(imageUrl, config.vlm.imageSide, 'inline', signal);
-        result = await askVision([image.url], userText, fields, config.vlm.maxTokens, signal);
+        result = await ask([image.url]);
       }
     } else {
       image = await imageForModel(imageUrl, config.vlm.imageSide, mode, signal);
-      const byContent = fromCache(store.getSetting(contentKey(image.hash), null), fields);
-      if (byContent) { store.setSetting(urlKey(imageUrl), { tags: byContent, fields, at: new Date().toISOString() }); return { tags: byContent, cached: true }; }
+      const byContent = constrained ? null : fromCache(store.getSetting(contentKey(tx, image.hash), null), fields);
+      if (byContent) { store.setSetting(urlKey(tx, imageUrl), { tags: byContent, fields, at: new Date().toISOString() }); return { tags: byContent, cached: true }; }
       // 同一张图正在被另一路看：等它的结果，不重复问
-      const pending = inflight.get(image.hash);
+      const flightKey = `${tx.id}:${image.hash}`;
+      const pending = constrained ? null : inflight.get(flightKey);
       if (pending) { const tags = fromCache({ tags: await pending.tags, fields: pending.fields }, fields); if (tags) return { tags, cached: true }; }
-      const promise = askVision([image.url], userText, fields, config.vlm.maxTokens, signal);
-      inflight.set(image.hash, { tags: promise.then((x) => x.parsed, () => null), fields });
-      try { result = await promise; } finally { inflight.delete(image.hash); }
+      const promise = ask([image.url]);
+      if (!constrained) inflight.set(flightKey, { tags: promise.then((x) => x.parsed, () => null), fields });
+      try { result = await promise; } finally { if (!constrained) inflight.delete(flightKey); }
     }
-    const entry = { tags: result.parsed, fields, model: result.reply.model, v: TAG_PROMPT_VERSION, at: new Date().toISOString() };
-    store.setSetting(urlKey(imageUrl), entry);
-    if (image?.hash) store.setSetting(contentKey(image.hash), entry);
+    if (!constrained) {
+      const entry = { tags: result.parsed, fields, model: result.reply.model, v: TAG_PROMPT_VERSION, at: new Date().toISOString() };
+      store.setSetting(urlKey(tx, imageUrl), entry);
+      if (image?.hash) store.setSetting(contentKey(tx, image.hash), entry);
+    }
     return { tags: result.parsed, cached: false, seconds: (Date.now() - started) / 1000, outputTokens: result.reply.outputTokens };
   }
 
   /** 复核轮：争议的轴用大图（最多 2 张）再问一次，只输出这几个键。 */
-  async function recheckTag({ imageUrls, title, description, plan, signal }) {
+  async function recheckTag({ imageUrls, title, description, plan, signal, tx, text }) {
     const mode = transport() === 'url' ? 'url' : transport();
     const urls = [];
     for (const u of imageUrls.slice(0, 2)) urls.push(mode === 'url' ? u : (await imageForModel(u, config.vlm.recheckSide, mode, signal)).url);
     const fields = [...plan.map((p) => p.key), 'u'];
-    const { parsed, reply } = await askVision(urls, visionUserText({ title, description, recheck: plan }), fields, 80, signal);
+    const { parsed, reply } = await askVision({ imageUrls: urls, userText: visionUserText({ title, description, recheck: plan, tx }), fields, maxTokens: 80, signal, tx, text });
     return { tags: parsed, outputTokens: reply.outputTokens };
   }
 
@@ -121,16 +126,22 @@ export function registerHandlers(runner, deps) {
    * opts：getImage / getImages / getTitle / getDescription / getTags / saveTags / label
    *   limitVision：最多看图多少款（有 groupOf 时是每组上限；0 = 不看图）；minutes：本次最多跑几分钟（0 = 不限，到点停，下次接着跑）
    *   groupOf + adaptive：按组轮流看图，组内分布稳定就停（品牌商品用）；recheck：有争议的款复核一轮
+   *   getTaxonomy(item)：这一款用哪个品类标签库（项目选的库，或按标题认品类）
    */
-  async function tagItems(ctx, items, { getImage, getImages = (it) => [getImage(it)], getTitle, getDescription = () => '', getTags, saveTags, limitVision = 200, minutes = 0, force = false, label, groupOf = null, adaptive = false, recheck = config.vlm.recheck }) {
+  async function tagItems(ctx, items, { getImage, getImages = (it) => [getImage(it)], getTitle, getDescription = () => '', getTags, saveTags, limitVision = 200, minutes = 0, force = false, label, groupOf = null, adaptive = false, recheck = config.vlm.recheck, getTaxonomy = () => taxonomies.getDefault() }) {
     const textOnly = [];
     let toVision = [];
+    const libs = new Map();
+    let settledAxes = 0;
     for (const item of items) {
       const prev = getTags(item) || {};
       if (prev.axes && Object.values(prev.axes).some((a) => a.source === 'imported') && !force) continue;
-      const text = tagFromText(getTitle(item), getDescription(item));
-      const merged = mergeTags(text, null, prev);
-      if (needsVision(merged, { force }) && getImage(item) && llm.visionConfigured) toVision.push({ item, text, prev: merged });
+      const tx = getTaxonomy(item);
+      libs.set(tx.id, { name: tx.name, n: (libs.get(tx.id)?.n || 0) + 1 });
+      const text = tagFromText(getTitle(item), getDescription(item), tx);
+      settledAxes += tx.axisList.filter((id) => tx.axes[id].ask !== 'text' && textSettled(text.all[id])).length;
+      const merged = mergeTags(text, null, prev, null, tx);
+      if (needsVision(merged, { force }) && getImage(item) && llm.visionConfigured) toVision.push({ item, text, prev: merged, tx });
       else textOnly.push({ item, merged });
     }
     for (const { item, merged } of textOnly) saveTags(item, merged, merged.vision ? 'vision' : 'text');
@@ -155,11 +166,14 @@ export function registerHandlers(runner, deps) {
     const secPer = speed?.effSeconds || 6;
     const est = estimateVisionCost(toVision.length, { priceIn: config.llm.priceIn, priceOut: config.llm.priceOut });
     const deadline = minutes > 0 ? Date.now() + minutes * 60_000 : Infinity;
+    const libText = [...libs.values()].map((l) => `「${l.name}」${libs.size > 1 ? ` ${l.n} 款` : ''}`).join('、');
+    const askedAvg = toVision.length ? toVision.reduce((n, e) => n + planFields(e.text, { tx: e.tx }).filter((k) => e.tx.keys[k]).length, 0) / toVision.length : 0;
+    if (libs.size) ctx.log(`${label}：按${libText}标签库打标；标题平均直接定下 ${(settledAxes / Math.max(1, [...libs.values()].reduce((n, l) => n + l.n, 0))).toFixed(1)} 个轴${toVision.length ? `，要看图的款平均还剩 ${askedAvg.toFixed(1)} 个轴让模型看` : ''}`);
     ctx.log(`${label}：关键词打标 ${textOnly.length} 款；要看图 ${toVision.length} 款${deferred.length ? `（超出上限 ${deferred.length} 款这次只做关键词）` : ''}；`
       + `预计 ${etaMin} 分钟（${speed ? `上次实测每款 ${speed.effSeconds} 秒，单次请求 ${speed.latency} 秒，并发 ${speed.concurrency}` : `没测过，按单款 6 秒、并发 ${config.llm.concurrency} 估`}）${local ? '' : `，约 ¥${est.yuan}`}${minutes > 0 ? `，本次最多跑 ${minutes} 分钟` : ''}`
       + `${llm.visionConfigured ? `；图片${{ inline: '直接放进请求', host: '先传图床', url: '给原链接' }[transport()]}` : '；没有配置视觉模型，只做了关键词打标'}`);
 
-    const conv = adaptive && groupOf ? createConvergence() : null;
+    const conv = adaptive && groupOf ? createConvergence({ axes: (toVision[0]?.tx || taxonomies.getDefault()).core }) : null;
     const stats = { done: 0, failed: 0, cached: 0, timedOut: 0, converged: 0, rechecked: 0, recheckFixed: 0, modelSeconds: 0, modelCalls: 0, outputTokens: 0 };
     const perGroup = {};
     const toRecheck = [];
@@ -175,21 +189,21 @@ export function registerHandlers(runner, deps) {
       ctx.log(`${label}看图 ${stats.done}/${toVision.length}：平均 ${per.toFixed(1)} 秒/款${stats.modelCalls ? `，每款输出约 ${Math.round(stats.outputTokens / stats.modelCalls)} token` : ''}${tps ? `，${tps} token/秒` : ''}，缓存命中 ${stats.cached}，失败 ${stats.failed}；剩 ${Math.max(0, left)} 款约 ${Math.max(0, Math.round((left * per) / 60))} 分钟`);
     };
 
-    await mapPool(toVision, config.llm.concurrency, async ({ item, text, prev }) => {
+    await mapPool(toVision, config.llm.concurrency, async ({ item, text, prev, tx }) => {
       ctx.checkCancel();
       const g = groupOf ? groupOf(item) : '';
       const pg = groupOf ? (perGroup[g] ||= { vision: 0, converged: false }) : null;
       if (Date.now() > deadline) { stats.timedOut += 1; saveTags(item, prev, 'text'); return; }
       if (conv?.converged(g)) { stats.converged += 1; saveTags(item, prev, 'text'); return; }
       try {
-        const fields = planFields(text, { all: force });
-        const r = await visionTag({ imageUrl: getImage(item), title: getTitle(item), description: getDescription(item), text, fields, signal: ctx.signal });
+        const fields = planFields(text, { tx });
+        const r = await visionTag({ imageUrl: getImage(item), title: getTitle(item), description: getDescription(item), text, fields, signal: ctx.signal, tx });
         if (r.cached) stats.cached += 1; else { stats.modelCalls += 1; stats.modelSeconds += r.seconds || 0; stats.outputTokens += r.outputTokens || 0; }
-        const merged = mergeTags(text, r.tags, prev);
+        const merged = mergeTags(text, r.tags, prev, null, tx);
         saveTags(item, merged, 'vision');
         if (pg) pg.vision += 1;
         if (conv && conv.add(g, merged) && !pg.converged) { pg.converged = true; ctx.log(`${g}：看了 ${conv.info(g).n} 款，各轴分布已稳定（最大变化 ${conv.info(g).shift}），这个品牌不再看图`); }
-        if (recheck && recheckPlan(merged).length) toRecheck.push({ item, text, merged });
+        if (recheck && recheckPlan(merged, tx).length) toRecheck.push({ item, text, merged, tx });
       } catch (error) {
         stats.failed += 1;
         ctx.log(`看图失败 ${String(getTitle(item)).slice(0, 40)}：${error.message}`, 'WARN');
@@ -205,14 +219,14 @@ export function registerHandlers(runner, deps) {
 
     // 复核轮：只问争议的轴，输出很短
     if (toRecheck.length) {
-      ctx.log(`${label}：${toRecheck.length} 款有争议（文字和图不一致，或模型拿不准），用大图复核争议的轴`);
-      await mapPool(toRecheck, config.llm.concurrency, async ({ item, text, merged }) => {
+      ctx.log(`${label}：${toRecheck.length} 款有几个核心轴模型拿不准，用大图复核这几个轴`);
+      await mapPool(toRecheck, config.llm.concurrency, async ({ item, text, merged, tx }) => {
         ctx.checkCancel();
         if (Date.now() > deadline) return;
-        const plan = recheckPlan(merged);
+        const plan = recheckPlan(merged, tx);
         try {
-          const r = await recheckTag({ imageUrls: getImages(item).filter(Boolean), title: getTitle(item), description: getDescription(item), plan, signal: ctx.signal });
-          const next = mergeTags(text, null, merged, r.tags);
+          const r = await recheckTag({ imageUrls: getImages(item).filter(Boolean), title: getTitle(item), description: getDescription(item), plan, signal: ctx.signal, tx, text });
+          const next = mergeTags(text, null, merged, r.tags, tx);
           stats.rechecked += 1;
           if (plan.some((p) => next.axes[p.axis]?.value !== merged.axes[p.axis]?.value)) stats.recheckFixed += 1;
           saveTags(item, next, 'vision');
@@ -290,6 +304,8 @@ export function registerHandlers(runner, deps) {
         groupOf: (p) => p.brandName, adaptive: ctx.params.adaptive !== false && !ctx.params.force,
         getImage: (p) => p.imageUrl, getImages: (p) => [p.imageUrl, ...(p.images || [])].filter((u, i, a) => u && a.indexOf(u) === i), getTitle: (p) => p.title, getDescription: (p) => p.description, getTags: (p) => p.tags,
         saveTags: (p, tags, source) => repo.setBrandProductTags(p.id, tags, source),
+        // 品牌商品不属于某个项目：指定了库就用它，否则按标题认品类，认不出用默认库
+        getTaxonomy: (p) => taxonomies.resolve({ id: ctx.params.taxonomy, title: p.title }),
       });
       const parts = brands.map((b) => { const g = r.perGroup[b.name]; return `${b.name}：看图 ${g?.vision || 0}${g?.converged ? '（分布已稳定）' : ''}`; });
       return { summary: `${parts.join('；')}${r.cached ? `；缓存 ${r.cached}` : ''}${r.rechecked ? `；复核 ${r.rechecked}` : ''}${r.timedOut ? `；到时间上限，剩 ${r.timedOut} 款` : ''}`, ...r };
@@ -300,15 +316,18 @@ export function registerHandlers(runner, deps) {
     title: '计算品牌设计语言', lane: 'local',
     async run(ctx) {
       const project = ctx.job.projectId ? repo.getProject(ctx.job.projectId) : null;
-      const baseline = project ? repo.listProjectProducts(project.id).map((p) => p.tags).filter((t) => t?.axes) : repo.listAllProducts({ limit: 3000 }).map((p) => p.tags).filter((t) => t?.axes);
+      const tx = project ? projectTaxonomy(project) : taxonomies.resolve({ id: ctx.params.taxonomy });
+      // 只拿同一个品类库打出来的标签比（旧数据没记库，当默认库）
+      const sameLib = (t) => t?.axes && (t.taxonomy || taxonomies.getDefault().id) === tx.id;
+      const baseline = (project ? repo.listProjectProducts(project.id) : repo.listAllProducts({ limit: 3000 })).map((p) => p.tags).filter(sameLib);
       const done = [];
       for (const id of ctx.params.brandIds || []) {
         const brand = repo.getBrand(id);
         if (!brand) continue;
         if (brand.language?.source === 'imported-scored-rows' && !ctx.params.overwriteImported) { ctx.log(`${brand.name} 用的是导入的画像，跳过（勾选“覆盖导入画像”可重算）`); continue; }
-        const tags = repo.listBrandProducts(id).map((p) => p.tags).filter((t) => t?.axes && Object.keys(t.axes).length);
-        if (tags.length < 10) { ctx.log(`${brand.name} 打过标的商品只有 ${tags.length} 款，样本太少，先打标`, 'WARN'); continue; }
-        const language = computeLanguage(tags, { brand: brand.name, baselineTags: baseline });
+        const tags = repo.listBrandProducts(id).map((p) => p.tags).filter((t) => sameLib(t) && Object.keys(t.axes).length);
+        if (tags.length < 10) { ctx.log(`${brand.name} 用「${tx.name}」库打过标的商品只有 ${tags.length} 款，样本太少，先打标`, 'WARN'); continue; }
+        const language = computeLanguage(tags, { brand: brand.name, baselineTags: baseline, tx });
         repo.setBrandLanguage(id, language);
         done.push(`${brand.name}（${tags.length} 款）`);
         ctx.log(`${brand.name}：签名 DNA ${language.classes.dna.map((i) => i.value).join('、') || '无'}`);
@@ -478,8 +497,9 @@ export function registerHandlers(runner, deps) {
     async run(ctx) {
       // 按项目排名（导出顺序 / 销量）排队：先看最可能进漏斗的款，时间不够时也不浪费
       const items = repo.listProjectProducts(ctx.job.projectId);
+      const tx = projectTaxonomy(repo.getProject(ctx.job.projectId));
       const r = await tagItems(ctx, items, {
-        label: 'TK 商品', limitVision: Number(ctx.params.limit ?? 300), minutes: Number(ctx.params.minutes || 0), force: Boolean(ctx.params.force),
+        label: 'TK 商品', getTaxonomy: () => tx, limitVision: Number(ctx.params.limit ?? 300), minutes: Number(ctx.params.minutes || 0), force: Boolean(ctx.params.force),
         getImage: (p) => p.cover_url || p.images?.[0], getImages: (p) => [p.cover_url, ...(p.images || [])].filter((u, i, a) => u && a.indexOf(u) === i),
         getTitle: (p) => p.title, getDescription: (p) => p.description || '', getTags: (p) => p.tags,
         saveTags: (p, tags, source) => repo.setProductTags(p.id, tags, source),
@@ -530,6 +550,7 @@ export function registerHandlers(runner, deps) {
       if (!brandIds.length) throw new Error('项目还没有选目标品牌（步骤 1）');
       const items = repo.listProjectProducts(project.id);
       if (!items.length) throw new Error('项目里还没有商品（步骤 2）');
+      const coreAxes = funnelCoreOf(projectTaxonomy(project));
       const summaries = {};
       let i = 0;
       for (const brandId of brandIds) {
@@ -543,7 +564,7 @@ export function registerHandlers(runner, deps) {
         for (const p of items) {
           const m = scoreProduct(p.tags, brand.language);
           matches.push({ productId: p.id, ...m });
-          const res = evaluateProduct({ product: p, tags: p.tags, grid: p.grid, match: m, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual: manualMap[p.id] || {}, monthly: p.monthly, reviews: p.reviewStats }, project.params.funnel || {});
+          const res = evaluateProduct({ product: p, tags: p.tags, grid: p.grid, match: m, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual: manualMap[p.id] || {}, monthly: p.monthly, reviews: p.reviewStats, coreAxes }, project.params.funnel || {});
           repo.saveFunnel(project.id, brandId, p.id, res, manualMap[p.id] || {});
           results.push(res);
         }
@@ -756,7 +777,7 @@ export function registerHandlers(runner, deps) {
       let n = 0;
       for (const id of ids) {
         ctx.checkCancel();
-        const context = selectionContext(repo, id);
+        const context = selectionContext(repo, id, taxonomies);
         if (!context) continue;
         const existing = context.selection.copy?.dossier || {};
         if (existing.sellingPoints?.positioning?.en && !ctx.params.force) { ctx.log(`${context.selection.styleCode} 已有文案，跳过（勾选“重写”可覆盖）`); continue; }
@@ -808,7 +829,7 @@ export function assetFile(paths, asset) {
 }
 
 /** 一款打样名单的全部上下文（档案、溶图、定价页面都用）。 */
-export function selectionContext(repo, selectionId) {
+export function selectionContext(repo, selectionId, taxonomies = null) {
   const selection = repo.getSelection(selectionId);
   if (!selection) return null;
   const product = repo.getProduct(selection.productId) || {};
@@ -819,5 +840,6 @@ export function selectionContext(repo, selectionId) {
     selection, product, tags: product.tags || {}, grid: product.grid || {}, match, funnel,
     brand: brand ? { id: brand.id, name: brand.name, medianPrice: brand.medianPrice, url: brand.url, language: brand.language } : {},
     pricing: selection.pricing || {}, brandRefs: selection.fusion?.brandRefs || [],
+    taxonomy: taxonomies ? taxonomies.resolve({ id: product.tags?.taxonomy || repo.getProject(selection.projectId)?.params?.taxonomy, category: repo.getProject(selection.projectId)?.category }) : null,
   };
 }

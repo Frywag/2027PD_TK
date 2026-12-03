@@ -664,15 +664,19 @@ function renderChecked() {
 
 async function editTags(p) {
   config = config || await api('/api/config');
-  const selects = Object.entries(config.axes).map(([axis, def]) => h('label.field', h('span', def.label), h('select', { name: axis }, h('option', { value: '' }, '—'), def.values.map((v) => h('option', { value: v, selected: p.tags?.[axis] === v }, v)))));
+  // 用项目选的品类标签库的轴（没有就用默认库）
+  const lib = pid() ? (await api(`/api/projects/${pid()}`)).taxonomy : null;
+  const axesDef = lib?.groups?.axes || config.axes;
+  const current = (axis) => p.tags?.[axis]?.value ?? p.tags?.axes?.[axis]?.value ?? p.tags?.[axis];
+  const selects = Object.entries(axesDef).map(([axis, def]) => h('label.field', h('span', def.label), h('select', { name: axis }, h('option', { value: '' }, '—'), def.values.map((v) => h('option', { value: v, selected: current(axis) === v }, v)))));
   const form = h('form', h('div.row', TK.img(p.cover_url, 'thumb.lg'), h('div.grow.small', p.title)), h('div.grid3', { style: { marginTop: '16px' } }, selects),
     h('label.inline', h('input', { type: 'checkbox', name: 'sp3' }), '3 秒内能看出卖点'), h('div.row', { style: { marginTop: '16px' } }, h('button.btn.primary', '保存（人工确认的标签优先）')));
-  const m = TK.modal(`改标签 · ${p.id}`, form);
+  const m = TK.modal(`改标签 · ${p.id}${lib ? ` · ${lib.name}库` : ''}`, form);
   form.onsubmit = act(null, async (e) => {
     e.preventDefault();
     const fd = new FormData(form);
-    const axes = Object.fromEntries(Object.keys(config.axes).map((k) => [k, fd.get(k) || '']));
-    await api(`/api/products/${p.id}/tags`, { method: 'PUT', body: { axes, sellingPoint3s: fd.get('sp3') === 'on' ? true : undefined } });
+    const axes = Object.fromEntries(Object.keys(axesDef).map((k) => [k, fd.get(k) || '']));
+    await api(`/api/products/${p.id}/tags`, { method: 'PUT', body: { axes, projectId: pid(), sellingPoint3s: fd.get('sp3') === 'on' ? true : undefined } });
     m.close(); toast('已保存，重新跑归格/漏斗后生效'); load().catch(fail);
   });
 }

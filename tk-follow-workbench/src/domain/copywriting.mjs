@@ -45,9 +45,15 @@ const fmtMoney = (n) => (n == null || n === '' ? '' : `$${Number(n).toLocaleStri
 const fmtNum = (n) => (n == null || n === '' ? '' : Number(n).toLocaleString('en-US'));
 
 /** 从选品数据自动拼出档案里能自动填的部分。 */
-export function buildDossier({ selection = {}, product = {}, tags = {}, grid = {}, match = {}, brand = {}, funnel = {}, pricing = {}, brandRefs = [], existing = {} }) {
+export function buildDossier({ selection = {}, product = {}, tags = {}, grid = {}, match = {}, brand = {}, funnel = {}, pricing = {}, brandRefs = [], existing = {}, taxonomy = null }) {
   const flat = flatAxes(tags);
-  const describe = Object.entries(flat).filter(([k]) => AXES[k]).map(([k, v]) => `${AXES[k].label}:${v}`).join('，');
+  // 设计特征用商品所属品类库的轴名，带上库里的英文说法（写英文卖点时用得上）
+  const axisDefs = taxonomy?.axes || null;
+  const describe = Object.entries(flat).filter(([k]) => (axisDefs ? axisDefs[k]?.group === 'axes' : AXES[k])).map(([k, v]) => {
+    if (!axisDefs) return `${AXES[k].label}:${v}`;
+    const en = axisDefs[k].valueDefs.find((d) => d.name === v)?.en;
+    return `${axisDefs[k].label}:${v}${en ? `(${en})` : ''}`;
+  }).join('，');
   const rounds = Object.fromEntries((funnel.rounds || []).map((r) => [r.key, r]));
   const ref = brandRefs[0] || {};
   const auto = {

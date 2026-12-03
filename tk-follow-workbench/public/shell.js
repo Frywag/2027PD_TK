@@ -10,6 +10,7 @@
     { href: '/funnel.html', label: '4 漏斗' },
     { href: '/selections.html', label: '5·6·8 打样名单' },
     { href: '/studio.html', label: '7 溶图' },
+    { href: '/taxonomies.html', label: '标签库' },
     { href: '/jobs.html', label: '任务' },
     { href: '/host.html', label: '主机' },
   ];

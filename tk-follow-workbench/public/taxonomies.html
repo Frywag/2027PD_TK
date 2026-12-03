@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>标签库 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+.lib-split{grid-template-columns:320px minmax(0,1fr)}
+#list .list-item{align-items:flex-start}
+#list .list-item .grow{display:flex;flex-direction:column;gap:4px;min-width:0}
+#detail>header{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap;margin-bottom:12px}
+#detail>header .grow{min-width:200px}
+.axis{border-top:1px solid var(--hairline,rgba(0,0,0,.08));padding:10px 0}
+.axis>summary{cursor:pointer;display:flex;gap:8px;align-items:center;flex-wrap:wrap;list-style:none}
+.axis>summary::-webkit-details-marker{display:none}
+.axis>summary::before{content:"▸";color:var(--text-3);width:12px;flex:none;transition:transform .15s}
+.axis[open]>summary::before{transform:rotate(90deg)}
+.axis .vals{margin:8px 0 0 20px;display:grid;gap:8px}
+.axis .val{display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px;align-items:start}
+.axis .val b{font-weight:600}
+.kw{display:inline-block;font:12px ui-monospace,Menlo,monospace;padding:1px 6px;margin:2px 4px 2px 0;border-radius:6px;background:var(--fill);color:var(--text-2)}
+.kw.weak{opacity:.65;font-style:italic}
+.kw.broad{background:var(--blue-fill);color:var(--blue-text,var(--text))}
+.test-out table td,.test-out table th{font-size:12.5px}
+.test-out pre{white-space:pre-wrap;font:12px/1.5 ui-monospace,Menlo,monospace;background:var(--fill);border-radius:10px;padding:10px 12px;margin:8px 0 0;overflow-wrap:anywhere}
+.json-edit{width:100%;min-height:55vh;font:12px/1.5 ui-monospace,Menlo,monospace}
+.issues{margin:8px 0 0;padding-left:18px}
+.issues li{margin:2px 0}
+@media(max-width:980px){.lib-split{grid-template-columns:1fr}.axis .val{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">系统</p><h1>品类标签库</h1>
+      <p class="lead">每个品类一份标签库：有哪些轴、每个轴的取值、TikTok 标题里卖家常写的英文说法（关键词）、看图时看哪里。打标时先用关键词从标题里取值，标题写明了的直接定下来；标题没写的轴才让本地模型看图补，模型看到的词表和看图要点也来自这里。新品类：下载模板或把连衣裙库下载下来照着改（也可以复制提示词让 Claude 生成），再从这里上传。</p></div>
+    <div class="row">
+      <label class="btn primary">上传库文件<input type="file" id="upload" accept=".json,application/json"></label>
+      <a class="btn" href="/api/taxonomies/template">下载空模板</a>
+      <button class="btn ghost" id="copyPrompt">复制给 Claude 的提示词</button>
+    </div>
+  </header>
+  <div id="problems"></div>
+  <div class="split lib-split">
+    <section class="block flush"><div id="list"></div></section>
+    <section class="block" id="detail"><div class="empty">选一个标签库，看它的轴、取值和关键词，也可以用标题试打一下。</div></section>
+  </div>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let current = new URLSearchParams(location.search).get('id') || '';
+let meta = { groups: {}, ask: {} };
+const $ = (id) => document.getElementById(id);
+const SRC = { builtin: '内置', user: '上传' };
+const ASK_TONE = { both: 'blue', vision: 'violet', text: '' };
+const ASK_SHORT = { both: '标题优先', vision: '每次看图', text: '只看文字' };
+
+const CLAUDE_PROMPT = (name) => `请按下面的格式，为「${name || '（品类名，比如 女士上衣）'}」做一份商品分析标签库 JSON，给我的选品工作台用（TikTok 美区女装，商品标题是英文）。
+要求：
+1. format 写 "tk-taxonomy/1"；id 用小写英文（如 tops）；name 写中文品类名；aliases 写这个品类的中英文叫法；detect 写标题里能认出这个品类的英文词。
+2. axes：列出这个品类做竞品分析、品牌设计语言比对最有用的 8–14 个轴（款式、版型、长度、领型、袖型、图案、主色、面料质感、材质成分等），另外保留风格三把尺子（line 线条 柔/直、decoration 装饰 简/繁、era 时间感 经典/潮流，group 写 rulers，ask 写 vision）。每个轴：
+   - id 英文小写加下划线；key 是给模型输出用的 1–3 个字母短键，不能用 d / sp / u，不能重复；label 中文名；group 写 axes / rulers / extra；
+   - ask：标题常写、图上也看得出的用 both；只能看图的（饱和度、明度、风格尺子）用 vision；图上看不出的（材质成分）用 text；
+   - core: true 标出最重要的 5–8 个轴；multi_hit：同一个标题里常出现几个值、要模型看图挑的用 ask，否则 first；
+   - hint：看图时看哪里（一句话）；
+   - values：每个取值写 name（中文）、en（英文说法）、hint（容易混的值写一句图上长什么样）、keywords（TikTok 标题里卖家会写的英文词组，尽量写全：同义词、连字符写法、常见拼法）、weak（含糊、不一定对的词）、priority（同一标题命中多个值时谁优先，数字大的优先）；
+   - 标题只说到大类、要模型在几个值里选的（比如 floral 不分大花小花），写进轴的 broad：[{ "keywords": [...], "values": [...] }]；
+   - 会误命中的词组写进轴的 ignore（比如颜色轴里的 "black friday"）。
+3. decorations：这个品类常见的装饰工艺，name 用小写英文、label 中文、keywords 英文。
+4. signature_words（有设计感的工艺词）和 negative_words（不做的款会出现的词）。
+5. derive：能从一个轴推出另一个轴的规则，比如 { "if": { "sleeve_length": "无袖" }, "set": { "sleeve_shape": "无" } }。
+6. scoring：品牌设计语言比对用哪几维（dims：id、label、weight、axes），权重加起来是 1；thresholds 用 { "a": 0.72, "b": 0.62, "c": 0.5 }。
+7. 只输出 JSON，不要解释。写法参考下面这份连衣裙库（在工作台「标签库」页下载）：
+（把连衣裙库 JSON 贴在这里）`;
+
+async function loadList() {
+  const data = await api('/api/taxonomies');
+  meta = data;
+  $('problems').replaceChildren(...(data.problems || []).map((p) => h('div.notice.orange', h('b', `${p.file} 没加载上`), `（${p.source === 'user' ? '上传的' : '内置的'}）：`, h('ul.issues', (p.errors || [p.error]).slice(0, 8).map((e) => h('li', e))))));
+  if (!current || !data.taxonomies.some((t) => t.id === current)) current = data.defaultId;
+  $('list').replaceChildren(...data.taxonomies.map((t) => h(`div.list-item${t.id === current ? '.on' : ''}`, { onclick: () => { current = t.id; history.replaceState(null, '', `?id=${t.id}`); loadList().catch(fail); loadDetail().catch(fail); } },
+    h('div.grow',
+      h('div.row', h('b', t.name), h('span.small.muted.mono', t.id), h(`span.tag${t.source === 'user' ? '.blue' : ''}`, t.overrides ? '改过的内置库' : SRC[t.source]), t.id === data.defaultId ? h('span.tag.green', '默认') : null),
+      h('div.small.muted', `${t.axes} 个轴 · ${t.values} 个取值 · ${t.keywords} 个关键词 · ${t.asked} 个轴会问模型`),
+      h('div.small.muted', t.projects.length ? `项目：${t.projects.slice(0, 3).join('、')}${t.projects.length > 3 ? ` 等 ${t.projects.length} 个` : ''}` : '还没有项目用')))));
+}
+
+function axisBlock(axis) {
+  const kws = (list, cls = '') => (list || []).map((k) => h(`span.kw${cls}`, k));
+  const vals = (axis.values || []).map((v) => (typeof v === 'string' ? { name: v } : v));
+  const kwCount = vals.reduce((n, v) => n + (v.keywords || []).length + (v.weak || []).length, 0) + (axis.broad || []).reduce((n, b) => n + (b.keywords || []).length, 0);
+  return h('details.axis',
+    h('summary', h('b', axis.label), h('span.small.muted.mono', `${axis.id} · ${axis.key}`), h(ASK_TONE[axis.ask || 'both'] ? `span.tag.${ASK_TONE[axis.ask || 'both']}` : 'span.tag', ASK_SHORT[axis.ask || 'both']),
+      axis.core ? h('span.tag.green', '核心') : null, axis.group && axis.group !== 'axes' ? h('span.tag', meta.groups[axis.group] || axis.group) : null,
+      h('span.small.muted', `${vals.length} 个取值 · ${kwCount} 个关键词${axis.default ? ` · 默认 ${axis.default}` : ''}`)),
+    axis.hint ? h('div.small.muted', { style: { margin: '6px 0 0 20px' } }, `看图要点：${axis.hint}`) : null,
+    h('div.vals',
+      ...vals.map((v) => h('div.val', h('div', h('b', v.name), v.en ? h('div.small.muted', v.en) : null, v.priority ? h('div.small.muted', `优先级 ${v.priority}`) : null),
+        h('div', v.hint ? h('div.small', `图上：${v.hint}`) : null, ...kws(v.keywords), ...kws(v.weak, '.weak'), !(v.keywords || []).length && !(v.weak || []).length ? h('span.small.muted', '没有关键词（只能看图）') : null))),
+      ...(axis.broad || []).map((b) => h('div.val', h('div', h('b', '只说到大类'), h('div.small.muted', `候选 ${b.values.join('/')}`)), h('div', ...kws(b.keywords, '.broad')))),
+      axis.ignore?.length ? h('div.val', h('div', h('b', '忽略'), h('div.small.muted', '这些词组不算')), h('div', ...kws(axis.ignore))) : null));
+}
+
+const SOURCE_TEXT = (a) => {
+  if (!a.value) return h('span.muted', '—');
+  if (a.source === 'default') return h('span.tag', '默认值');
+  if (a.derived) return h('span.tag', a.weak ? '推导（弱）' : '推导');
+  if (a.candidates) return h('span.tag.orange', `候选 ${a.candidates.join('/')}`);
+  if (a.weak) return h('span.tag.orange', a.from === 'description' ? '描述里的（弱）' : '含糊词（弱）');
+  return h('span.tag.green', '标题定下');
+};
+
+async function runTest(tx) {
+  const title = $('tTitle').value.trim();
+  if (!title) return toast('先填一个标题', { error: true });
+  const r = await api(`/api/taxonomies/${tx.id}/test`, { method: 'POST', body: { title, description: $('tDesc').value } });
+  const settled = r.axes.filter((a) => a.settled && a.ask !== 'text').length;
+  const asked = r.axes.filter((a) => a.asked).length;
+  $('tOut').replaceChildren(
+    h('p.small', `标题直接定下 ${settled} 个轴，还要模型看图 ${asked} 个轴${r.decorations.length ? `；装饰工艺 ${r.decorations.join(', ')}` : ''}${r.negativeWords.length ? `；反信号词 ${r.negativeWords.join(', ')}` : ''}`),
+    h('div.table-wrap', h('table.data', h('tr', h('th', '轴'), h('th', '标题里取到'), h('th', '命中的词'), h('th', '怎么来的'), h('th', '问模型')),
+      ...r.axes.map((a) => h('tr', h('td', a.label, ' ', h('span.small.muted.mono', a.key)), h('td', a.value || ''), h('td.small.mono', a.hit || ''), h('td', SOURCE_TEXT(a)), h('td', a.ask === 'text' ? h('span.small.muted', '不问（只看文字）') : a.asked ? h('span.tag.violet', '问') : h('span.small.muted', '不问')))))),
+    h('details', h('summary.small', '发给模型的文字（图片另外附上）'), h('pre', r.userText)));
+}
+
+async function loadDetail() {
+  if (!current) return;
+  const { summary: tx, raw, projects } = await api(`/api/taxonomies/${current}`);
+  const box = $('detail');
+  const canDelete = tx.source === 'user';
+  box.replaceChildren(...[
+    h('header', h('div.grow', h('h2', tx.name), h('div.small.muted', `${tx.id} · 版本 ${tx.version || '—'} · ${tx.overrides ? '改过的内置库' : SRC[tx.source]}${projects.length ? ` · 项目：${projects.join('、')}` : ''}`), tx.description ? h('p.small', tx.description) : null),
+      h('div.row',
+        h('a.btn.small', { href: `/api/taxonomies/${tx.id}/download` }, '下载 JSON'),
+        h('button.btn.small', { onclick: () => openEditor(raw) }, '在线编辑'),
+        h('button.btn.small.ghost', { onclick: async () => { await navigator.clipboard.writeText(CLAUDE_PROMPT('')); toast('已复制提示词：在末尾贴上这份库的 JSON，发给 Claude'); } }, '复制提示词'),
+        canDelete ? h('button.btn.small.danger', { onclick: act(null, async () => {
+          if (!confirm(tx.overrides ? `删掉上传的这份「${tx.name}」，恢复成内置版本？` : `删掉标签库「${tx.name}」？用它的项目会改用默认库。`)) return;
+          await api(`/api/taxonomies/${tx.id}`, { method: 'DELETE' }); toast(tx.overrides ? '已恢复内置版本' : '已删除'); await loadList(); loadDetail();
+        }) }, tx.overrides ? '恢复内置' : '删除') : null)),
+    tx.warnings?.length ? h('div.notice.orange', h('b', '提醒'), h('ul.issues', tx.warnings.map((w) => h('li', w)))) : null,
+    h('h3', '用标题试打'),
+    h('div.col', h('input#tTitle', { type: 'text', placeholder: '贴一个 TikTok 商品标题，例如 Women\'s Floral Puff Sleeve Square Neck Midi Dress, Flowy A-Line Summer Dress' }),
+      h('input#tDesc', { type: 'text', placeholder: '描述（可不填；描述里的词只算弱命中）' }),
+      h('div.row', h('button.btn', { onclick: act(null, () => runTest(tx)) }, '试打'), h('span.small.muted', '看标题能直接定下哪些轴、哪些还要模型看图'))),
+    h('div#tOut.test-out'),
+    h('h3', { style: { marginTop: '20px' } }, `轴（${tx.axes} 个）`),
+    h('p.small.muted', '标签说明：「标题优先」= 标题写明就用标题，没写才看图；「每次看图」= 只能看图判断；「只看文字」= 图上看不出，只从标题/描述取，不问模型。斜体的是含糊词（弱命中，模型答了听模型），蓝色的是只说到大类的词（模型在候选里挑）。'),
+    ...(raw.axes || []).map(axisBlock),
+    raw.decorations ? h('details.axis', h('summary', h('b', raw.decorations.label || '装饰工艺'), h('span.small.muted', `${raw.decorations.values.length} 种`)),
+      h('div.vals', ...raw.decorations.values.map((v) => h('div.val', h('div', h('b', v.label || v.name), h('div.small.muted.mono', v.name)), h('div', ...(v.keywords || []).map((k) => h('span.kw', k))))))) : null,
+    raw.scoring ? h('details.axis', h('summary', h('b', '品牌匹配打分'), h('span.small.muted', raw.scoring.dims.map((d) => `${d.label} ${d.weight}`).join(' · '))),
+      h('p.small', { style: { margin: '8px 0 0 20px' } }, raw.scoring.about || '品牌设计语言 × 商品打分的维度和权重。')) : null,
+  ].filter(Boolean));
+}
+
+function issuesBox(r) {
+  return h('div',
+    r.errors?.length ? h('div.notice.red', h('b', `有 ${r.errors.length} 处问题，不能保存`), h('ul.issues', r.errors.slice(0, 30).map((e) => h('li', e)))) : null,
+    r.warnings?.length ? h('div.notice.orange', h('b', '提醒（可以保存）'), h('ul.issues', r.warnings.slice(0, 30).map((e) => h('li', e)))) : null,
+    r.summary ? h('div.notice.green', h('b', `「${r.summary.name}」（${r.summary.id}）`), ` ${r.summary.axes} 个轴、${r.summary.values} 个取值、${r.summary.keywords} 个关键词。`,
+      r.replaces ? h('div', r.replaces.source === 'builtin' ? `会覆盖内置的「${r.replaces.name}」（之后可以在这里“恢复内置”）。` : `会替换已有的「${r.replaces.name}」。`) : null) : null);
+}
+
+async function confirmSave(text, after) {
+  const r = await api('/api/taxonomies/validate', { method: 'POST', body: { text } });
+  const body = h('div', issuesBox(r), h('div.row', { style: { marginTop: '12px' } },
+    r.ok ? h('button.btn.primary', { onclick: act(null, async () => {
+      const saved = await api('/api/taxonomies', { method: 'POST', body: { text } });
+      m.close(); toast(`已保存「${saved.summary.name}」`); current = saved.summary.id; history.replaceState(null, '', `?id=${current}`); await loadList(); await loadDetail(); after?.();
+    }) }, '保存') : null,
+    h('button.btn', { onclick: () => m.close() }, r.ok ? '取消' : '回去改')));
+  const m = TK.modal(r.ok ? '确认保存标签库' : '标签库有问题', body, { width: '640px' });
+}
+
+function openEditor(raw) {
+  const area = h('textarea.json-edit', { spellcheck: 'false' });
+  area.value = JSON.stringify(raw, null, 2);
+  const out = h('div');
+  let m;
+  const body = h('div', h('p.small.muted', '直接改 JSON。加关键词：在对应取值的 keywords 里加英文词组；改 id 会存成一份新库。保存前会先检查格式。'), area, out,
+    h('div.row', { style: { marginTop: '12px' } },
+      h('button.btn', { onclick: act(null, async () => { const r = await api('/api/taxonomies/validate', { method: 'POST', body: { text: area.value } }); out.replaceChildren(issuesBox(r)); }) }, '检查'),
+      h('button.btn.primary', { onclick: act(null, async () => { await confirmSave(area.value, () => m.close()); }) }, '保存…')));
+  m = TK.modal(`编辑「${raw.name}」`, body, { width: '920px' });
+}
+
+$('upload').onchange = act(null, async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  if (file.size > 4 * 1024 * 1024) return toast('文件太大（上限 4MB）', { error: true });
+  await confirmSave(await file.text());
+});
+$('copyPrompt').onclick = async () => { await navigator.clipboard.writeText(CLAUDE_PROMPT('')); toast('已复制：把「品类名」换成要做的品类，末尾贴上连衣裙库 JSON，发给 Claude'); };
+loadList().then(loadDetail).catch(fail);
+</script>
+</body>
+</html>

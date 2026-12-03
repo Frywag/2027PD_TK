@@ -1,0 +1,711 @@
+{
+  "format": "tk-taxonomy/1",
+  "id": "dress",
+  "name": "连衣裙",
+  "version": "2026-12-03",
+  "description": "女装连衣裙的商品分析标签库。每个轴列出取值、TikTok 标题里常见的英文说法（关键词）和看图要点。打标时先用标题关键词定下能定的轴，标题没写的轴才让本地视觉模型看图补。",
+  "aliases": ["连衣裙", "裙子", "女装连衣裙", "dress", "dresses"],
+  "detect": ["dress", "gown", "sundress", "frock"],
+  "model_note": "只看主体那件裙子，不看背景、配饰、拼图里的小图和尺码表。",
+  "model_example": {"s": "收腰扩摆", "m": "小碎花", "c": "粉", "n": "V领", "sh": "飞飞袖", "d": ["ruffle"], "sp": true, "u": []},
+  "ignore": ["black friday", "blackfriday", "cyber monday", "check size chart", "check the size chart", "check size", "size chart", "not see through", "non see through", "no see through", "not transparent", "built in shorts", "with shorts", "shorts lining"],
+  "axes": [
+    {
+      "id": "garment_type",
+      "key": "g",
+      "label": "品类",
+      "group": "axes",
+      "ask": "both",
+      "multi_hit": "first",
+      "hint": "是不是一件式连衣裙",
+      "values": [
+        {"name": "连衣裙", "en": "dress", "keywords": ["dress", "gown", "sundress", "frock", "maxi dress", "midi dress", "mini dress"]},
+        {
+          "name": "衬衫裙",
+          "en": "shirt dress",
+          "priority": 2,
+          "hint": "前门襟有一排扣子、带衬衫领",
+          "keywords": ["shirt dress", "shirtdress", "button down dress", "button up dress", "button front dress", "polo dress", "collared dress", "/\\bshirt[- ]?style (?:[a-z]+ ){0,1}dress/"]
+        },
+        {
+          "name": "背带裙",
+          "en": "pinafore / overall dress",
+          "priority": 2,
+          "keywords": ["overall dress", "overalls dress", "pinafore", "suspender skirt", "bib dress"]
+        },
+        {"name": "连体裤", "en": "jumpsuit / romper", "priority": 3, "keywords": ["jumpsuit", "romper", "playsuit", "overalls", "dungarees"]},
+        {
+          "name": "套装",
+          "en": "two-piece set",
+          "priority": 3,
+          "keywords": ["two piece", "2 piece", "2pcs", "2 pcs", "two piece set", "co ord", "coord set", "matching set", "outfit set", "skirt set", "dress set", "3 piece", "three piece", "twinset"]
+        },
+        {"name": "其他", "en": "other", "priority": 1, "keywords": ["pants", "trousers", "leggings", "jeans", "bodysuit", "swimsuit", "bikini", "blouse"]}
+      ]
+    },
+    {
+      "id": "length",
+      "key": "l",
+      "label": "裙长",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "ask",
+      "hint": "看下摆落在腿的哪个位置；下摆被裁掉就选最接近的并放进 u",
+      "ignore": ["mini floral", "mini flower", "mini print", "mini dot", "mini heart", "mini daisy"],
+      "values": [
+        {"name": "露腰", "en": "cropped", "hint": "上身短、露出腰腹"},
+        {
+          "name": "及臀",
+          "en": "micro mini",
+          "hint": "刚盖住臀部",
+          "keywords": ["micro mini", "micro dress", "ultra short", "super short", "extra short", "hip length"],
+          "weak": ["tunic"]
+        },
+        {
+          "name": "大腿中",
+          "en": "mini",
+          "hint": "大腿中部、膝盖以上",
+          "keywords": ["mini", "mini dress", "short dress", "above knee", "above the knee", "thigh length", "/\\bshort (?!sleeve)(?:[a-z]+ ){0,2}?dress(?:es)?\\b/"]
+        },
+        {"name": "及膝", "en": "knee length", "hint": "膝盖上下", "keywords": ["knee length", "to the knee", "knee dress"]},
+        {
+          "name": "小腿中",
+          "en": "midi",
+          "hint": "膝盖以下、小腿中部",
+          "keywords": ["midi", "mid calf", "tea length", "calf length", "below knee", "below the knee", "mid length", "midaxi"]
+        },
+        {
+          "name": "及踝",
+          "en": "maxi",
+          "hint": "到脚踝或拖地",
+          "keywords": ["maxi", "floor length", "ankle length", "long dress", "full length", "gown", "ball gown", "/\\blong (?!sleeve)(?:[a-z]+ ){0,2}?(?:dress|gown)(?:es)?\\b/"]
+        }
+      ]
+    },
+    {
+      "id": "dress_shape",
+      "key": "s",
+      "label": "裙型",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "ask",
+      "hint": "看腰和下摆：腰有没有收、下摆有没有向外撑开",
+      "values": [
+        {
+          "name": "收腰扩摆",
+          "en": "fit and flare / A-line",
+          "hint": "腰收窄、下摆向外展开：A 字、伞裙、娃娃裙、层叠裙",
+          "keywords": ["a line", "aline", "fit and flare", "fit & flare", "skater", "swing dress", "babydoll", "baby doll", "ball gown", "circle skirt", "full skirt", "flared skirt", "flare dress", "tiered", "tutu", "puffy skirt", "princess dress", "a line skirt", "umbrella skirt", "large skirt", "big swing"],
+          "weak": ["flowy", "flowing", "swing", "flare", "flared", "empire waist", "cinched waist", "waist cinch", "tie waist", "smocked waist"]
+        },
+        {
+          "name": "直落不扩",
+          "en": "shift / straight",
+          "hint": "从肩直直落下，腰不收、下摆不外扩：直筒、T 恤裙、宽松罩衫裙",
+          "keywords": ["shift", "shift dress", "straight dress", "column dress", "t shirt dress", "tee dress", "tee shirt dress", "/\\bt[- ]?shirt (?:[a-z]+ ){0,2}?dress(?:es)?\\b/", "tunic dress", "caftan", "kaftan", "sack dress", "boxy", "straight cut", "straight fit"],
+          "weak": ["oversized", "loose fit", "relaxed fit", "loose", "slip dress", "shirt dress", "tunic", "column"]
+        },
+        {
+          "name": "贴身包住",
+          "en": "bodycon",
+          "hint": "整体紧贴身体曲线：包臀、紧身、铅笔裙、鱼尾",
+          "keywords": ["bodycon", "body con", "pencil dress", "pencil skirt", "sheath", "wiggle dress", "bandage dress", "body hugging", "figure hugging", "form fitting", "tight dress", "tube dress", "mermaid", "trumpet dress", "slim fit dress", "bodycon dress", "hip wrap", "package hip"],
+          "weak": ["fitted", "slim fit", "slim", "stretchy", "ruched", "tight"]
+        }
+      ]
+    },
+    {
+      "id": "texture",
+      "key": "t",
+      "label": "面料质感",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "first",
+      "hint": "看布料表面：光泽、厚薄、透不透、有没有孔洞或亮片",
+      "ignore": ["lace up", "lace trim", "lace trimmed", "lace hem", "lace edge", "lace detail", "lace splice", "lace spliced", "lace panel", "lace insert", "mesh lining", "chiffon lining", "contrast lace", "lace patchwork", "lace splicing", "lace splice", "lace stitching", "lace sleeve", "lace collar"],
+      "values": [
+        {
+          "name": "光泽垂坠",
+          "en": "satin / silky",
+          "priority": 3,
+          "hint": "表面有光泽、布料顺滑往下垂：缎面、真丝感",
+          "keywords": ["satin", "silk", "silky", "charmeuse", "sateen", "cupro", "liquid satin", "satin like", "glossy"],
+          "weak": ["drapey", "viscose", "rayon", "modal", "acetate"]
+        },
+        {
+          "name": "哑光平纹",
+          "en": "matte woven",
+          "priority": 1,
+          "hint": "普通梭织布，没光泽也没弹力纹理：棉、麻、府绸",
+          "keywords": ["linen", "cotton", "poplin", "chambray", "seersucker", "twill", "canvas", "broadcloth", "muslin"],
+          "weak": ["woven"]
+        },
+        {
+          "name": "针织弹力",
+          "en": "knit / stretch",
+          "priority": 2,
+          "hint": "针织布，有弹性，能看到罗纹或毛衫纹理",
+          "keywords": ["knit", "knitted", "ribbed", "rib knit", "jersey", "sweater", "waffle knit", "cable knit"],
+          "weak": ["stretch", "stretchy", "spandex", "elastane"]
+        },
+        {
+          "name": "轻薄透视",
+          "en": "sheer / chiffon",
+          "priority": 4,
+          "hint": "薄、透光，能看到内衬或皮肤：雪纺、网纱、欧根纱",
+          "keywords": ["chiffon", "mesh", "sheer", "tulle", "organza", "voile", "georgette", "see through", "gauze", "gauzy"],
+          "weak": ["lightweight", "airy"]
+        },
+        {
+          "name": "镂空花型",
+          "en": "lace / crochet / eyelet",
+          "priority": 5,
+          "hint": "布料本身有镂空花型：蕾丝、钩针、刺绣孔",
+          "keywords": ["lace dress", "all over lace", "allover lace", "full lace", "lace maxi dress", "lace mini dress", "lace midi dress", "floral lace dress", "crochet", "eyelet", "broderie", "cutwork", "openwork", "guipure", "macrame", "pointelle", "/\\blace (?:a line |bodycon |long |short |maxi |mini |midi )?(?:dress|gown)(?:es)?\\b/"],
+          "weak": ["lace", "hollow out", "hollowed out"]
+        },
+        {
+          "name": "绒感厚实",
+          "en": "velvet / thick",
+          "priority": 3,
+          "hint": "厚、有绒面：丝绒、灯芯绒、毛呢",
+          "keywords": ["velvet", "velour", "corduroy", "fleece", "wool", "tweed", "faux fur", "sherpa", "suede", "flannel", "boucle"],
+          "weak": ["thick", "warm"]
+        },
+        {
+          "name": "硬挺结构",
+          "en": "structured",
+          "priority": 2,
+          "hint": "布料硬、能自己立住形状：牛仔、塔夫绸、太空棉、皮",
+          "keywords": ["denim", "taffeta", "scuba", "neoprene", "structured", "pu leather", "faux leather", "leather", "vinyl", "boned"]
+        },
+        {
+          "name": "亮片闪光",
+          "en": "sequin / glitter",
+          "priority": 6,
+          "hint": "亮片、金属丝、闪粉，有点状反光",
+          "keywords": ["sequin", "sequined", "glitter", "sparkle", "sparkly", "metallic", "rhinestone", "shimmer", "shimmery", "lurex", "foil", "bling", "beaded"]
+        }
+      ]
+    },
+    {
+      "id": "motif",
+      "key": "m",
+      "label": "图案",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "ask",
+      "hint": "看布面上的图案；立体装饰（立体花、亮片）不算印花",
+      "ignore": ["solid/print", "solid or print", "solid & print", "solid and print", "print/solid", "solid/printed", "plain surface", "rose gold", "3d floral", "3d flower", "flower applique", "floral applique"],
+      "values": [
+        {
+          "name": "纯色",
+          "en": "solid",
+          "hint": "整件一个颜色，没有印花",
+          "keywords": ["solid", "solid color", "solid colour", "plain", "plain color", "monochrome", "single color"]
+        },
+        {
+          "name": "大花卉",
+          "en": "floral",
+          "hint": "花朵或叶子图案，单朵比硬币大",
+          "keywords": ["large floral", "big floral", "bold floral", "tropical floral", "tropical leaf", "leaf print", "leaves print", "palm print", "hibiscus", "botanical", "rose print", "garden print", "blossom", "tropical print", "oversized floral", "large flower"],
+          "weak": ["tropical"]
+        },
+        {
+          "name": "小碎花",
+          "en": "ditsy floral",
+          "hint": "密集的小花，单朵比硬币小",
+          "keywords": ["ditsy", "ditzy", "ditsy floral", "small floral", "tiny floral", "mini floral", "micro floral", "small flower", "little flower", "calico", "floral ditsy", "tiny flower"]
+        },
+        {
+          "name": "暗纹提花",
+          "en": "jacquard / texture pattern",
+          "hint": "同色系的织纹、压花、提花，远看接近纯色",
+          "keywords": ["jacquard", "brocade", "damask", "embossed", "swiss dot", "clip dot", "dobby", "matelasse", "self pattern", "tone on tone"],
+          "weak": ["textured"]
+        },
+        {"name": "条纹", "en": "stripe", "keywords": ["stripe", "striped", "pinstripe", "pin stripe", "breton", "candy stripe", "pinstriped"]},
+        {"name": "波点", "en": "polka dot", "keywords": ["polka dot", "polka", "dot print", "dotted", "dots", "spot print", "spotted"]},
+        {
+          "name": "格纹",
+          "en": "plaid / gingham",
+          "keywords": ["plaid", "gingham", "checked", "checkered", "checkerboard", "tartan", "houndstooth", "buffalo check", "windowpane", "vichy", "check print", "check pattern", "glen check"]
+        },
+        {
+          "name": "动物纹",
+          "en": "animal print",
+          "keywords": ["leopard", "cheetah", "zebra", "snake print", "snakeskin", "animal print", "cow print", "tiger print", "giraffe", "python", "croc print"]
+        },
+        {
+          "name": "几何",
+          "en": "geometric",
+          "keywords": ["geometric", "geo print", "chevron", "argyle", "zigzag", "zig zag", "aztec", "tribal print", "abstract print"],
+          "weak": ["graphic print"]
+        },
+        {
+          "name": "手绘晕染",
+          "en": "watercolor / painted",
+          "hint": "水彩、渐变、晕染、手绘笔触",
+          "keywords": ["watercolor", "watercolour", "ombre", "gradient", "painted", "hand painted", "brush stroke", "marble", "marbled", "ink print", "oil painting"],
+          "weak": ["abstract"]
+        },
+        {
+          "name": "拼接撞色",
+          "en": "color block",
+          "hint": "几块不同颜色拼在一起",
+          "keywords": ["color block", "colour block", "colorblock", "patchwork", "two tone", "contrast color", "contrast colour", "contrast panel", "splicing", "spliced", "color contrast"]
+        },
+        {"name": "扎染", "en": "tie dye", "keywords": ["tie dye", "tiedye", "batik", "shibori", "dip dye"]},
+        {"name": "佩斯利", "en": "paisley", "keywords": ["paisley", "bandana print", "bandana"], "weak": ["boho print", "ethnic print", "bohemian print"]},
+        {
+          "name": "字母logo",
+          "en": "letter / logo",
+          "keywords": ["letter print", "letter graphic", "logo", "slogan", "text print", "monogram", "graphic tee", "word print", "alphabet"]
+        }
+      ],
+      "broad": [
+        {"keywords": ["floral", "flower print", "flowers", "flower pattern", "flower", "florals"], "values": ["大花卉", "小碎花"]}
+      ]
+    },
+    {
+      "id": "color_family",
+      "key": "c",
+      "label": "主色",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "ask",
+      "hint": "面积最大的颜色；花色多、分不出主次选 多色",
+      "ignore": ["rose print", "rose pattern", "roses", "wine glass", "orange blossom", "olive branch", "cherry print", "lemon print", "peach skin", "peach fuzz"],
+      "values": [
+        {"name": "黑", "en": "black", "keywords": ["black", "jet black", "onyx"]},
+        {"name": "白", "en": "white", "keywords": ["white", "ivory", "off white", "snow white", "optic white", "cream white"]},
+        {"name": "米杏", "en": "beige / cream", "keywords": ["beige", "cream", "apricot", "nude", "oatmeal", "sand", "champagne", "ecru", "almond", "oat"]},
+        {
+          "name": "棕卡其",
+          "en": "brown / khaki",
+          "keywords": ["brown", "khaki", "tan", "camel", "coffee", "chocolate", "mocha", "taupe", "cognac", "caramel", "espresso"]
+        },
+        {
+          "name": "红",
+          "en": "red",
+          "keywords": ["red", "burgundy", "wine red", "wine", "maroon", "scarlet", "crimson", "rose red", "brick red", "cherry red", "claret", "oxblood"]
+        },
+        {"name": "粉", "en": "pink", "keywords": ["pink", "blush", "hot pink", "fuchsia", "magenta", "rose pink", "dusty rose", "baby pink"]},
+        {"name": "橙", "en": "orange", "keywords": ["orange", "rust", "coral", "peach", "terracotta", "tangerine", "burnt orange"]},
+        {"name": "黄", "en": "yellow", "keywords": ["yellow", "mustard", "lemon yellow", "butter yellow", "golden yellow"]},
+        {
+          "name": "绿",
+          "en": "green",
+          "keywords": ["green", "sage", "olive", "emerald", "mint", "teal", "forest green", "army green", "lime", "jade", "hunter green"]
+        },
+        {
+          "name": "蓝",
+          "en": "blue",
+          "keywords": ["blue", "navy", "royal blue", "sky blue", "baby blue", "light blue", "cobalt", "turquoise", "aqua", "indigo"],
+          "weak": ["denim"]
+        },
+        {"name": "紫", "en": "purple", "keywords": ["purple", "lavender", "lilac", "violet", "plum", "mauve", "eggplant", "orchid", "grape"]},
+        {"name": "灰", "en": "grey", "keywords": ["grey", "gray", "charcoal", "heather grey", "heather gray", "slate"]},
+        {
+          "name": "多色",
+          "en": "multicolor",
+          "keywords": ["multicolor", "multi color", "multicolored", "multi colored", "rainbow", "multicolour"],
+          "weak": ["colorful", "colourful"]
+        },
+        {
+          "name": "金属",
+          "en": "metallic",
+          "keywords": ["rose gold", "metallic gold", "metallic silver", "gold sequin", "silver sequin", "gold foil", "silver foil"],
+          "weak": ["gold", "silver", "golden"]
+        }
+      ],
+      "title_only": true
+    },
+    {
+      "id": "color_saturation",
+      "key": "cs",
+      "label": "饱和度",
+      "group": "axes",
+      "ask": "both",
+      "hint": "颜色鲜不鲜：灰调、莫兰迪是低，荧光、正红正蓝是高",
+      "values": [
+        {"name": "低饱和", "keywords": ["pastel", "muted", "dusty", "earth tone", "earthy"], "weak": ["neutral", "faded", "washed"]},
+        {"name": "中饱和"},
+        {"name": "高饱和", "keywords": ["neon", "fluorescent", "electric blue", "hot pink"], "weak": ["bright", "vibrant", "bold color"]}
+      ],
+      "title_only": true
+    },
+    {
+      "id": "color_value",
+      "key": "cv",
+      "label": "明度",
+      "group": "axes",
+      "ask": "both",
+      "hint": "颜色深浅",
+      "values": [
+        {"name": "浅", "keywords": ["pastel", "pale", "light blue", "light pink", "light green", "baby blue", "baby pink", "sky blue"], "weak": ["light"]},
+        {"name": "中"},
+        {
+          "name": "深",
+          "keywords": ["navy", "burgundy", "maroon", "forest green", "hunter green", "charcoal", "chocolate", "espresso", "oxblood", "deep red", "deep blue", "deep green", "deep purple", "dark green", "dark blue", "dark red", "dark brown", "dark grey", "dark gray"],
+          "weak": ["dark"]
+        }
+      ],
+      "title_only": true
+    },
+    {
+      "id": "collar",
+      "key": "n",
+      "label": "领口",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "first",
+      "hint": "看领口和肩带的形状",
+      "values": [
+        {
+          "name": "V领",
+          "en": "v-neck",
+          "priority": 6,
+          "keywords": ["v neck", "vneck", "deep v", "plunge", "plunging", "surplice", "v collar", "v neckline"],
+          "weak": ["wrap dress", "split neck", "notch neck"]
+        },
+        {
+          "name": "圆领",
+          "en": "crew neck",
+          "priority": 5,
+          "keywords": ["crew neck", "crewneck", "round neck", "o neck", "jewel neck", "round neckline"],
+          "weak": ["t shirt dress", "tee dress"]
+        },
+        {"name": "方领", "en": "square neck", "priority": 9, "keywords": ["square neck", "square neckline", "square collar"]},
+        {"name": "挂脖", "en": "halter", "priority": 4, "keywords": ["halter", "halterneck", "halter neck"]},
+        {
+          "name": "衬衫领",
+          "en": "shirt collar",
+          "priority": 7,
+          "keywords": ["collared", "shirt collar", "button down", "polo", "camp collar", "stand collar", "mandarin collar"],
+          "weak": ["shirt dress"]
+        },
+        {"name": "心形领", "en": "sweetheart", "priority": 9, "keywords": ["sweetheart", "sweetheart neck", "sweetheart neckline"]},
+        {
+          "name": "细吊带",
+          "en": "spaghetti strap",
+          "priority": 4,
+          "keywords": ["spaghetti strap", "cami", "camisole", "slip dress", "strappy", "thin strap", "skinny strap", "sling"],
+          "weak": ["adjustable strap"]
+        },
+        {
+          "name": "一字领",
+          "en": "off-shoulder",
+          "priority": 8,
+          "keywords": ["off shoulder", "off the shoulder", "boat neck", "bateau", "bardot", "slash neck"],
+          "weak": ["one shoulder"]
+        },
+        {"name": "抹胸", "en": "strapless", "priority": 4, "keywords": ["strapless", "tube top", "tube dress", "bandeau", "bustier"]},
+        {"name": "半高领", "en": "mock neck", "priority": 7, "keywords": ["mock neck", "funnel neck"]},
+        {"name": "U领", "en": "scoop neck", "priority": 6, "keywords": ["scoop neck", "u neck", "scoop neckline", "deep u", "cowl neck"]},
+        {"name": "高领", "en": "high neck / turtleneck", "priority": 7, "keywords": ["turtleneck", "turtle neck", "high neck", "roll neck", "polo neck"]},
+        {
+          "name": "翻领",
+          "en": "lapel",
+          "priority": 7,
+          "keywords": ["lapel", "notched collar", "notch collar", "turn down collar", "johnny collar", "revere collar"]
+        },
+        {"name": "背心无领", "en": "tank", "priority": 1, "keywords": ["tank dress", "racerback", "tank top dress"]},
+        {"name": "娃娃领", "en": "peter pan collar", "priority": 8, "keywords": ["peter pan", "peter pan collar", "doll collar"]}
+      ]
+    },
+    {
+      "id": "sleeve_length",
+      "key": "sl",
+      "label": "袖长",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "ask",
+      "hint": "袖子到手臂哪里",
+      "values": [
+        {
+          "name": "无袖",
+          "en": "sleeveless",
+          "keywords": ["sleeveless", "no sleeve", "tank dress", "strapless", "spaghetti strap", "cami", "camisole", "halter", "tube top", "tube dress", "bandeau", "slip dress", "strappy"]
+        },
+        {
+          "name": "短袖",
+          "en": "short sleeve",
+          "keywords": ["short sleeve", "short sleeved", "cap sleeve", "shortsleeve", "/\\bshort (?:[a-z]+ ){0,1}sleeves?\\b/"],
+          "weak": ["flutter sleeve", "puff sleeve", "ruffle sleeve", "t shirt dress", "tee dress"]
+        },
+        {"name": "五分袖", "en": "half sleeve", "keywords": ["half sleeve", "elbow sleeve", "elbow length sleeve", "1/2 sleeve"]},
+        {
+          "name": "七分袖",
+          "en": "3/4 sleeve",
+          "keywords": ["3/4 sleeve", "three quarter sleeve", "three quarter", "bracelet sleeve", "/\\b3\\/4 (?:[a-z]+ ){0,2}?sleeves?\\b/"]
+        },
+        {
+          "name": "长袖",
+          "en": "long sleeve",
+          "keywords": ["long sleeve", "long sleeved", "longsleeve", "full sleeve", "/\\blong (?:[a-z]+ ){0,2}?sleeves?\\b/"],
+          "weak": ["lantern sleeve", "bishop sleeve"]
+        }
+      ]
+    },
+    {
+      "id": "sleeve_shape",
+      "key": "sh",
+      "label": "袖型",
+      "group": "axes",
+      "ask": "both",
+      "core": true,
+      "multi_hit": "ask",
+      "hint": "看袖子的形状，尤其是肩头和袖口",
+      "values": [
+        {"name": "无", "hint": "没有袖子"},
+        {
+          "name": "蓬起袖",
+          "en": "puff sleeve",
+          "hint": "肩头或袖身鼓起来：泡泡袖、灯笼袖",
+          "keywords": ["puff sleeve", "puffed sleeve", "puffy sleeve", "balloon sleeve", "bubble sleeve", "lantern sleeve", "bishop sleeve", "leg of mutton", "gigot sleeve", "juliet sleeve", "puff shoulder", "/\\bpuff(?:ed|y)? (?:[a-z]+ ){0,1}sleeves?\\b/"]
+        },
+        {
+          "name": "合身",
+          "en": "fitted sleeve",
+          "hint": "普通袖子，贴着手臂，袖口不放大",
+          "keywords": ["fitted sleeve", "set in sleeve", "straight sleeve", "slim sleeve", "regular sleeve"],
+          "weak": ["cap sleeve"]
+        },
+        {
+          "name": "飞飞袖",
+          "en": "flutter sleeve",
+          "hint": "袖子是荷叶边，宽松飘动",
+          "keywords": ["flutter sleeve", "ruffle sleeve", "ruffled sleeve", "ruffle trim sleeve", "angel sleeve", "flounce sleeve", "flounced sleeve", "butterfly sleeve", "petal sleeve", "frill sleeve", "frilled sleeve", "cape sleeve", "tulip sleeve"]
+        },
+        {
+          "name": "喇叭袖",
+          "en": "bell sleeve",
+          "hint": "袖口明显放大成喇叭形",
+          "keywords": ["bell sleeve", "flare sleeve", "flared sleeve", "trumpet sleeve", "flared cuff"]
+        },
+        {"name": "落肩", "en": "drop shoulder", "hint": "肩线落在上臂", "keywords": ["drop shoulder", "dropped shoulder", "batwing", "bat wing", "dolman"]}
+      ]
+    },
+    {
+      "id": "waistline",
+      "key": "w",
+      "label": "腰线",
+      "group": "axes",
+      "ask": "text",
+      "multi_hit": "first",
+      "hint": "腰线的位置",
+      "values": [
+        {
+          "name": "高腰",
+          "en": "empire / high waist",
+          "priority": 2,
+          "keywords": ["empire waist", "empire", "high waist", "high waisted", "raised waist", "empire line"]
+        },
+        {
+          "name": "自然腰",
+          "en": "natural waist",
+          "priority": 1,
+          "keywords": ["natural waist", "tie waist", "waist tie", "belted", "cinched waist", "waist cinch", "elastic waist", "smocked waist", "fitted waist", "drawstring waist"]
+        },
+        {"name": "低腰", "en": "drop waist", "priority": 3, "keywords": ["drop waist", "dropped waist", "low waist", "low waisted"]},
+        {"name": "无腰线", "en": "no waistline", "keywords": ["no waist", "straight cut", "tent dress", "shift dress"]}
+      ]
+    },
+    {
+      "id": "material",
+      "key": "mt",
+      "label": "材质成分",
+      "group": "axes",
+      "ask": "text",
+      "multi_hit": "first",
+      "hint": "面料成分（图上看不出，只从文字取）",
+      "values": [
+        {"name": "棉", "en": "cotton", "priority": 3, "keywords": ["cotton", "organic cotton"]},
+        {"name": "亚麻", "en": "linen", "priority": 4, "keywords": ["linen", "linen blend", "ramie"]},
+        {"name": "涤纶", "en": "polyester", "priority": 1, "keywords": ["polyester"]},
+        {"name": "粘胶人棉", "en": "rayon / viscose", "priority": 2, "keywords": ["rayon", "viscose", "modal", "lyocell", "tencel"]},
+        {"name": "真丝", "en": "silk", "priority": 5, "keywords": ["silk", "mulberry silk"]},
+        {"name": "羊毛", "en": "wool", "priority": 4, "keywords": ["wool", "merino", "cashmere"]},
+        {"name": "尼龙", "en": "nylon", "priority": 1, "keywords": ["nylon"]}
+      ]
+    },
+    {
+      "id": "line",
+      "key": "ln",
+      "label": "线条",
+      "group": "rulers",
+      "ask": "vision",
+      "hint": "柔=曲线、飘逸、荷叶边、收腰；直=直线、硬挺、衬衫感、利落",
+      "values": [
+        {"name": "柔", "weak": ["romantic", "flowy", "feminine"]},
+        {"name": "直", "weak": ["structured", "tailored", "utility", "blazer"]}
+      ]
+    },
+    {
+      "id": "decoration",
+      "key": "dc",
+      "label": "装饰",
+      "group": "rulers",
+      "ask": "vision",
+      "hint": "简=几乎没有装饰；繁=有明显的蕾丝、荷叶边、印花、亮片等装饰",
+      "values": [
+        {"name": "简", "weak": ["minimalist", "minimal", "basic", "simple"]},
+        {"name": "繁"}
+      ]
+    },
+    {
+      "id": "era",
+      "key": "er",
+      "label": "时间感",
+      "group": "rulers",
+      "ask": "vision",
+      "hint": "经典=多年不过时；潮流=近两年流行的元素（Y2K、镂空、不对称等）；拿不准选经典",
+      "values": [
+        {"name": "经典", "weak": ["classic", "vintage", "retro", "timeless"]},
+        {"name": "潮流", "weak": ["y2k", "trendy", "streetwear", "edgy"]}
+      ]
+    },
+    {
+      "id": "fit",
+      "key": "fit",
+      "label": "合身度",
+      "group": "extra",
+      "ask": "both",
+      "multi_hit": "ask",
+      "values": [
+        {"name": "宽松", "keywords": ["loose fit", "oversized", "relaxed fit", "baggy", "loose"]},
+        {"name": "合身", "keywords": ["fitted", "slim fit", "tailored"]},
+        {"name": "贴身", "keywords": ["bodycon", "body con", "tight", "skinny", "body hugging", "figure hugging", "form fitting"]}
+      ]
+    },
+    {
+      "id": "skin",
+      "key": "skin",
+      "label": "露肤度",
+      "group": "extra",
+      "ask": "vision",
+      "hint": "高=露背、露肩、深 V、短裙等露得多；低=长袖长裙包得严",
+      "values": [
+        {"name": "低"},
+        {"name": "中"},
+        {"name": "高", "weak": ["backless", "sexy", "plunge", "cut out", "cutout", "open back"]}
+      ]
+    },
+    {
+      "id": "season",
+      "key": "ss",
+      "label": "季节感",
+      "group": "extra",
+      "ask": "both",
+      "multi_hit": "ask",
+      "values": [
+        {"name": "春夏", "keywords": ["summer", "spring", "sundress", "beach", "vacation", "resort", "beachwear"]},
+        {"name": "秋冬", "keywords": ["fall", "autumn", "winter", "sweater", "velvet", "fleece", "christmas", "thanksgiving"]},
+        {"name": "四季", "keywords": ["all season", "all seasons", "year round", "four seasons", "all year"]}
+      ]
+    },
+    {
+      "id": "body",
+      "key": "bd",
+      "label": "主图模特身材",
+      "group": "extra",
+      "ask": "both",
+      "default": "标准",
+      "hint": "标题没写大码/孕妇就按标准",
+      "values": [
+        {"name": "标准"},
+        {"name": "大码", "keywords": ["plus size", "curvy", "1x", "2x", "3x", "4x", "5x"]},
+        {"name": "孕期", "keywords": ["maternity", "pregnancy", "pregnant", "nursing", "breastfeeding", "bump friendly"]}
+      ]
+    }
+  ],
+  "decorations": {
+    "key": "d",
+    "label": "装饰工艺",
+    "max": 6,
+    "values": [
+      {"name": "lace", "label": "蕾丝", "keywords": ["lace", "lace trim", "lace hem", "lace panel", "lace detail"]},
+      {"name": "embroidery", "label": "刺绣", "keywords": ["embroidery", "embroidered"]},
+      {"name": "ruffle", "label": "荷叶边", "keywords": ["ruffle", "ruffled", "frill", "frilled", "flounce", "flounced", "peplum"]},
+      {"name": "bow", "label": "蝴蝶结", "keywords": ["bow", "bowknot", "bow tie", "bow detail"]},
+      {"name": "smocking", "label": "缩褶", "keywords": ["smocked", "smocking", "shirred", "shirring"]},
+      {"name": "tiered", "label": "层叠", "keywords": ["tiered", "tier", "layered"]},
+      {"name": "fringe", "label": "流苏", "keywords": ["fringe", "tassel"]},
+      {"name": "sequin", "label": "亮片", "keywords": ["sequin", "sequined", "rhinestone", "beaded", "glitter"]},
+      {"name": "cutout", "label": "挖洞", "keywords": ["cut out", "cutout", "keyhole", "cold shoulder"]},
+      {"name": "buttons", "label": "纽扣", "keywords": ["button", "buttoned", "button front", "button down", "button up"]},
+      {"name": "belt", "label": "腰带", "keywords": ["belt", "belted", "sash", "waist tie", "tie waist"]},
+      {"name": "pleats", "label": "褶裥", "keywords": ["pleated", "pleat", "accordion pleat"]},
+      {"name": "ruching", "label": "抽褶", "keywords": ["ruched", "ruching", "gathered"]},
+      {"name": "puff", "label": "泡泡袖", "keywords": ["puff sleeve", "puffed sleeve", "balloon sleeve", "bubble sleeve"]},
+      {"name": "backless", "label": "露背", "keywords": ["backless", "open back", "low back", "cut out back", "cutout back"]},
+      {"name": "tie-back", "label": "后背系带", "keywords": ["tie back", "bow back", "self tie back"]},
+      {"name": "lace-up", "label": "绑带", "keywords": ["lace up", "criss cross", "crisscross", "cross back", "corset back"]},
+      {"name": "slit", "label": "开衩", "keywords": ["slit", "side split", "thigh split", "front split", "split hem", "high slit", "side slit"]},
+      {"name": "pockets", "label": "口袋", "keywords": ["pocket", "with pockets"]},
+      {"name": "wrap", "label": "裹身", "keywords": ["wrap dress", "faux wrap", "wrap front", "wrap style", "wrap around", "surplice"]},
+      {"name": "corset", "label": "胸衣式", "keywords": ["corset", "bustier", "boned"]},
+      {"name": "asymmetric", "label": "不对称", "keywords": ["asymmetric", "asymmetrical", "irregular hem", "high low", "hi lo", "one shoulder"]},
+      {"name": "3d-flower", "label": "立体花", "keywords": ["3d floral", "3d flower", "flower applique", "floral applique", "rosette"]},
+      {"name": "pearl", "label": "珍珠", "keywords": ["pearl", "pearl button"]}
+    ]
+  },
+  "signature_words": ["lace", "floral", "flower", "sequin", "glitter", "sparkle", "puff", "bow", "ribbon", "crochet", "embroider", "eyelet", "ruffle", "smocked", "smocking", "tiered", "shirred", "rosette", "pearl", "tulle", "corset", "bubble", "balloon", "fringe", "tassel", "patchwork", "jacquard"],
+  "negative_words": ["athletic", "tennis", "golf", "sport", "workout", "hoodie", "sweatshirt", "sweater dress", "cardigan", "bolero", "shrug", "jumpsuit", "romper", "two piece", "2 piece", "two-piece", "pajama", "nightgown", "costume", "cosplay"],
+  "derive": [
+    {
+      "if": {"sleeve_length": "无袖"},
+      "set": {"sleeve_shape": "无"}
+    },
+    {
+      "if": {"color_family": "黑"},
+      "set": {"color_value": "深", "color_saturation": "低饱和"}
+    },
+    {
+      "if": {"color_family": "白"},
+      "set": {"color_value": "浅", "color_saturation": "低饱和"}
+    },
+    {
+      "if": {"color_family": "灰"},
+      "set": {"color_saturation": "低饱和"}
+    },
+    {
+      "if": {"color_family": ["米杏", "棕卡其"]},
+      "set": {"color_saturation": "低饱和"},
+      "weak": true
+    }
+  ],
+  "scoring": {
+    "about": "品牌设计语言 × 商品打分（BuddyLove 匹配实跑的公式）。总分 = Σ 权重 × 这一维的值在品牌画像里的亲和度。",
+    "dims": [
+      {"id": "motif", "label": "图案", "weight": 0.22, "axes": ["motif"]},
+      {"id": "texture", "label": "面料", "weight": 0.2, "axes": ["texture"]},
+      {
+        "id": "sleeve",
+        "label": "袖子",
+        "weight": 0.18,
+        "axes": ["sleeve_length", "sleeve_shape"],
+        "fill": {"sleeve_shape": "无"}
+      },
+      {"id": "dress_shape", "label": "裙型", "weight": 0.14, "axes": ["dress_shape"]},
+      {"id": "color", "label": "色彩", "weight": 0.12, "axes": ["color_family", "color_saturation", "color_value"]},
+      {"id": "length", "label": "长度", "weight": 0.1, "axes": ["length"]},
+      {"id": "collar", "label": "领口", "weight": 0.04, "axes": ["collar"]}
+    ],
+    "thresholds": {"a": 0.72, "b": 0.62, "c": 0.5},
+    "signature": {
+      "motif": {"exclude": ["纯色"]},
+      "texture": {"only": ["镂空花型", "亮片闪光", "轻薄透视", "光泽垂坠"]}
+    },
+    "exclude": {"garment_type": ["连体裤", "套装"]}
+  },
+  "funnel": {"about": "漏斗第 1 轮“打标可行性”看的核心轴，至少打出 3 个才往下走", "core": ["length", "dress_shape", "texture", "motif", "sleeve_length"]}
+}

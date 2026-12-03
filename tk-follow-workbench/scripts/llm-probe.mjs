@@ -241,8 +241,8 @@ const text = tagFromText(tagTitle);
 const fields = planFields(text);
 const tagOnce = async (llm) => {
   const t = Date.now();
-  const reply = await llm.chat([{ role: 'system', content: visionSystemPrompt() }, { role: 'user', content: [{ type: 'image_url', image_url: { url: tagImage, detail: 'low' } }, { type: 'text', text: visionUserText({ title: tagTitle, text, fields }) + (chosen.suffix || '') }] }], { vision: true, json: true, schema: visionSchema(fields), maxTokens: config.vlm.maxTokens, temperature: 0.1 });
-  return { reply, parsed: parseVisionTags(reply.json), seconds: (Date.now() - t) / 1000 };
+  const reply = await llm.chat([{ role: 'system', content: visionSystemPrompt() }, { role: 'user', content: [{ type: 'image_url', image_url: { url: tagImage, detail: 'low' } }, { type: 'text', text: visionUserText({ title: tagTitle, text, fields }) + (chosen.suffix || '') }] }], { vision: true, json: true, schema: visionSchema(fields, { text }), maxTokens: config.vlm.maxTokens, temperature: 0.1 });
+  return { reply, parsed: parseVisionTags(reply.json, undefined, fields), seconds: (Date.now() - t) / 1000 };
 };
 let perItem = null;
 try {
@@ -253,12 +253,12 @@ try {
   (r.parsed.keys.length >= fields.length - 6 ? ok : bad)(`${r.seconds.toFixed(1)} 秒，输出 ${r.reply.outputTokens} token，问了 ${fields.length - 3} 个键、拿到 ${r.parsed.keys.length} 个（JSON 方式：${r.reply.jsonMode}）`);
   info(`模型原文：${short(r.reply.text, 200)}`);
   info(`合并结果：${Object.entries(merged.axes).map(([k, v]) => `${k}=${v.value}`).join(' ')}；尺子 ${Object.values(merged.rulers).join('')}；待复核 ${merged.review.join('、') || '无'}`);
-  // 看模型是看图还是抄标题：标题关键词也判断了、又让模型看图判断的轴，各自给了什么
-  const both = Object.keys(r.parsed.axes).filter((a) => text.axes[a]);
-  if (both.length) {
-    const same = both.filter((a) => text.axes[a].value === r.parsed.axes[a].value);
-    info(`标题关键词也判断了的 ${both.length} 个轴：和图判一致 ${same.length} 个（${same.join('、') || '无'}），不一致 ${both.length - same.length} 个（${both.filter((a) => !same.includes(a)).map((a) => `${a} 图判 ${r.parsed.axes[a].value} / 标题 ${text.axes[a].value}`).join('、') || '无'}）`);
-    result.steps.tag.titleAgreement = { axes: both.length, same: same.length };
+  // 标题只给了线索（弱命中 / 候选）的轴：模型看图后答了什么
+  const hinted = Object.keys(r.parsed.axes).filter((a) => text.axes[a]?.weak);
+  if (hinted.length) {
+    const same = hinted.filter((a) => text.axes[a].value === r.parsed.axes[a].value || (text.axes[a].candidates || []).includes(r.parsed.axes[a].value));
+    info(`标题只给了线索的 ${hinted.length} 个轴：模型答在线索里 ${same.length} 个，另外判了 ${hinted.length - same.length} 个（${hinted.filter((a) => !same.includes(a)).map((a) => `${a} 图判 ${r.parsed.axes[a].value} / 标题线索 ${(text.axes[a].candidates || [text.axes[a].value]).join('/')}`).join('、') || '无'}）`);
+    result.steps.tag.titleHints = { axes: hinted.length, same: same.length };
   }
 } catch (error) {
   bad(`打标失败：${short(error.message, 240)}`);

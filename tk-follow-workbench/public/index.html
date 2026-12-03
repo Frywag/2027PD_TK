@@ -120,12 +120,17 @@ async function renderEvents() {
 async function openSettings(isNew = false) {
   config = config || await api('/api/config');
   const { brands, threshold } = await api('/api/brands');
-  const p = isNew ? { name: '', category: '连衣裙', brandIds: brands.filter((b) => b.target).map((b) => b.id), params: {} } : project;
+  const libs = config.taxonomies || [];
+  const p = isNew ? { name: '', category: '连衣裙', brandIds: brands.filter((b) => b.target).map((b) => b.id), params: { taxonomy: config.defaultTaxonomy } } : project;
+  // 项目用哪个品类标签库：存了 id 用 id，老项目按品类名/别名认
+  const libOf = (x) => libs.find((t) => t.id === x.params?.taxonomy) || libs.find((t) => [t.id, t.name, ...(t.aliases || [])].includes(x.category)) || libs.find((t) => t.id === config.defaultTaxonomy);
   const f = { ...{ window: 90, topN: 1000, minSales: 1, minSales30d: 1, priceMin: '', priceMax: '' }, ...(p.params.filter || {}) };
   const fu = { ...config.funnel.defaults, ...(p.params.funnel || {}) };
   const input = (name, value, type = 'text', extra = {}) => h('input', { name, value: value ?? '', type, ...extra });
   const form = h('form.col',
-    h('div.grid2', h('label.field', h('span', '项目名'), input('name', p.name)), h('label.field', h('span', '品类'), input('category', p.category))),
+    h('div.grid2', h('label.field', h('span', '项目名'), input('name', p.name)),
+      h('label.field', h('span', '品类（打标用哪个标签库）'), h('select', { name: 'taxonomy' }, libs.map((t) => h('option', { value: t.id, selected: libOf(p)?.id === t.id }, t.name))),
+        h('span.small.muted', '没有想要的品类？去 ', h('a', { href: '/taxonomies.html', target: '_blank' }, '标签库'), ' 加一个'))),
     h('div.field', h('span.small.muted', `目标品牌（中位价 ≥ $${threshold} 的默认勾选；每个品牌各跑一遍漏斗）`),
       h('div.chips', brands.map((b) => h('label.inline.tag', { title: b.languageSummary?.text || '还没有设计语言' }, h('input', { type: 'checkbox', name: 'brand', value: b.id, checked: p.brandIds.includes(b.id) }), `${b.name} $${b.medianPrice ?? '?'}${b.languageSummary ? ' ✓' : ''}`)))),
     h('h3', '步骤 2 筛选'),
@@ -149,8 +154,9 @@ async function openSettings(isNew = false) {
     const fd = new FormData(form);
     const n = (k) => (fd.get(k) === '' || fd.get(k) == null ? null : Number(fd.get(k)));
     const body = {
-      name: fd.get('name'), category: fd.get('category'), brandIds: fd.getAll('brand'),
+      name: fd.get('name'), category: libs.find((t) => t.id === fd.get('taxonomy'))?.name || p.category, brandIds: fd.getAll('brand'),
       params: {
+        taxonomy: fd.get('taxonomy') || undefined,
         filter: { window: n('window'), topN: n('topN'), minSales: n('minSales'), minSales30d: n('minSales30d'), priceMin: n('fPriceMin'), priceMax: n('fPriceMax') },
         funnel: { priceMin: n('priceMin'), priceMax: n('priceMax'), priceGap: n('priceGap'), creatorsMin: n('creatorsMin'), listedDaysMin: n('listedDaysMin'), springMin: n('springMin'), badShareMax: n('badShareMax'), vetoHolidays: fd.get('vetoHolidays') === 'on', twoMediumToPool: fd.get('twoMediumToPool') === 'on', lateListingCutoff: fd.get('lateListingCutoff') || '' },
         styleCodePrefix: fd.get('styleCodePrefix') || 'QYFTK',

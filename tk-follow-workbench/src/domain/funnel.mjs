@@ -22,6 +22,10 @@ export const DEFAULT_PARAMS = {
   vetoWords: ['bodycon', 'corset', 'shapewear', 'costume', 'cosplay', 'sheath'],
 };
 
+export const FUNNEL_CORE = ['length', 'dress_shape', 'texture', 'motif', 'sleeve_length'];
+/** 一个品类标签库在漏斗第 1 轮看哪些核心轴。 */
+export const funnelCoreOf = (tx) => (tx?.funnel?.core?.length ? tx.funnel.core : (tx?.core?.length ? tx.core : FUNNEL_CORE));
+
 export const ROUNDS = [
   { key: 'taggable', no: 1, name: '打标可行性', mode: 'auto' },
   { key: 'language', no: 2, name: '语言匹配', mode: 'auto' },
@@ -94,7 +98,7 @@ const grade3 = (value, strong, medium) => (value >= strong ? '强' : value >= me
  */
 export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
   const p = { ...DEFAULT_PARAMS, ...params };
-  const { product = {}, tags = {}, grid = {}, match = {}, brand = {}, manual = {} } = input;
+  const { product = {}, tags = {}, grid = {}, match = {}, brand = {}, manual = {}, coreAxes = FUNNEL_CORE } = input;
   const flat = flatAxes(tags);
   const title = String(product.title || '');
   const price = Number(product.price) || 0;
@@ -103,12 +107,14 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
   const [R1, R2, R3, R4, R5, R6, R7, R8] = ROUNDS;
 
   // 1 打标可行性
-  const coreKnown = ['length', 'dress_shape', 'texture', 'motif', 'sleeve_length'].filter((a) => flat[a]).length;
+  // 核心轴由品类标签库决定（库里 funnel.core，没写就用库的核心轴）；连衣裙是 裙长/裙型/面料/图案/袖长，至少打出 3 个
+  const coreKnown = coreAxes.filter((a) => flat[a]).length;
+  const coreNeed = Math.min(3, coreAxes.length);
   // 已经看图打过标的（视觉模型或导入的看图结果）不要求库里还有主图链接
   const seenImage = tags.vision || Object.values(tags.axes || {}).some((a) => ['vision', 'both', 'imported', 'manual'].includes(a?.source));
   let r = push(R1, !product.cover_url && !(product.images || []).length && !seenImage
     ? { result: 'fail', reason: '没有主图' }
-    : coreKnown < 3 ? { result: 'fail', reason: `打标不全（核心轴只打出 ${coreKnown} 个），先补打标` } : { result: 'pass', reason: `核心轴 ${coreKnown}/5` });
+    : coreKnown < coreNeed ? { result: 'fail', reason: `打标不全（核心轴只打出 ${coreKnown} 个），先补打标` } : { result: 'pass', reason: `核心轴 ${coreKnown}/${coreAxes.length}` });
   if (r.result !== 'pass') return finish(rounds, '出局', r.reason);
 
   // 2 语言匹配

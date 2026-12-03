@@ -21,10 +21,11 @@ import { buildXlsx, zipFiles } from './lib/xlsx.mjs';
 import { toCsv } from './lib/csv.mjs';
 import { csvObjects } from './lib/csv.mjs';
 import { SEED_BRANDS, isTarget, DEFAULT_MEDIAN_THRESHOLD } from './domain/brands.mjs';
-import { AXES, RULERS, EXTRA, flatAxes } from './domain/tagging.mjs';
+import { AXES, RULERS, EXTRA, flatAxes, tagFromText, planFields, visionUserText, textSettled } from './domain/tagging.mjs';
+import { createTaxonomyRegistry, editorView, templateTaxonomy, validateTaxonomy, parseTaxonomyInput, compileTaxonomy, summarize, TaxonomyError, GROUPS, ASK } from './domain/taxonomy.mjs';
 import { profileFromScoredRows, describeLanguage, scoreProduct, TIER } from './domain/matching.mjs';
 import { CROWDS, SCENES, STYLES, DRESS_CODES, ENVS, assignGrid } from './domain/grid.mjs';
-import { ROUNDS, DEFAULT_PARAMS as FUNNEL_DEFAULTS, evaluateProduct, funnelSummary } from './domain/funnel.mjs';
+import { ROUNDS, DEFAULT_PARAMS as FUNNEL_DEFAULTS, evaluateProduct, funnelSummary, funnelCoreOf } from './domain/funnel.mjs';
 import { parseProductFile, normalizeProduct, EXCEL_ID_REASON } from './domain/products.mjs';
 import { PRICING_DEFAULTS, TAIL_TIERS, pricingDecision, competitorStats } from './domain/pricing.mjs';
 import { PROMPT_TEMPLATES, fusionDefaults, fusionReadiness, fusionFileName } from './domain/fusion.mjs';
@@ -74,7 +75,9 @@ export function createApp(config, overrides = {}) {
     },
   });
   monitor = createMonitor({ ego, store, config, llm, seedream, jobs, imageHost });
-  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify });
+  const taxonomies = overrides.taxonomies || createTaxonomyRegistry({ userDir: join(config.dataDir, 'taxonomies') });
+  const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
+  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies });
 
   // ---------- SSE ----------
   const liveClients = new Set();
@@ -143,6 +146,7 @@ export function createApp(config, overrides = {}) {
   route('GET', '/api/config', () => ({
     ...publicConfig(config),
     steps: STEPS, axes: AXES, rulers: RULERS, extra: EXTRA,
+    taxonomies: taxonomies.list().map((t) => ({ id: t.id, name: t.name, aliases: t.aliases })), defaultTaxonomy: taxonomies.getDefault().id,
     grid: { crowds: CROWDS.map((c) => ({ key: c.key, en: c.en })), dressCodes: DRESS_CODES, envs: ENVS, scenes: SCENES, styles: STYLES },
     funnel: { rounds: ROUNDS, defaults: FUNNEL_DEFAULTS },
     pricing: { defaults: PRICING_DEFAULTS, tailTiers: TAIL_TIERS },
@@ -204,7 +208,7 @@ export function createApp(config, overrides = {}) {
   });
   route('GET', '/api/projects/:id', (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
-    return { project: { ...project, params: { ...project.params, echotikDetail: detailParamsFor(project) } }, steps: projectSteps({ store, repo, project, threshold: threshold() }), brands: repo.listBrands().filter((b) => project.brandIds.includes(b.id)).map(brandSummary) };
+    return { project: { ...project, params: { ...project.params, echotikDetail: detailParamsFor(project) } }, taxonomy: editorView(projectTaxonomy(project)), steps: projectSteps({ store, repo, project, threshold: threshold() }), brands: repo.listBrands().filter((b) => project.brandIds.includes(b.id)).map(brandSummary) };
   }, { write: false });
   route('PUT', '/api/projects/:id', async (ctx) => {
     need(repo.getProject(ctx.params.id), '项目不存在');
@@ -212,6 +216,68 @@ export function createApp(config, overrides = {}) {
     const allowed = Object.fromEntries(Object.entries(body).filter(([k]) => ['name', 'category', 'notes', 'brandIds', 'params', 'status', 'stepState'].includes(k)));
     return { project: repo.updateProject(ctx.params.id, allowed) };
   });
+
+  // ----- 品类标签库 -----
+  const usage = () => {
+    const by = {};
+    for (const p of repo.listProjects()) { const id = projectTaxonomy(p).id; (by[id] ||= []).push(p.name); }
+    return by;
+  };
+  route('GET', '/api/taxonomies', () => {
+    const used = usage();
+    return { taxonomies: taxonomies.list().map((t) => ({ ...t, projects: used[t.id] || [] })), problems: taxonomies.problems(), defaultId: taxonomies.getDefault().id, groups: GROUPS, ask: ASK };
+  }, { write: false });
+  route('GET', '/api/taxonomies/template', (ctx) => {
+    ctx.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': contentDisposition('标签库模板.json') });
+    ctx.res.end(`${JSON.stringify(templateTaxonomy(), null, 2)}\n`);
+  }, { write: false });
+  route('GET', '/api/taxonomies/:id', (ctx) => {
+    const tx = need(taxonomies.get(ctx.params.id), '没有这个标签库');
+    return { summary: { ...summarize(tx), overrides: Boolean(tx.overrides) }, raw: tx.raw, projects: usage()[tx.id] || [] };
+  }, { write: false });
+  route('GET', '/api/taxonomies/:id/download', (ctx) => {
+    const tx = need(taxonomies.get(ctx.params.id), '没有这个标签库');
+    ctx.res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'content-disposition': contentDisposition(`${tx.id}_${tx.name}_标签库.json`) });
+    ctx.res.end(`${JSON.stringify(tx.raw, null, 2)}\n`);
+  }, { write: false });
+  /** 只检查不保存：上传前先看有没有问题，顺便用几个标题试打一下。 */
+  route('POST', '/api/taxonomies/validate', async (ctx) => {
+    const body = await jsonBody(ctx.req, 4 * 1024 * 1024);
+    let json;
+    try { json = parseTaxonomyInput(body.json ?? body.text); } catch (e) { return { ok: false, errors: e.errors || [e.message], warnings: [] }; }
+    const { errors, warnings } = validateTaxonomy(json);
+    const existing = json?.id ? taxonomies.get(json.id) : null;
+    return { ok: !errors.length, errors, warnings, summary: errors.length ? null : summarize(compileTaxonomy(json, { source: 'user' })), replaces: existing ? { id: existing.id, name: existing.name, source: existing.source } : null };
+  }, { write: false });
+  route('POST', '/api/taxonomies', async (ctx) => {
+    const body = await jsonBody(ctx.req, 4 * 1024 * 1024);
+    try {
+      const tx = taxonomies.save(body.json ?? body.text);
+      store.event('TAXONOMY_SAVED', `${tx.name}（${tx.id}）`, { actor: actor(ctx) });
+      return { summary: summarize(tx), warnings: tx.warnings };
+    } catch (e) {
+      if (e instanceof TaxonomyError) throw badRequest(e.message);
+      throw e;
+    }
+  });
+  route('DELETE', '/api/taxonomies/:id', (ctx) => {
+    const r = taxonomies.remove(ctx.params.id);
+    if (!r.removed) throw badRequest(r.builtin ? '内置标签库不能删（可以上传同 id 的库覆盖它）' : '没有这个标签库');
+    store.event('TAXONOMY_REMOVED', ctx.params.id, { actor: actor(ctx) });
+    return r;
+  });
+  /** 用一个标题试打：标题直接定下哪些轴、哪些要模型看、模型会收到什么。 */
+  route('POST', '/api/taxonomies/:id/test', async (ctx) => {
+    const tx = need(taxonomies.get(ctx.params.id), '没有这个标签库');
+    const { title = '', description = '' } = await jsonBody(ctx.req, 256 * 1024);
+    const text = tagFromText(title, description, tx);
+    const fields = planFields(text, { tx });
+    return {
+      axes: tx.axisList.map((id) => ({ id, label: tx.axes[id].label, group: tx.axes[id].group, ask: tx.axes[id].ask, key: tx.keyOf[id], ...(text.all[id] || {}), settled: textSettled(text.all[id]), asked: fields.includes(tx.keyOf[id]) })),
+      decorations: text.decorations, signatureWords: text.signatureWords, negativeWords: text.negativeWords,
+      fields, userText: visionUserText({ title, description, text, fields, tx }),
+    };
+  }, { write: false });
 
   // ----- 品牌（步骤 1） -----
   const brandStats = () => repo.brandStats();
@@ -340,11 +406,14 @@ export function createApp(config, overrides = {}) {
   route('PUT', '/api/products/:id/tags', async (ctx) => {
     const product = need(repo.getProduct(ctx.params.id), '商品不存在');
     const body = await jsonBody(ctx.req);
-    const tags = { ...product.tags, axes: { ...(product.tags.axes || {}) }, rulers: { ...(product.tags.rulers || {}), ...(body.rulers || {}) } };
+    const project = body.projectId ? repo.getProject(body.projectId) : null;
+    const tx = taxonomies.resolve({ id: product.tags?.taxonomy || project?.params?.taxonomy, category: project?.category });
+    const tags = { ...product.tags, taxonomy: tx.id, axes: { ...(product.tags.axes || {}) }, rulers: { ...(product.tags.rulers || {}), ...(body.rulers || {}) } };
     for (const [axis, value] of Object.entries(body.axes || {})) {
-      if (!AXES[axis]) continue;
+      const def = tx.axes[axis];
+      if (!def || def.group !== 'axes') continue;
       if (!value) delete tags.axes[axis];
-      else if (AXES[axis].values.includes(value)) tags.axes[axis] = { value, conf: 1, source: 'manual' };
+      else if (def.values.includes(value)) tags.axes[axis] = { value, conf: 1, source: 'manual' };
     }
     if ('sellingPoint3s' in body) tags.sellingPoint3s = body.sellingPoint3s;
     tags.review = (tags.review || []).filter((a) => !(a in (body.axes || {})));
@@ -554,7 +623,7 @@ export function createApp(config, overrides = {}) {
       else manual[body.round] = { ...(manual[body.round] || {}), ...(body.result ? { result: body.result } : {}), ...(body.checks ? { checks: { ...(manual[body.round]?.checks || {}), ...body.checks } } : {}), note: body.note ?? manual[body.round]?.note ?? '', by: actor(ctx), at: new Date().toISOString() };
     }
     const match = scoreProduct(product.tags, brand.language || {});
-    const res = evaluateProduct({ product, tags: product.tags, grid: product.grid, match, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual, monthly: product.monthly, reviews: product.reviewStats }, project.params.funnel || {});
+    const res = evaluateProduct({ product, tags: product.tags, grid: product.grid, match, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual, monthly: product.monthly, reviews: product.reviewStats, coreAxes: funnelCoreOf(projectTaxonomy(project)) }, project.params.funnel || {});
     repo.saveFunnel(project.id, brand.id, product.id, res, manual);
     store.event('FUNNEL_MANUAL', `${product.id} ${body.round || ''} → ${res.destination}`, { projectId: project.id, actor: actor(ctx) });
     return { funnel: repo.getFunnel(project.id, brand.id, product.id), match };
@@ -584,7 +653,7 @@ export function createApp(config, overrides = {}) {
     return { selections: created };
   });
   route('GET', '/api/selections/:id', (ctx) => {
-    const context = need(selectionContext(repo, ctx.params.id), '打样名单里没有这款');
+    const context = need(selectionContext(repo, ctx.params.id, taxonomies), '打样名单里没有这款');
     const generations = repo.listGenerations({ selectionId: ctx.params.id });
     const assets = repo.listAssets(ctx.params.id);
     // 已保存的档案：自动字段和 TK 评论（采到详情页评论后补空白项，人工改过的不动）按最新数据重算
@@ -654,19 +723,19 @@ export function createApp(config, overrides = {}) {
   route('PUT', '/api/selections/:id/copy', async (ctx) => {
     const sel = need(repo.getSelection(ctx.params.id), '打样名单里没有这款');
     const body = await jsonBody(ctx.req);
-    const context = selectionContext(repo, sel.id);
+    const context = selectionContext(repo, sel.id, taxonomies);
     const dossier = buildDossier({ ...context, existing: { ...(sel.copy?.dossier || {}), ...(body.dossier || {}) } });
     const warnings = complianceCheck(dossier.sellingPoints, { brandNames: repo.listBrands().map((b) => b.name) });
     return { selection: repo.updateSelection(sel.id, { copy: { ...sel.copy, dossier, warnings, editedBy: actor(ctx), editedAt: new Date().toISOString() } }), warnings };
   });
   route('GET', '/api/selections/:id/dossier.xlsx', (ctx) => {
-    const context = need(selectionContext(repo, ctx.params.id), '打样名单里没有这款');
+    const context = need(selectionContext(repo, ctx.params.id, taxonomies), '打样名单里没有这款');
     const dossier = buildDossier({ ...context, existing: context.selection.copy?.dossier || {} });
     const name = `${context.selection.styleCode}_产品档案_${new Date().toISOString().slice(0, 10)}.xlsx`;
     sendFile(ctx.res, 200, dossierXlsx(dossier, { title: context.product.cn_name || context.product.title || context.selection.styleCode }), { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', filename: name, fallback: 'dossier.xlsx' });
   }, { write: false });
   route('GET', '/api/selections/:id/package.zip', (ctx) => {
-    const context = need(selectionContext(repo, ctx.params.id), '打样名单里没有这款');
+    const context = need(selectionContext(repo, ctx.params.id, taxonomies), '打样名单里没有这款');
     const sel = context.selection;
     const files = {};
     const assets = repo.listAssets(sel.id);

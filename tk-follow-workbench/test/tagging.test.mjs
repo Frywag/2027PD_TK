@@ -1,4 +1,4 @@
-// 打标 v2：短键输出、文字可信轴、复核、自适应抽样、LM Studio 原生接口、图床、按图片内容缓存。
+// 打标 v3：标题优先 + 品类标签库、短键输出、候选、复核、自适应抽样、LM Studio 原生接口、图床、按图片内容缓存。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
   tagFromText, planFields, parseVisionTags, mergeTags, recheckPlan, needsVision, visionSchema, visionUserText, visionSystemPrompt,
-  createConvergence, interleave, estimateVisionMinutes, estimateVisionCost, TEXT_TRUSTED,
+  createConvergence, interleave, estimateVisionMinutes, estimateVisionCost, KEYS,
 } from '../src/domain/tagging.mjs';
 import { createLlm, toLmstudioInput, lmstudioOrigin } from '../src/providers/llm.mjs';
 import { createImageHost } from '../src/providers/image-host.mjs';
@@ -19,36 +19,57 @@ import { makePng } from './helpers/mock-upstream.mjs';
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const jsonRes = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-test('打标 v2：文字可信的轴有就不问、短键解析、冲突时按轴听文字或听图', () => {
+test('打标 v3：标题定下的轴不问；只说到大类的给候选；含糊的弱命中照问、模型答了听模型', () => {
   const text = tagFromText('Women Floral Lace Puff Sleeve Mini Dress V Neck A-Line');
-  assert.equal(text.axes.length.hit, 'mini', '记下命中的关键词，给模型当参考');
+  assert.equal(text.taxonomy, 'dress');
+  assert.equal(text.axes.length.value, '大腿中');
+  assert.equal(text.axes.length.hit, 'mini', '记下命中的关键词');
+  assert.equal(text.axes.collar.value, 'V领');
+  assert.equal(text.axes.sleeve_shape.value, '蓬起袖');
+  assert.equal(text.axes.dress_shape.value, '收腰扩摆');
+  assert.deepEqual(text.axes.motif.candidates, ['大花卉', '小碎花'], 'floral 不分大花小花：两个都是候选');
+  assert.equal(text.axes.texture.weak, true, '单独一个 lace 可能只是花边：弱命中');
+  assert.equal(text.axes.sleeve_length.weak, true, 'puff sleeve 多半是短袖，但不一定');
   const fields = planFields(text);
-  assert.ok(!fields.includes('l') && !fields.includes('t') && !fields.includes('g'), '裙长、面料、品类文字已有，不问');
-  assert.ok(fields.includes('n') && fields.includes('m') && fields.includes('sl'), '领口、图案以图为准照问；袖长文字没有也问');
-  assert.deepEqual(planFields(text, { all: true }).length, 21);
-  const user = visionUserText({ title: 'Mini Dress', text, fields });
-  assert.match(user, /要输出的键：s,m,/);
+  for (const k of ['l', 'n', 'sh', 's', 'g', 'bd']) assert.ok(!fields.includes(k), `${k} 标题已定（或有默认值），不问`);
+  for (const k of ['m', 't', 'sl', 'c', 'ln', 'dc', 'er', 'skin', 'd', 'sp', 'u']) assert.ok(fields.includes(k), `${k} 要问`);
+  assert.ok(!fields.includes('w') && !fields.includes('mt'), '只从文字取的轴（腰线、材质）从不问模型');
+  assert.equal(planFields(text, { all: true }).filter((k) => KEYS[k]).length, 18);
+  const user = visionUserText({ title: 'x', text, fields });
   assert.match(user, /标题已确定（不用输出）：[^\n]*裙长=大腿中（mini）/);
-  assert.ok(!/V领|大花卉|蓬起袖/.test(user), '要模型看图判断的轴不给文字答案，免得照抄');
+  assert.match(user, /候选：m 只在 大花卉\/小碎花 里选/);
+  assert.match(user, new RegExp(`要输出的键：${fields.join(',')}`));
+  assert.deepEqual(visionSchema(fields, { text }).properties.m.enum, ['大花卉', '小碎花'], '候选写进 json_schema，模型只能在里面选');
+  assert.ok(visionSchema(fields).properties.m.enum.length > 10);
   assert.ok(visionSystemPrompt().includes('n 领口：V领/圆领'));
+  assert.match(visionSystemPrompt(), /标题是卖家写的卖点/);
 
-  const v = parseVisionTags({ l: '及膝', n: '方领', m: '小碎花', c: '粉', ln: '柔', ss: '秋冬', d: ['lace', 'ruffle'], sp: false, u: ['m'], x: 'ignored', s: '火星裙' });
-  assert.equal(v.axes.collar.value, '方领');
-  assert.equal(v.axes.dress_shape, undefined, '词表外的值丢掉');
+  const v = parseVisionTags({ m: '小碎花', t: '镂空花型', sl: '五分袖', n: '方领', c: '粉', ln: '柔', ss: '秋冬', d: ['lace', 'ruffle', 'nonsense'], sp: false, u: ['c'], s: '火星裙' }, undefined, fields);
+  assert.equal(v.axes.collar, undefined, '没问的键模型多答了也不要');
+  assert.equal(v.axes.dress_shape, undefined, '没问的键不要');
   assert.equal(v.rulers.line, '柔');
-  assert.equal(v.extra.season, '秋冬');
-  assert.deepEqual(v.unsure, ['motif']);
-  assert.equal(v.sellingPoint3s, false);
+  assert.deepEqual(v.decorations, ['lace', 'ruffle'], '词表外的装饰丢掉');
+  assert.deepEqual(v.unsure, ['color_family']);
   const merged = mergeTags(text, v);
-  assert.equal(merged.axes.length.value, '大腿中', '裙长冲突听文字（下摆常被裁掉）');
-  assert.equal(merged.axes.length.alt, '及膝');
-  assert.equal(merged.axes.collar.value, '方领', '领口冲突听图');
-  assert.equal(merged.axes.motif.value, '大花卉', '模型自己说拿不准的轴听文字');
-  assert.deepEqual(merged.review.sort(), ['collar', 'length', 'motif']);
+  assert.equal(merged.taxonomy, 'dress');
+  assert.equal(merged.axes.collar.value, 'V领', '标题定下的不动');
+  assert.equal(merged.axes.length.value, '大腿中');
+  assert.equal(merged.axes.motif.value, '小碎花', '候选里的答案听模型');
+  assert.equal(merged.axes.motif.source, 'vision');
+  assert.equal(merged.axes.texture.source, 'both', '弱命中和模型一致');
+  assert.equal(merged.axes.sleeve_length.value, '五分袖', '弱命中被模型推翻');
+  assert.equal(merged.extra.body, '标准', '模特身材默认标准');
+  assert.equal(merged.extra.season, '秋冬');
+  assert.deepEqual(merged.review, []);
   assert.equal(needsVision(merged), false);
-  assert.equal(needsVision(mergeTags(tagFromText('Solid Satin Maxi V Neck Sleeveless A-Line Dress'), null)), true, '风格尺子只能看图：没看过图的都要看');
-  for (const axis of TEXT_TRUSTED) assert.ok(['garment_type', 'length', 'texture', 'sleeve_length'].includes(axis));
-
+  // 候选外的答案：标题说 floral，模型说纯色 → 仍按标题的候选，记待复核
+  const off = mergeTags(text, parseVisionTags({ m: '纯色', u: [] }));
+  assert.equal(off.axes.motif.value, '大花卉');
+  assert.equal(off.axes.motif.alt, '纯色');
+  assert.deepEqual(off.review, ['motif']);
+  // 人工改过的不动
+  const manual = mergeTags(text, v, { axes: { motif: { value: '条纹', source: 'manual' } } });
+  assert.equal(manual.axes.motif.value, '条纹');
   // 旧版长格式照样认
   const legacy = parseVisionTags({ axes: { collar: { value: 'V领', conf: 0.9 } }, rulers: { era: '潮流' }, fit: '宽松', decorations: ['bow'], selling_point_3s: true });
   assert.equal(legacy.axes.collar.value, 'V领');
@@ -57,30 +78,60 @@ test('打标 v2：文字可信的轴有就不问、短键解析、冲突时按�
   assert.deepEqual(legacy.decorations, ['bow']);
 });
 
-test('复核：只就争议的轴再问一次，结果覆盖并清掉待复核', () => {
-  const text = tagFromText('Floral Mini Dress V Neck');
-  const merged = mergeTags(text, parseVisionTags({ n: '方领', m: '大花卉', u: [] }));
+test('连衣裙库的关键词：推导、忽略词、包含关系、描述只算弱', () => {
+  const val = (t, d = '') => Object.fromEntries(Object.entries(tagFromText(t, d).all).map(([a, x]) => [a, x.value]));
+  const black = tagFromText('Sleeveless Black Satin Maxi Dress');
+  assert.equal(black.all.sleeve_shape.value, '无', '无袖 → 袖型 无');
+  assert.equal(black.all.color_value.value, '深', '黑 → 深');
+  assert.equal(black.all.color_saturation.value, '低饱和');
+  assert.ok(!planFields(black).some((k) => ['sh', 'cv', 'cs', 'c', 'sl', 'l', 't'].includes(k)));
+  assert.equal(val('【Black Friday】Women\'s Red Halter Dress').color_family, '红', 'Black Friday 不是黑色');
+  assert.equal(val('Deep V Neck Chiffon Dress').color_value, undefined, 'Deep V 不是深色');
+  const lace = tagFromText('Lace-Up Backless Satin Mini Dress');
+  assert.equal(lace.all.texture.value, '光泽垂坠', 'lace-up 是绑带不是蕾丝');
+  assert.ok(lace.decorations.includes('lace-up') && lace.decorations.includes('backless') && !lace.decorations.includes('lace'));
+  assert.equal(val('Ditsy Floral Print Dress').motif, '小碎花');
+  assert.equal(tagFromText('Ditsy Floral Print Dress').all.motif.candidates, undefined, 'ditsy floral 已经说清楚了');
+  assert.equal(val('Solid/Print Swing Dress, Check Size Chart').motif, undefined, '“Solid/Print” 是有两种款，不算纯色');
+  assert.equal(val('Women Mini Floral Maxi Dress').length, '及踝', 'mini floral 是小碎花，不是短裙');
+  assert.equal(val('Long Sleeve Dress').length, undefined, 'long sleeve 不是长裙');
+  assert.equal(val('Long Summer Dress').length, '及踝');
+  assert.equal(val('Short Sleeve Shirt Dress').garment_type, '衬衫裙', 'shirt dress 包住 dress');
+  assert.equal(val('3/4 Puff Sleeves Boho Dress').sleeve_length, '七分袖');
+  assert.equal(val('Flounce Sleeve Dress').sleeve_shape, '飞飞袖');
+  assert.equal(val('Cotton-Elastane Stripe Polo Dress').color_family, undefined, 'Elastane 里的 tan 不是棕色');
+  assert.equal(val('Plus Size Floral Dress').body, '大码');
+  const desc = tagFromText('The Fiona Dress', 'A flowy midi dress with puff sleeves. Available in black, white and pink.');
+  assert.equal(desc.all.length.weak, true, '只在描述里出现：弱命中，照样问模型');
+  assert.equal(desc.all.color_family, undefined, '主色不看描述（描述常把所有颜色都列一遍）');
+});
+
+test('复核：模型拿不准的核心轴 ≥2 个才复核；复核结果覆盖并清掉待复核', () => {
+  const text = tagFromText('Floral Dress');
+  const once = mergeTags(text, parseVisionTags({ n: '方领', s: '收腰扩摆', m: '大花卉', u: ['n'] }));
+  assert.deepEqual(recheckPlan(once), [], '只有一个拿不准：不复核');
+  const merged = mergeTags(text, parseVisionTags({ n: '方领', s: '收腰扩摆', m: '大花卉', u: ['n', 's'] }));
   const plan = recheckPlan(merged);
-  assert.deepEqual(plan.map((p) => p.key), ['n']);
-  assert.match(plan[0].note, /图判 方领，文字说 V领/);
-  const user = visionUserText({ title: 'x', recheck: plan });
-  assert.match(user, /要输出的键：n,u/);
-  const after = mergeTags(text, null, merged, parseVisionTags({ n: 'V领', u: [] }));
+  assert.deepEqual(plan.map((p) => p.key).sort(), ['n', 's']);
+  assert.match(plan[0].note, /初判 .*，拿不准/);
+  assert.match(visionUserText({ title: 'x', recheck: plan }), /要输出的键：(n,s|s,n),u/);
+  const after = mergeTags(text, null, merged, parseVisionTags({ n: 'V领', s: '直落不扩', u: [] }));
   assert.equal(after.axes.collar.value, 'V领');
   assert.equal(after.axes.collar.source, 'recheck');
-  assert.deepEqual(after.review, []);
+  assert.equal(after.axes.collar.alt, '方领');
   assert.equal(after.rechecked, true);
   assert.deepEqual(recheckPlan(after), [], '复核过的不再复核');
-  // 只有一个拿不准、没有冲突：不复核
-  assert.deepEqual(recheckPlan(mergeTags(tagFromText('Dress'), parseVisionTags({ n: '方领', u: ['n'] }))), []);
-  // 拿不准 ≥2：复核
-  assert.equal(recheckPlan(mergeTags(tagFromText('Dress'), parseVisionTags({ n: '方领', s: '收腰扩摆', u: ['n', 's'] }))).length, 2);
+  // 候选外的答案进待复核，复核时同样只在候选里选
+  const off = mergeTags(text, parseVisionTags({ m: '纯色', u: [] }));
+  assert.equal(recheckPlan(off)[0].key, 'm');
+  assert.match(recheckPlan(off)[0].note, /标题说 大花卉，图上看着像 纯色/);
 });
 
 test('json_schema：只含要输出的键，取值限定在词表', () => {
   const schema = visionSchema(['n', 'd', 'sp', 'u']);
   assert.deepEqual(Object.keys(schema.properties), ['n', 'd', 'sp', 'u']);
   assert.ok(schema.properties.n.enum.includes('V领'));
+  assert.ok(schema.properties.d.items.enum.includes('backless'));
   assert.equal(schema.additionalProperties, false);
   assert.deepEqual(schema.required, ['n', 'd', 'sp', 'u']);
 });
@@ -208,7 +259,8 @@ async function startMockLmStudio() {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       requests.push(body);
       const text = body.input.filter((i) => i.type === 'text').map((i) => i.content).join('\n');
-      const reply = /复核/.test(text) ? { n: 'V领', u: [] } : { s: '收腰扩摆', m: '小碎花', c: '粉', cs: '中饱和', cv: '浅', n: '方领', sl: '短袖', sh: '蓬起袖', ln: '柔', dc: '繁', er: '经典', fit: '合身', skin: '中', ss: '春夏', bd: '标准', d: ['lace'], sp: true, u: [] };
+      // 第一轮故意说“裙型、面料拿不准”，触发复核；n（领口）标题已定、没问，多答了也不该被采用
+      const reply = /复核/.test(text) ? { s: '直落不扩', t: '镂空花型', u: [] } : { s: '收腰扩摆', t: '光泽垂坠', m: '小碎花', c: '粉', cs: '中饱和', cv: '浅', n: '方领', sl: '短袖', ln: '柔', dc: '繁', er: '经典', fit: '合身', skin: '中', ss: '春夏', d: ['lace'], sp: true, u: ['s', 't'] };
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ model_instance_id: body.model, output: [{ type: 'message', content: JSON.stringify(reply) }], stats: { input_tokens: 900, total_output_tokens: 60, reasoning_output_tokens: 0, tokens_per_second: 24 } }));
     }
@@ -263,26 +315,33 @@ test('整条打标：LM Studio 原生接口 + 图片放进请求 + 复核 + 按�
   const first = lm.requests.filter((r) => !r.input.some((i) => i.type === 'text' && /复核/.test(i.content)));
   const rechecks = lm.requests.filter((r) => r.input.some((i) => i.type === 'text' && /复核/.test(i.content)));
   assert.equal(first.length, 5, '6 款里 dupA / dupB 图片内容相同，只看 5 次');
-  assert.equal(rechecks.length, 6, '领口文字说 V领、图判方领：每款复核一次（缓存命中的款也复核）');
+  assert.equal(rechecks.length, 6, '裙型、面料两个核心轴拿不准：每款复核一次（缓存命中的款也复核）');
   const req = first[0];
   assert.equal(req.reasoning, 'off', 'LM Studio 原生接口默认关思考');
   assert.equal(req.store, false);
   assert.match(req.system_prompt, /视觉打标员/);
   assert.match(req.input[0].data_url, /^data:image\/(png|jpeg);base64,/, '图片直接放进请求');
-  assert.match(req.input[1].content, /要输出的键：s,m,c,cs,cv,n,sl,sh,/);
-  assert.ok(!/要输出的键：[^\n]*\bl\b/.test(req.input[1].content), '裙长文字有（mini），不问');
+  assert.match(req.system_prompt, /「连衣裙」/);
+  assert.match(req.input[1].content, /要输出的键：s,t,m,c,cs,cv,sl,ln,/);
+  assert.ok(!/要输出的键：[^\n]*\b(l|n|sh)\b/.test(req.input[1].content), '裙长（mini）、领口（V neck）、袖型（puff sleeve）标题已定，不问');
+  assert.match(req.input[1].content, /标题已确定（不用输出）：[^\n]*领口=V领/);
 
   const { products } = await call(`/api/brands/${bl.id}?limit=10`);
   const p = products.find((x) => x.title.endsWith('p0'));
   assert.equal(p.tagSource, 'vision');
-  assert.equal(p.tags.axes.collar.value, 'V领', '复核结果覆盖');
-  assert.equal(p.tags.axes.collar.source, 'recheck');
+  assert.equal(p.tags.taxonomy, 'dress');
+  assert.equal(p.tags.axes.collar.value, 'V领', '标题写了 V Neck：模型多答的方领不采用');
+  assert.equal(p.tags.axes.collar.source, 'text');
+  assert.equal(p.tags.axes.dress_shape.value, '直落不扩', '复核结果覆盖');
+  assert.equal(p.tags.axes.dress_shape.source, 'recheck');
   assert.equal(p.tags.axes.length.value, '大腿中');
-  assert.equal(p.tags.axes.motif.value, '小碎花', '图案文字是 floral 没写，听图');
+  assert.equal(p.tags.axes.motif.value, '小碎花', '图案标题没写，听图');
+  assert.ok(p.tags.decorations.includes('lace'));
   assert.equal(p.tags.rulers.line, '柔');
   assert.equal(p.tags.extra.season, '春夏');
   assert.deepEqual(p.tags.review, []);
   assert.ok(done.logs.some((l) => /预计 .* 分钟/.test(l.message)), '开跑前估时间');
+  assert.ok(done.logs.some((l) => /按「连衣裙」标签库打标；标题平均直接定下 \d/.test(l.message)), '日志里说用的哪个库、标题定下几个轴');
   assert.ok(done.logs.some((l) => /复核 6 款，其中 6 款改了结果/.test(l.message)));
 
   // 再跑一次：看过的不重看

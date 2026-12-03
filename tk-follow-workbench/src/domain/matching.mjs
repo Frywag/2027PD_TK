@@ -1,29 +1,36 @@
 // 品牌设计语言 × 商品：打分、分档。
-// 公式和档位沿用 BuddyLove 匹配实跑（BuddyLove匹配结果.csv，回归残差 < 0.002）：
+// 公式和档位沿用 BuddyLove 匹配实跑（BuddyLove匹配结果.csv，回归残差 < 0.002），维度和权重写在品类标签库的 scoring 里（连衣裙库）：
 //   总分 = 0.22 图案 + 0.20 面料 + 0.18 袖子 + 0.14 裙型 + 0.12 色彩 + 0.10 长度 + 0.04 领口
-//   每个轴的分 = 这个值在品牌画像里的“亲和度”（0–1，品牌最常用的值为 1）
+//   每一维的分 = 这个值在品牌画像里的“亲和度”（0–1，品牌最常用的值为 1）
 //   袖子按 袖长|袖型 组合取值，色彩按 色系|饱和度|明度 组合取值
 //   硬反信号 → 排除；<0.50 排除；0.50–0.62 C 弱相关；0.62–0.72 B 邻近；
 //   ≥0.72 且有语言签名、裙长不在封顶名单（BuddyLove 是及踝）→ A 同语言，否则封顶 B
-import { AXES, SIGNATURE_WORDS, flatAxes } from './tagging.mjs';
+// 别的品类按它自己库里的 scoring 算；库里没写 scoring 的，用该库全部核心轴等权。
+import { SIGNATURE_WORDS, flatAxes } from './tagging.mjs';
+import { defaultTaxonomy } from './taxonomy.mjs';
 
-export const DEFAULT_WEIGHTS = { motif: 0.22, texture: 0.20, sleeve: 0.18, dress_shape: 0.14, color: 0.12, length: 0.10, collar: 0.04 };
-export const DEFAULT_THRESHOLDS = { a: 0.72, b: 0.62, c: 0.50 };
+const DRESS = defaultTaxonomy();
+export const DEFAULT_DIMS = DRESS.scoring.dims;
+export const DEFAULT_WEIGHTS = Object.fromEntries(DEFAULT_DIMS.map((d) => [d.id, d.weight]));
+export const DEFAULT_THRESHOLDS = { a: DRESS.scoring.thresholds.a, b: DRESS.scoring.thresholds.b, c: DRESS.scoring.thresholds.c };
 export const TIER = { A: 'A 同语言', B: 'B 邻近', C: 'C 弱相关', X: '排除' };
-export const SCORE_AXES = { motif: '图案', texture: '面料', sleeve: '袖子', dress_shape: '裙型', color: '色彩', length: '长度', collar: '领口' };
+export const SCORE_AXES = Object.fromEntries(DEFAULT_DIMS.map((d) => [d.id, d.label]));
 
-/** 商品 tags → 打分用的键（袖子、色彩是组合键）。 */
-export function scoreKeys(flat = {}) {
-  const shape = flat.sleeve_shape && flat.sleeve_shape !== '' ? flat.sleeve_shape : (flat.sleeve_length === '无袖' ? '无' : '');
-  return {
-    motif: flat.motif || '',
-    texture: flat.texture || '',
-    sleeve: flat.sleeve_length ? `${flat.sleeve_length}|${shape || '无'}` : '',
-    dress_shape: flat.dress_shape || '',
-    color: flat.color_family ? `${flat.color_family}|${flat.color_saturation || ''}|${flat.color_value || ''}` : '',
-    length: flat.length || '',
-    collar: flat.collar || '',
-  };
+/** 一个库的打分设置：库里有 scoring 用它，没有就用核心轴等权。 */
+export function scoringOf(tx = DRESS) {
+  if (tx.scoring) return tx.scoring;
+  const core = tx.core.length ? tx.core : tx.axisList.filter((id) => tx.axes[id].group === 'axes');
+  return { dims: core.map((id) => ({ id, label: tx.axes[id].label, weight: 1 / core.length, axes: [id], fill: {} })), thresholds: { ...DEFAULT_THRESHOLDS }, signature: {}, exclude: {} };
+}
+
+/** 商品 tags → 打分用的键（多轴的维度用 | 连起来，例如袖子 = 袖长|袖型）。 */
+export function scoreKeys(flat = {}, dims = DEFAULT_DIMS) {
+  return Object.fromEntries(dims.map((d) => {
+    const first = flat[d.axes[0]];
+    if (!first) return [d.id, ''];
+    if (d.axes.length === 1) return [d.id, first];
+    return [d.id, d.axes.map((a, i) => (i === 0 ? first : flat[a] || d.fill?.[a] || '')).join('|')];
+  }));
 }
 
 const mean = (list) => (list.length ? list.reduce((a, b) => a + b, 0) / list.length : 0);
@@ -52,7 +59,7 @@ export function hasSignature(flat, signatureWords = [], language = {}) {
  */
 export function scoreProduct(tags = {}, language = {}, { weights = language.weights || DEFAULT_WEIGHTS, thresholds = language.thresholds || DEFAULT_THRESHOLDS } = {}) {
   const flat = flatAxes(tags);
-  const keys = scoreKeys(flat);
+  const keys = scoreKeys(flat, language.dims || DEFAULT_DIMS);
   const sub = {};
   const missing = [];
   let score = 0;
@@ -74,7 +81,8 @@ export function scoreProduct(tags = {}, language = {}, { weights = language.weig
   // 权重和不是 1 时（页面上改过权重）按比例归一
   score = wsum ? Math.round((score / wsum) * 1000) / 1000 : 0;
   const signature = hasSignature(flat, tags.signatureWords || [], language);
-  const negative = (tags.negativeWords || []).length > 0 || ['连体裤', '套装'].includes(flat.garment_type);
+  const exclude = language.exclude || DRESS.scoring.exclude;
+  const negative = (tags.negativeWords || []).length > 0 || Object.entries(exclude).some(([axis, values]) => [values].flat().includes(flat[axis]));
   let tier;
   if (negative) tier = TIER.X;
   else if (score < thresholds.c) tier = TIER.X;
@@ -129,13 +137,17 @@ export function profileFromScoredRows(rows = [], { brand = '', columns = { motif
  * 分类沿用打标工具的规则：签名 DNA（占比 ≥30% 且 lift ≥2）、特色点缀（≥10% 且 lift ≥1.5）、
  * 通用基础（≥30%）、刻意回避（对照 ≥20% 而本品牌 ≤3%）。
  */
-export function computeLanguage(brandTags = [], { brand = '', baselineTags = [], floor = 0.15 } = {}) {
+export function computeLanguage(brandTags = [], { brand = '', baselineTags = [], floor = 0.15, tx = DRESS } = {}) {
+  const scoring = scoringOf(tx);
+  const dims = scoring.dims;
+  const weights = Object.fromEntries(dims.map((d) => [d.id, d.weight]));
+  const AXES = tx.groups.axes;
   const dist = (list) => {
     const out = {};
     for (const tags of list) {
-      const keys = scoreKeys(flatAxes(tags));
       const flat = flatAxes(tags);
-      for (const axis of Object.keys(DEFAULT_WEIGHTS)) {
+      const keys = scoreKeys(flat, dims);
+      for (const axis of Object.keys(weights)) {
         const key = keys[axis];
         if (!key) continue;
         out[axis] = out[axis] || { n: 0, counts: {} };
@@ -155,7 +167,7 @@ export function computeLanguage(brandTags = [], { brand = '', baselineTags = [],
   const mine = dist(brandTags);
   const base = dist(baselineTags);
   const affinity = {};
-  for (const axis of Object.keys(DEFAULT_WEIGHTS)) {
+  for (const axis of Object.keys(weights)) {
     const d = mine[axis];
     affinity[axis] = {};
     if (!d) continue;
@@ -182,10 +194,9 @@ export function computeLanguage(brandTags = [], { brand = '', baselineTags = [],
     }
   }
   for (const list of Object.values(classes)) list.sort((x, y) => y.lift - x.lift || y.rate - x.rate);
-  const signatureValues = {
-    motif: [...classes.dna, ...classes.accent].filter((i) => i.axis === 'motif' && i.value !== '纯色').map((i) => i.value),
-    texture: [...classes.dna, ...classes.accent].filter((i) => i.axis === 'texture' && ['镂空花型', '亮片闪光', '轻薄透视', '光泽垂坠'].includes(i.value)).map((i) => i.value),
-  };
+  // 语言签名：库里 scoring.signature 指定的轴上，签名 DNA / 特色点缀里的值（连衣裙：图案除纯色、面料只算蕾丝/亮片/透视/光泽）
+  const signatureValues = Object.fromEntries(Object.entries(scoring.signature || {}).map(([axis, rule]) => [axis, [...classes.dna, ...classes.accent]
+    .filter((i) => i.axis === axis && !(rule?.exclude || []).includes(i.value) && (!rule?.only || rule.only.includes(i.value))).map((i) => i.value)]));
   const wordCounts = new Map();
   for (const tags of brandTags) for (const w of tags.signatureWords || []) wordCounts.set(w, (wordCounts.get(w) || 0) + 1);
   const signatureWords = [...wordCounts.entries()].filter(([, n]) => n / Math.max(1, brandTags.length) >= 0.08).sort((a, b) => b[1] - a[1]).map(([w]) => w);
@@ -193,10 +204,13 @@ export function computeLanguage(brandTags = [], { brand = '', baselineTags = [],
     version: 1,
     brand,
     source: 'computed',
+    taxonomy: tx.id,
     sampleCount: brandTags.length,
     baselineCount: baselineTags.length,
-    weights: { ...DEFAULT_WEIGHTS },
-    thresholds: { ...DEFAULT_THRESHOLDS },
+    weights,
+    thresholds: { a: scoring.thresholds.a, b: scoring.thresholds.b, c: scoring.thresholds.c },
+    dims,
+    exclude: scoring.exclude || {},
     aBlockedLengths: [],
     affinity,
     distribution,
