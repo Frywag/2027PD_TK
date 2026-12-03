@@ -6,9 +6,9 @@ import { mapPool, JobBlocked } from './jobs.mjs';
 import { egoErrorCode } from '../providers/ego-adapter.mjs';
 import { validateRange, rangeDays, DETAIL_DATASETS } from '../providers/echotik-detail.mjs';
 import { runPython } from '../providers/python-runner.mjs';
-import { downloadImage, shrinkForReference } from '../providers/fetch-image.mjs';
+import { downloadImage, shrinkForReference, toJpeg } from '../providers/fetch-image.mjs';
 import { SeedreamError } from '../providers/seedream.mjs';
-import { tagFromText, visionPrompt, parseVisionTags, mergeTags, needsVision, estimateVisionCost } from '../domain/tagging.mjs';
+import { tagFromText, planFields, visionSystemPrompt, visionUserText, visionSchema, parseVisionTags, mergeTags, recheckPlan, needsVision, createConvergence, interleave, estimateVisionCost, estimateVisionMinutes, TAG_PROMPT_VERSION } from '../domain/tagging.mjs';
 import { computeLanguage, scoreProduct, TIER } from '../domain/matching.mjs';
 import { assignGrid, opportunityCells } from '../domain/grid.mjs';
 import { evaluateProduct, funnelSummary } from '../domain/funnel.mjs';
@@ -29,35 +29,101 @@ function rethrowBrowser(error) {
 }
 
 export function registerHandlers(runner, deps) {
-  const { store, repo, config, ego, llm, seedream, paths, notify = () => {} } = deps;
+  const { store, repo, config, ego, llm, seedream, imageHost = null, paths, notify = () => {} } = deps;
   const spaceFor = (job) => {
     const user = job.createdBy ? store.getUserByUsername(job.createdBy) : null;
     return user ? `${config.ego.spacePrefix}u-${user.slug}-echotik` : `${config.ego.spacePrefix}-echotik`;
   };
 
-  // ---------- 视觉打标（品牌商品和 TK 商品共用） ----------
-  const cacheKey = (url) => `vtag:${createHash('sha1').update(String(url)).digest('hex')}`;
-  async function visionTag(imageUrl, title, signal) {
-    const cached = store.getSetting(cacheKey(imageUrl), null);
-    if (cached) return { ...cached, cached: true };
-    const ask = (url) => llm.chat([{ role: 'user', content: [{ type: 'image_url', image_url: { url, detail: 'low' } }, { type: 'text', text: visionPrompt({ title }) }] }], { vision: true, json: true, maxTokens: 700, signal });
-    let reply;
-    try { reply = await ask(imageUrl); } catch (error) {
-      // 大模型取不到外链图（防盗链）时，服务端下载后用 Data URL 再问一次
-      if (/HTTP 4\d\d/.test(error.message) && /^https?:/.test(imageUrl)) {
-        const { buffer, info } = await downloadImage(imageUrl);
-        const small = await shrinkForReference(buffer);
-        reply = await ask(`data:${imageInfo(small.buffer)?.mime || info.mime};base64,${small.buffer.toString('base64')}`);
-      } else throw error;
+  // ---------- 视觉打标（品牌商品和 TK 商品共用），方案见 domain/tagging.mjs 开头 ----------
+  const sha1 = (v) => createHash('sha1').update(v).digest('hex');
+  const urlKey = (url) => `vtag2:u:${sha1(String(url))}`;
+  const contentKey = (hash) => `vtag2:c:${hash}`;
+  const legacyKey = (url) => `vtag:${sha1(String(url))}`;
+  const ALL_FIELDS = planFields({}, { all: true });
+  const transport = () => {
+    const t = config.vlm.imageTransport;
+    if (t === 'host' && !imageHost?.configured) return 'inline';
+    if (t !== 'auto') return t;
+    return llm.visionApi?.() === 'lmstudio' ? 'inline' : 'url';
+  };
+  /** 缓存命中：缓存里问过的键覆盖这次要问的键才算。旧版缓存（vtag:）是全量输出，算全覆盖。 */
+  const inflight = new Map();
+  const fromCache = (entry, fields) => (entry?.tags && fields.every((k) => ['d', 'sp', 'u'].includes(k) || (entry.fields || ALL_FIELDS).includes(k)) ? entry.tags : null);
+
+  /** 下载图片，转 JPEG 缩到 side，返回给模型的图片地址（Data URL 或图床链接）和原图内容 hash。 */
+  async function imageForModel(url, side, mode, signal) {
+    const { buffer } = await downloadImage(url);
+    const hash = sha1(buffer);
+    const jpg = await toJpeg(buffer, { maxSide: side });
+    if (mode === 'host') {
+      const up = await imageHost.upload(jpg.buffer, { filename: `${hash.slice(0, 12)}.jpg`, mime: jpg.mime, signal });
+      return { url: up.url, hash, bytes: jpg.buffer.length };
     }
-    const parsed = parseVisionTags(reply.json);
-    if (Object.keys(parsed.axes).length) store.setSetting(cacheKey(imageUrl), parsed);
-    return { ...parsed, usage: reply.usage };
+    return { url: `data:${jpg.mime};base64,${jpg.buffer.toString('base64')}`, hash, bytes: jpg.buffer.length };
   }
 
-  async function tagItems(ctx, items, { getImage, getTitle, getDescription = () => '', getTags, saveTags, limitVision = 200, force = false, label }) {
+  async function askVision(imageUrls, userText, fields, maxTokens, signal) {
+    const content = [...imageUrls.map((url) => ({ type: 'image_url', image_url: { url, detail: 'low' } })), { type: 'text', text: userText }];
+    const reply = await llm.chat([{ role: 'system', content: visionSystemPrompt() }, { role: 'user', content }], { vision: true, json: true, schema: visionSchema(fields), maxTokens, temperature: 0.1, signal });
+    const parsed = parseVisionTags(reply.json);
+    if (!parsed.keys.length) throw new Error(`VLM_BAD_OUTPUT：模型没按格式返回（${String(reply.text).replace(/\s+/g, ' ').slice(0, 120)}）`);
+    return { parsed, reply };
+  }
+
+  /** 第一轮看图：只问 fields 里的键。返回 { tags, cached, seconds, outputTokens }。 */
+  async function visionTag({ imageUrl, title, description, text, fields, signal }) {
+    const legacy = store.getSetting(legacyKey(imageUrl), null);
+    const byUrl = fromCache(store.getSetting(urlKey(imageUrl), null), fields) || (legacy && Object.keys(legacy.axes || {}).length ? legacy : null);
+    if (byUrl) return { tags: byUrl, cached: true };
+    const mode = transport();
+    const userText = visionUserText({ title, description, text, fields });
+    const started = Date.now();
+    let image = null;
+    let result;
+    if (mode === 'url') {
+      try { result = await askVision([imageUrl], userText, fields, config.vlm.maxTokens, signal); } catch (error) {
+        // 云端模型取不到外链图（防盗链）：服务端下载后用 Data URL 再问一次
+        if (!/HTTP 4\d\d/.test(error.message) || !/^https?:/.test(imageUrl)) throw error;
+        image = await imageForModel(imageUrl, config.vlm.imageSide, 'inline', signal);
+        result = await askVision([image.url], userText, fields, config.vlm.maxTokens, signal);
+      }
+    } else {
+      image = await imageForModel(imageUrl, config.vlm.imageSide, mode, signal);
+      const byContent = fromCache(store.getSetting(contentKey(image.hash), null), fields);
+      if (byContent) { store.setSetting(urlKey(imageUrl), { tags: byContent, fields, at: new Date().toISOString() }); return { tags: byContent, cached: true }; }
+      // 同一张图正在被另一路看：等它的结果，不重复问
+      const pending = inflight.get(image.hash);
+      if (pending) { const tags = fromCache({ tags: await pending.tags, fields: pending.fields }, fields); if (tags) return { tags, cached: true }; }
+      const promise = askVision([image.url], userText, fields, config.vlm.maxTokens, signal);
+      inflight.set(image.hash, { tags: promise.then((x) => x.parsed, () => null), fields });
+      try { result = await promise; } finally { inflight.delete(image.hash); }
+    }
+    const entry = { tags: result.parsed, fields, model: result.reply.model, v: TAG_PROMPT_VERSION, at: new Date().toISOString() };
+    store.setSetting(urlKey(imageUrl), entry);
+    if (image?.hash) store.setSetting(contentKey(image.hash), entry);
+    return { tags: result.parsed, cached: false, seconds: (Date.now() - started) / 1000, outputTokens: result.reply.outputTokens };
+  }
+
+  /** 复核轮：争议的轴用大图（最多 2 张）再问一次，只输出这几个键。 */
+  async function recheckTag({ imageUrls, title, description, plan, signal }) {
+    const mode = transport() === 'url' ? 'url' : transport();
+    const urls = [];
+    for (const u of imageUrls.slice(0, 2)) urls.push(mode === 'url' ? u : (await imageForModel(u, config.vlm.recheckSide, mode, signal)).url);
+    const fields = [...plan.map((p) => p.key), 'u'];
+    const { parsed, reply } = await askVision(urls, visionUserText({ title, description, recheck: plan }), fields, 80, signal);
+    return { tags: parsed, outputTokens: reply.outputTokens };
+  }
+
+  /**
+   * 给一批商品打标。
+   * opts：getImage / getImages / getTitle / getDescription / getTags / saveTags / label
+   *   limitVision：最多看图多少款（有 groupOf 时是每组上限；0 = 不看图）；minutes：本次最多跑几分钟（0 = 不限，到点停，下次接着跑）
+   *   groupOf + adaptive：按组轮流看图，组内分布稳定就停（品牌商品用）；recheck：有争议的款复核一轮
+   */
+  async function tagItems(ctx, items, { getImage, getImages = (it) => [getImage(it)], getTitle, getDescription = () => '', getTags, saveTags, limitVision = 200, minutes = 0, force = false, label, groupOf = null, adaptive = false, recheck = config.vlm.recheck }) {
     const textOnly = [];
-    const toVision = [];
+    let toVision = [];
     for (const item of items) {
       const prev = getTags(item) || {};
       if (prev.axes && Object.values(prev.axes).some((a) => a.source === 'imported') && !force) continue;
@@ -67,28 +133,106 @@ export function registerHandlers(runner, deps) {
       else textOnly.push({ item, merged });
     }
     for (const { item, merged } of textOnly) saveTags(item, merged, merged.vision ? 'vision' : 'text');
-    const picked = toVision.slice(0, limitVision);
-    const est = estimateVisionCost(picked.length, { priceIn: config.llm.priceIn, priceOut: config.llm.priceOut });
-    ctx.log(`${label}：关键词打标 ${textOnly.length} 款；需要看图 ${toVision.length} 款，本次看 ${picked.length} 款（预计约 ¥${est.yuan}）${llm.visionConfigured ? '' : '；没有配置视觉模型，只做了关键词打标'}`);
-    let done = 0;
-    let failed = 0;
-    let cached = 0;
-    await mapPool(picked, config.llm.concurrency, async ({ item, text, prev }) => {
+
+    // 排队：按组轮流；每组 / 全部最多 limitVision 款
+    let deferred = [];
+    if (groupOf) {
+      const per = new Map();
+      const kept = [];
+      for (const entry of toVision) { const g = groupOf(entry.item); const n = per.get(g) || 0; if (n < limitVision) { kept.push(entry); per.set(g, n + 1); } else deferred.push(entry); }
+      toVision = interleave(kept, (e) => groupOf(e.item));
+    } else {
+      deferred = toVision.slice(Math.max(0, limitVision));
+      toVision = toVision.slice(0, Math.max(0, limitVision));
+    }
+    for (const { item, prev } of deferred) saveTags(item, prev, 'text');
+
+    const local = config.llm.priceIn === 0 && config.llm.priceOut === 0;
+    // 实测速度：上次跑的“墙钟时间 / 实际调模型的款数”（已经含并发的效果）；没测过按单款 6 秒、并发折算估
+    const speed = store.getSetting('vtag2:speed', null);
+    const etaMin = speed?.effSeconds ? Math.round(((toVision.length * speed.effSeconds) / 60) * 10) / 10 : estimateVisionMinutes(toVision.length, { secondsPerItem: 6, concurrency: config.llm.concurrency });
+    const secPer = speed?.effSeconds || 6;
+    const est = estimateVisionCost(toVision.length, { priceIn: config.llm.priceIn, priceOut: config.llm.priceOut });
+    const deadline = minutes > 0 ? Date.now() + minutes * 60_000 : Infinity;
+    ctx.log(`${label}：关键词打标 ${textOnly.length} 款；要看图 ${toVision.length} 款${deferred.length ? `（超出上限 ${deferred.length} 款这次只做关键词）` : ''}；`
+      + `预计 ${etaMin} 分钟（${speed ? `上次实测每款 ${speed.effSeconds} 秒，单次请求 ${speed.latency} 秒，并发 ${speed.concurrency}` : `没测过，按单款 6 秒、并发 ${config.llm.concurrency} 估`}）${local ? '' : `，约 ¥${est.yuan}`}${minutes > 0 ? `，本次最多跑 ${minutes} 分钟` : ''}`
+      + `${llm.visionConfigured ? `；图片${{ inline: '直接放进请求', host: '先传图床', url: '给原链接' }[transport()]}` : '；没有配置视觉模型，只做了关键词打标'}`);
+
+    const conv = adaptive && groupOf ? createConvergence() : null;
+    const stats = { done: 0, failed: 0, cached: 0, timedOut: 0, converged: 0, rechecked: 0, recheckFixed: 0, modelSeconds: 0, modelCalls: 0, outputTokens: 0 };
+    const perGroup = {};
+    const toRecheck = [];
+    const t0 = Date.now();
+    let lastLog = Date.now();
+    const progressLog = (force = false) => {
+      if (!force && Date.now() - lastLog < 30_000 && stats.done % 10 !== 0) return;
+      lastLog = Date.now();
+      const elapsed = (Date.now() - t0) / 1000;
+      const per = stats.done ? elapsed / stats.done : secPer;
+      const left = toVision.length - stats.done - stats.timedOut - stats.converged;
+      const tps = llm.status().tokensPerSecond;
+      ctx.log(`${label}看图 ${stats.done}/${toVision.length}：平均 ${per.toFixed(1)} 秒/款${stats.modelCalls ? `，每款输出约 ${Math.round(stats.outputTokens / stats.modelCalls)} token` : ''}${tps ? `，${tps} token/秒` : ''}，缓存命中 ${stats.cached}，失败 ${stats.failed}；剩 ${Math.max(0, left)} 款约 ${Math.max(0, Math.round((left * per) / 60))} 分钟`);
+    };
+
+    await mapPool(toVision, config.llm.concurrency, async ({ item, text, prev }) => {
       ctx.checkCancel();
+      const g = groupOf ? groupOf(item) : '';
+      const pg = groupOf ? (perGroup[g] ||= { vision: 0, converged: false }) : null;
+      if (Date.now() > deadline) { stats.timedOut += 1; saveTags(item, prev, 'text'); return; }
+      if (conv?.converged(g)) { stats.converged += 1; saveTags(item, prev, 'text'); return; }
       try {
-        const vision = await visionTag(getImage(item), getTitle(item), ctx.signal);
-        if (vision.cached) cached += 1;
-        saveTags(item, mergeTags(text, vision, prev), 'vision');
+        const fields = planFields(text, { all: force });
+        const r = await visionTag({ imageUrl: getImage(item), title: getTitle(item), description: getDescription(item), text, fields, signal: ctx.signal });
+        if (r.cached) stats.cached += 1; else { stats.modelCalls += 1; stats.modelSeconds += r.seconds || 0; stats.outputTokens += r.outputTokens || 0; }
+        const merged = mergeTags(text, r.tags, prev);
+        saveTags(item, merged, 'vision');
+        if (pg) pg.vision += 1;
+        if (conv && conv.add(g, merged) && !pg.converged) { pg.converged = true; ctx.log(`${g}：看了 ${conv.info(g).n} 款，各轴分布已稳定（最大变化 ${conv.info(g).shift}），这个品牌不再看图`); }
+        if (recheck && recheckPlan(merged).length) toRecheck.push({ item, text, merged });
       } catch (error) {
-        failed += 1;
-        ctx.log(`看图失败 ${getTitle(item).slice(0, 40)}：${error.message}`, 'WARN');
+        stats.failed += 1;
+        ctx.log(`看图失败 ${String(getTitle(item)).slice(0, 40)}：${error.message}`, 'WARN');
         saveTags(item, prev, 'text');
-        if (/NOT_CONFIGURED|HTTP 401|HTTP 403/.test(error.message)) throw error;
+        if (/NOT_CONFIGURED|HTTP 401|HTTP 403|LLM_REASONING_OVERFLOW|LMSTUDIO_IMAGE_URL|IMAGE_HOST_NOT_CONFIGURED/.test(error.message)) throw error;
       }
-      done += 1;
-      ctx.progress(done, picked.length, `${label}看图 ${done}/${picked.length}`);
+      stats.done += 1;
+      ctx.progress(stats.done, toVision.length, `${label}看图 ${stats.done}/${toVision.length}`);
+      progressLog();
     }, { signal: ctx.signal });
-    return { textOnly: textOnly.length, vision: picked.length, visionFailed: failed, cached, remaining: toVision.length - picked.length, estimate: est };
+    if (toVision.length) progressLog(true);
+    const firstPhaseSeconds = (Date.now() - t0) / 1000;
+
+    // 复核轮：只问争议的轴，输出很短
+    if (toRecheck.length) {
+      ctx.log(`${label}：${toRecheck.length} 款有争议（文字和图不一致，或模型拿不准），用大图复核争议的轴`);
+      await mapPool(toRecheck, config.llm.concurrency, async ({ item, text, merged }) => {
+        ctx.checkCancel();
+        if (Date.now() > deadline) return;
+        const plan = recheckPlan(merged);
+        try {
+          const r = await recheckTag({ imageUrls: getImages(item).filter(Boolean), title: getTitle(item), description: getDescription(item), plan, signal: ctx.signal });
+          const next = mergeTags(text, null, merged, r.tags);
+          stats.rechecked += 1;
+          if (plan.some((p) => next.axes[p.axis]?.value !== merged.axes[p.axis]?.value)) stats.recheckFixed += 1;
+          saveTags(item, next, 'vision');
+        } catch (error) {
+          ctx.log(`复核失败 ${String(getTitle(item)).slice(0, 40)}：${error.message}`, 'WARN');
+          if (/HTTP 401|HTTP 403|LLM_REASONING_OVERFLOW/.test(error.message)) throw error;
+        }
+      }, { signal: ctx.signal });
+      ctx.log(`${label}：复核 ${stats.rechecked} 款，其中 ${stats.recheckFixed} 款改了结果`);
+    }
+
+    // 记下实测速度（只在真正调了模型的款数够多时），下次估时间用
+    if (stats.modelCalls >= 5) {
+      const effSeconds = Math.round((firstPhaseSeconds / stats.modelCalls) * 10) / 10;
+      store.setSetting('vtag2:speed', { effSeconds, latency: Math.round((stats.modelSeconds / stats.modelCalls) * 10) / 10, concurrency: config.llm.concurrency, samples: stats.modelCalls, at: new Date().toISOString() });
+    }
+    if (stats.timedOut) ctx.log(`${label}：到了 ${minutes} 分钟上限，还有 ${stats.timedOut} 款没看图，下次再跑会接着看（看过的不重看）`);
+    return {
+      textOnly: textOnly.length, vision: stats.done, visionFailed: stats.failed, cached: stats.cached, timedOut: stats.timedOut, converged: stats.converged,
+      rechecked: stats.rechecked, recheckFixed: stats.recheckFixed, remaining: deferred.length + stats.timedOut, estimate: { ...est, minutes: etaMin }, perGroup,
+    };
   }
 
   // ---------- 步骤 1 品牌 ----------
@@ -137,19 +281,17 @@ export function registerHandlers(runner, deps) {
   runner.register('brand.tag', {
     title: '品牌商品打标', lane: 'llm',
     async run(ctx) {
-      const brandIds = ctx.params.brandIds || [];
-      const results = {};
-      for (const id of brandIds) {
-        const brand = repo.getBrand(id);
-        if (!brand) continue;
-        const items = repo.listBrandProducts(id);
-        results[brand.name] = await tagItems(ctx, items, {
-          label: brand.name, limitVision: Number(ctx.params.limit ?? 80), force: Boolean(ctx.params.force),
-          getImage: (p) => p.imageUrl, getTitle: (p) => p.title, getDescription: (p) => p.description, getTags: (p) => p.tags,
-          saveTags: (p, tags, source) => repo.setBrandProductTags(p.id, tags, source),
-        });
-      }
-      return { summary: Object.entries(results).map(([n, r]) => `${n}：看图 ${r.vision}`).join('；') || '没有品牌', results };
+      const brands = (ctx.params.brandIds || []).map((id) => repo.getBrand(id)).filter(Boolean);
+      if (!brands.length) return { summary: '没有品牌' };
+      const items = brands.flatMap((b) => repo.listBrandProducts(b.id).map((p) => ({ ...p, brandName: b.name })));
+      const r = await tagItems(ctx, items, {
+        label: brands.length === 1 ? brands[0].name : `${brands.length} 个品牌`, limitVision: Number(ctx.params.limit ?? 80), minutes: Number(ctx.params.minutes || 0), force: Boolean(ctx.params.force),
+        groupOf: (p) => p.brandName, adaptive: ctx.params.adaptive !== false && !ctx.params.force,
+        getImage: (p) => p.imageUrl, getImages: (p) => [p.imageUrl, ...(p.images || [])].filter((u, i, a) => u && a.indexOf(u) === i), getTitle: (p) => p.title, getDescription: (p) => p.description, getTags: (p) => p.tags,
+        saveTags: (p, tags, source) => repo.setBrandProductTags(p.id, tags, source),
+      });
+      const parts = brands.map((b) => { const g = r.perGroup[b.name]; return `${b.name}：看图 ${g?.vision || 0}${g?.converged ? '（分布已稳定）' : ''}`; });
+      return { summary: `${parts.join('；')}${r.cached ? `；缓存 ${r.cached}` : ''}${r.rechecked ? `；复核 ${r.rechecked}` : ''}${r.timedOut ? `；到时间上限，剩 ${r.timedOut} 款` : ''}`, ...r };
     },
   });
 
@@ -333,13 +475,15 @@ export function registerHandlers(runner, deps) {
   runner.register('products.tag', {
     title: 'TK 商品打标', lane: 'llm',
     async run(ctx) {
+      // 按项目排名（导出顺序 / 销量）排队：先看最可能进漏斗的款，时间不够时也不浪费
       const items = repo.listProjectProducts(ctx.job.projectId);
       const r = await tagItems(ctx, items, {
-        label: 'TK 商品', limitVision: Number(ctx.params.limit ?? 300), force: Boolean(ctx.params.force),
-        getImage: (p) => p.cover_url || p.images?.[0], getTitle: (p) => p.title, getTags: (p) => p.tags,
+        label: 'TK 商品', limitVision: Number(ctx.params.limit ?? 300), minutes: Number(ctx.params.minutes || 0), force: Boolean(ctx.params.force),
+        getImage: (p) => p.cover_url || p.images?.[0], getImages: (p) => [p.cover_url, ...(p.images || [])].filter((u, i, a) => u && a.indexOf(u) === i),
+        getTitle: (p) => p.title, getDescription: (p) => p.description || '', getTags: (p) => p.tags,
         saveTags: (p, tags, source) => repo.setProductTags(p.id, tags, source),
       });
-      return { summary: `关键词 ${r.textOnly} 款，看图 ${r.vision} 款${r.remaining ? `，还有 ${r.remaining} 款待看图` : ''}`, ...r };
+      return { summary: `关键词 ${r.textOnly} 款，看图 ${r.vision} 款${r.cached ? `（缓存 ${r.cached}）` : ''}${r.rechecked ? `，复核 ${r.rechecked}` : ''}${r.remaining ? `，还有 ${r.remaining} 款待看图` : ''}`, ...r };
     },
   });
 

@@ -35,7 +35,7 @@ test('BuddyLove 回归：导入打分画像后复现原来的总分和分档', {
   assert.ok(same >= rows.length - 2, `一致 ${same}/${rows.length}`);
 });
 
-test('打标：关键词规则、合并时看图优先并记待复核、需要看图的判断、花费预估', () => {
+test('打标：关键词规则、合并时按轴决定听谁并记待复核、需要看图的判断、花费预估', () => {
   const text = tagFromText('Women Floral Lace Puff Sleeve Mini Dress V Neck A-Line');
   assert.equal(text.axes.length.value, '大腿中');
   assert.equal(text.axes.collar.value, 'V领');
@@ -44,8 +44,10 @@ test('打标：关键词规则、合并时看图优先并记待复核、需要�
   const vision = parseVisionTags({ axes: { length: { value: '及膝', conf: 0.9 }, motif: { value: '大花卉' }, collar: '火星领' }, rulers: { line: '柔' }, selling_point_3s: true });
   assert.equal(vision.axes.collar, undefined, '词表外的值丢掉');
   const merged = mergeTags(text, vision);
-  assert.equal(merged.axes.length.value, '及膝');
+  assert.equal(merged.axes.length.value, '大腿中', '裙长是文字可信的轴：冲突时听文字');
+  assert.equal(merged.axes.length.alt, '及膝');
   assert.ok(merged.review.includes('length'));
+  assert.equal(merged.axes.motif.value, '大花卉');
   assert.equal(merged.sellingPoint3s, true);
   assert.equal(needsVision(mergeTags(tagFromText('Dress'), null)), true);
   assert.equal(needsVision(merged), false);

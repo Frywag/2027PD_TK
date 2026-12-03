@@ -33,7 +33,7 @@ export function maskSecrets(text = '') {
     .replace(/\b[A-Za-z0-9_-]{32,}\b/g, (m) => `${m.slice(0, 4)}***`);
 }
 
-export function createMonitor({ ego, store, config, llm, seedream, jobs, platform = process.platform, exec = run }) {
+export function createMonitor({ ego, store, config, llm, seedream, jobs, platform = process.platform, exec = run, imageHost = null }) {
   const startedAt = Date.now();
   // api：上次 status 动作报回的 Ego 接口情况（2.0 的 taskSpace / task.page… 有没有；详情页采集要 detailReady）
   const health = { ok: null, checkedAt: '', lastOkAt: '', error: '', failures: 0, lastLaunchAt: 0, launches: 0, api: null };
@@ -85,6 +85,9 @@ export function createMonitor({ ego, store, config, llm, seedream, jobs, platfor
     if (interrupted.length) list.push({ type: 'job-interrupted', level: 'WARN', message: `${interrupted.length} 个任务因服务重启被中断，确认后点“继续”` });
     if (!seedream.configured) list.push({ type: 'seedream', level: 'INFO', message: '还没有配置 Seedream（ARK_API_KEYS），溶图页不能生图' });
     if (!llm.configured) list.push({ type: 'llm', level: 'INFO', message: '还没有配置文字大模型（LLM_MODEL），卖点文案会用模板草稿' });
+    const ls = llm.status();
+    if (ls.reasoningRejected) list.push({ type: 'llm-reasoning', level: 'WARN', message: `模型不接受 LLM_REASONING=${config.llm.reasoning}，已改为不传（可能在思考、会很慢）：${ls.reasoningRejected.slice(0, 120)}` });
+    if (/LLM_REASONING_OVERFLOW/.test(ls.lastError || '')) list.push({ type: 'llm-reasoning', level: 'WARN', message: '大模型把输出额度用在了思考上：按 scripts/llm-probe.mjs 的建议关掉思考' });
     try {
       const fs = statfsSync(config.dataDir);
       const free = fs.bavail * fs.bsize;
@@ -113,6 +116,7 @@ export function createMonitor({ ego, store, config, llm, seedream, jobs, platfor
       python: { bin: config.python.bin, ...python },
       seedream: seedream.status(),
       llm: llm.status(),
+      imageHost: imageHost ? imageHost.status() : { configured: false },
       jobs: { running: jobs.runningCount(), lanes: jobs.laneLimit },
       disk,
       anomalies: anomalies(),

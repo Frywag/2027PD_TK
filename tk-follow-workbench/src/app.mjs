@@ -14,6 +14,7 @@ import { createEgoAdapter } from './providers/ego-adapter.mjs';
 import { validateRange, metricInteger, DETAIL_DATASETS } from './providers/echotik-detail.mjs';
 import { createSeedream, computeSize, RATIOS, QUALITY_SIDE, SeedreamError } from './providers/seedream.mjs';
 import { createLlm } from './providers/llm.mjs';
+import { createImageHost } from './providers/image-host.mjs';
 import { json, jsonBody, rawBody, parseMultipart, sendFile, serveStatic, HttpError, notFound, badRequest, contentDisposition, safeJoin } from './lib/http.mjs';
 import { imageInfo } from './lib/image-info.mjs';
 import { buildXlsx, zipFiles } from './lib/xlsx.mjs';
@@ -45,6 +46,7 @@ export function createApp(config, overrides = {}) {
   const diag = createDiagLog(config.logDir);
   const notify = overrides.notify || createNotifier({ webhook: config.dingtalkWebhook, store });
   const llm = overrides.llm || createLlm(config.llm);
+  const imageHost = overrides.imageHost || createImageHost({ ...config.imageHost, store });
   const seedream = overrides.seedream || createSeedream({ ...config.seedream, legacyFields: process.env.SEEDREAM_LEGACY_FIELDS === '1' });
   let monitor;
   const ego = overrides.ego || createEgoAdapter({
@@ -71,8 +73,8 @@ export function createApp(config, overrides = {}) {
       }
     },
   });
-  monitor = createMonitor({ ego, store, config, llm, seedream, jobs });
-  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, paths, notify });
+  monitor = createMonitor({ ego, store, config, llm, seedream, jobs, imageHost });
+  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify });
 
   // ---------- SSE ----------
   const liveClients = new Set();

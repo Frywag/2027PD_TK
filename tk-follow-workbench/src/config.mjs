@@ -11,6 +11,10 @@ const num = (value, fallback) => {
   return Number.isFinite(n) && String(value ?? '').trim() !== '' ? n : fallback;
 };
 const list = (value) => String(value || '').split(',').map((s) => s.trim()).filter(Boolean);
+const parseJsonEnv = (value) => {
+  if (!String(value || '').trim()) return null;
+  try { const v = JSON.parse(value); return v && typeof v === 'object' && !Array.isArray(v) ? v : null; } catch { console.warn('LLM_EXTRA_BODY 不是合法的 JSON 对象，已忽略'); return null; }
+};
 const bool = (value, fallback = false) => (value == null || value === '' ? fallback : !/^(0|false|no|off)$/i.test(String(value)));
 
 export function loadConfig(env = process.env) {
@@ -77,15 +81,44 @@ export function loadConfig(env = process.env) {
       timeoutMs: num(env.IMAGE_GENERATE_TIMEOUT_SECONDS, 600) * 1000,
     },
     llm: {
+      // openai = OpenAI 兼容 /chat/completions；lmstudio = LM Studio 原生 /api/v1/chat（能关思考、带速度统计）
+      api: (env.LLM_API || 'openai').toLowerCase(),
       baseUrl: (env.LLM_BASE_URL || arkBase).replace(/\/$/, ''),
-      apiKey: env.LLM_API_KEY || arkKeys[0] || '',
+      apiKey: env.LLM_API_KEY || (env.LLM_BASE_URL ? '' : arkKeys[0]) || '',
       model: env.LLM_MODEL || '',
       visionModel: env.VLM_MODEL || env.LLM_MODEL || '',
-      timeoutMs: num(env.LLM_TIMEOUT_MS, 90_000),
+      // 视觉模型走另一个服务时才填（例如本地模型不能看图，视觉改走方舟）
+      vision: {
+        api: env.VLM_API ? env.VLM_API.toLowerCase() : '',
+        baseUrl: (env.VLM_BASE_URL || '').replace(/\/$/, ''),
+        apiKey: env.VLM_API_KEY || (env.VLM_BASE_URL && /volces\.com/.test(env.VLM_BASE_URL) ? arkKeys[0] : '') || '',
+      },
+      // LM Studio 原生接口的思考开关：off / low / medium / high / on；留空 = 模型默认。打标一定要 off。
+      // 留空时 lmstudio 默认 off；想用模型默认设置就填 default
+      reasoning: ((r) => (r === 'default' ? '' : r || ((env.LLM_API || '').toLowerCase() === 'lmstudio' ? 'off' : '')))(String(env.LLM_REASONING || '').trim().toLowerCase()),
+      // OpenAI 兼容接口附加到请求体的字段（JSON），例如 {"chat_template_kwargs":{"enable_thinking":false}}
+      extraBody: parseJsonEnv(env.LLM_EXTRA_BODY),
+      // auto：有 schema 用 json_schema，否则 json_object；接口不认时自动降级
+      jsonMode: (env.LLM_JSON_MODE || 'auto').toLowerCase(),
+      timeoutMs: num(env.LLM_TIMEOUT_MS, (env.LLM_API || '').toLowerCase() === 'lmstudio' ? 300_000 : 90_000),
+      // 同一个模型服务同时在途的请求数（所有任务合计）；本地模型按 LM Studio 的 parallel 设置填
       concurrency: Math.max(1, num(env.LLM_CONCURRENCY, 4)),
-      // 元/百万 tokens，只用来做花费预估
+      // 元/百万 tokens，只用来做花费预估；本地模型填 0，界面改为估时间
       priceIn: num(env.LLM_PRICE_IN, 0.8),
       priceOut: num(env.LLM_PRICE_OUT, 8),
+    },
+    // 看图打标的图片：inline = 下载后缩成 JPEG、base64 放进请求（本地模型用这个）；url = 直接给原链接（云端模型自己去取）；
+    // host = 下载缩图后传到图床（GEEKAI），把图床链接给模型；auto = LM Studio 原生接口 inline，其余 url
+    vlm: {
+      imageTransport: (env.VLM_IMAGE_TRANSPORT || 'auto').toLowerCase(),
+      imageSide: num(env.VLM_IMAGE_SIDE, 640),
+      recheckSide: num(env.VLM_RECHECK_SIDE, 1024),
+      recheck: bool(env.VLM_RECHECK, true),
+      maxTokens: num(env.VLM_MAX_TOKENS, 320),
+    },
+    imageHost: {
+      uploadUrl: env.GEEKAI_UPLOAD_URL || 'https://geekai.co/api/v1/files',
+      apiKey: env.GEEKAI_API_KEY || '',
     },
     dingtalkWebhook: env.DINGTALK_WEBHOOK || '',
     fx: num(env.FX_USD_CNY, 6.8),
@@ -103,7 +136,12 @@ export function publicConfig(config) {
       maxRefMb: Math.round(config.seedream.maxRefBytes / 1024 / 1024), outputFormat: config.seedream.outputFormat, watermark: config.seedream.watermark,
       concurrency: config.seedream.concurrency,
     },
-    llm: { configured: Boolean(config.llm.apiKey && config.llm.model), model: config.llm.model, visionConfigured: Boolean(config.llm.apiKey && config.llm.visionModel), visionModel: config.llm.visionModel },
+    llm: {
+      configured: Boolean((config.llm.apiKey || config.llm.api === 'lmstudio') && config.llm.model), model: config.llm.model,
+      visionConfigured: Boolean((config.llm.vision.apiKey || config.llm.apiKey || (config.llm.vision.api || config.llm.api) === 'lmstudio') && config.llm.visionModel), visionModel: config.llm.visionModel,
+      api: config.llm.api, local: config.llm.priceIn === 0 && config.llm.priceOut === 0, concurrency: config.llm.concurrency,
+    },
+    imageHost: { configured: Boolean(config.imageHost.apiKey), transport: config.vlm.imageTransport },
     ego: { command: config.ego.command, appName: config.ego.appName, disabled: config.ego.disabled },
     echotik: { base: config.echotik.base, region: config.echotik.region, detail: { batch: config.echotik.detail.batch, restMs: config.echotik.detail.restMs, maxDays: config.echotik.detail.maxDays } },
     python: { bin: config.python.bin, skillsDir: config.python.skillsDir },

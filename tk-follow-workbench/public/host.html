@@ -44,8 +44,10 @@ async function load(check = false) {
   const llm = s.llm;
   document.getElementById('services').replaceChildren(...[
     h('dt', 'Seedream'), h('dd', sd.configured ? h('span.tag.green', `已配置 · ${sd.keyCount} 个 Key`) : h('span.tag.red', '未配置 ARK_API_KEYS'), ` ${sd.model} · 并发 ${sd.active}/${sd.concurrency}${sd.waiting ? ` · 排队 ${sd.waiting}` : ''}`),
-    h('dt', '文字模型'), h('dd', llm.configured ? h('span.tag.green', llm.model) : h('span.tag', '未配置 LLM_MODEL（文案用模板草稿）')),
-    h('dt', '视觉模型'), h('dd', llm.visionConfigured ? h('span.tag.green', llm.visionModel) : h('span.tag', '未配置 VLM_MODEL（只做关键词打标）'), llm.calls ? ` 已调用 ${llm.calls} 次，输入 ${llm.inputTokens} / 输出 ${llm.outputTokens} tokens` : ''),
+    h('dt', '文字模型'), h('dd', llm.configured ? h('span.tag.green', llm.model) : h('span.tag', '未配置 LLM_MODEL（文案用模板草稿）'), llm.configured && llm.host ? ` ${llm.api === 'lmstudio' ? 'LM Studio 原生接口' : 'OpenAI 兼容接口'} · ${llm.host}${llm.api === 'lmstudio' ? ` · 思考 ${llm.reasoning || '模型默认'}` : ''}` : ''),
+    h('dt', '视觉模型'), h('dd', llm.visionConfigured ? h('span.tag.green', llm.visionModel) : h('span.tag', '未配置 VLM_MODEL（只做关键词打标）'), llm.visionConfigured && llm.visionHost && llm.visionHost !== llm.host ? ` ${llm.visionHost}` : '', llm.concurrency ? ` · 并发 ${llm.active || 0}/${llm.concurrency}${llm.waiting ? ` · 排队 ${llm.waiting}` : ''}` : ''),
+    llm.calls ? h('dt', '模型用量') : null, llm.calls ? h('dd', `已调用 ${llm.calls} 次，输入 ${llm.inputTokens} / 输出 ${llm.outputTokens} tokens${llm.reasoningTokens ? `（其中思考 ${llm.reasoningTokens}）` : ''}${llm.tokensPerSecond ? ` · 约 ${llm.tokensPerSecond} token/秒` : ''}`) : null,
+    h('dt', '图床'), h('dd', s.imageHost?.configured ? h('span.tag.green', `已配置 · ${s.imageHost.host}`) : h('span.tag', '未配置 GEEKAI_API_KEY'), s.imageHost?.uploads || s.imageHost?.cached ? ` 已上传 ${s.imageHost.uploads}，复用 ${s.imageHost.cached}` : '', s.imageHost?.lastError ? h('div.small', s.imageHost.lastError) : null),
     llm.lastError ? h('dt', '模型上次错误') : null, llm.lastError ? h('dd.small', llm.lastError) : null,
     h('dt', 'Python'), h('dd', s.python.version || h('span.tag.red', `找不到 ${s.python.bin}`))].filter(Boolean));
   document.getElementById('urls').replaceChildren(...s.urls.map((u) => h('div', u)));

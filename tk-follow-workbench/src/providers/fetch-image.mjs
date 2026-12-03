@@ -42,6 +42,33 @@ export async function downloadImage(url, { maxBytes = 30 * 1024 * 1024, timeoutM
   return { buffer, info };
 }
 
+/**
+ * 看图打标用的图：统一转成 JPEG、长边缩到 maxSide（macOS 自带 sips）。
+ * 本地模型（llama.cpp）不认 webp，TikTok 图片又多是 webp，所以不管大小都转。没有 sips 的系统原样返回。
+ */
+export async function toJpeg(buffer, { maxSide = 640, quality = 82, platform = process.platform } = {}) {
+  const info = imageInfo(buffer);
+  if (!info) return { buffer, mime: 'application/octet-stream', converted: false };
+  const long = Math.max(info.width || 0, info.height || 0);
+  if (info.format === 'jpeg' && long && long <= maxSide) return { buffer, mime: 'image/jpeg', converted: false };
+  if (platform !== 'darwin') return { buffer, mime: info.mime, converted: false };
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-vlm-'));
+  try {
+    const src = join(dir, `in.${info.format === 'jpeg' ? 'jpg' : info.format}`);
+    const out = join(dir, 'out.jpg');
+    writeFileSync(src, buffer);
+    // 只缩不放：长边本来就小于 maxSide 时不加 -Z
+    const args = [...(!long || long > maxSide ? ['-Z', String(maxSide)] : []), '-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), src, '--out', out];
+    await new Promise((resolve, reject) => execFile('sips', args, { timeout: 30_000 }, (e) => (e ? reject(e) : resolve())));
+    const next = readFileSync(out);
+    return imageInfo(next) ? { buffer: next, mime: 'image/jpeg', converted: true } : { buffer, mime: info.mime, converted: false };
+  } catch {
+    return { buffer, mime: info.mime, converted: false };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** 参考图压缩：<1MB 原样；≥1MB 且长边 >1600，或 ≥2MB → 最长边 1600、JPEG 85（只在 macOS 有 sips 时做）。 */
 export async function shrinkForReference(buffer, { platform = process.platform } = {}) {
   const info = imageInfo(buffer);

@@ -45,7 +45,7 @@
 1. 装 Node.js 22.13+；装好 Ego Lite 并启用命令行工具，在 Ego Lite 里登录 echotik.live。
 2. `git clone` 本仓库，放在“桌面 / 文稿 / 下载”**以外**的位置；`git lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4"` 拉下数据文件（安装脚本也会尝试）。
 3. 双击 `tk-follow-workbench/deploy/mac/安装并启动.command`：检查环境、生成 `.env` 和邀请码、装成 launchd 后台服务、等服务起来、打印给同事的地址。
-4. 编辑 `tk-follow-workbench/.env`：填 `ARK_API_KEYS`（Seedream），按控制台实际开通的模型填 `LLM_MODEL` / `VLM_MODEL`，再双击一次安装脚本。
+4. 编辑 `tk-follow-workbench/.env`：填 `ARK_API_KEYS`（Seedream），按控制台实际开通的模型填 `LLM_MODEL` / `VLM_MODEL`（本地 LM Studio 见下面“配置”），再双击一次安装脚本。填完模型先跑 `node --env-file=.env scripts/llm-probe.mjs` 核对。
 5. 浏览器打开 `http://127.0.0.1:4320`，注册第一个账号（管理员）。想先看已有成果：`npm run import:existing`。
 6. 其他脚本：`停止并卸载.command`、`导出诊断包.command`（打码后的日志、任务、异常，发给维护的人）。
 
@@ -65,7 +65,8 @@ npm start
 全部在 `.env`，说明见 [.env.example](.env.example)。要点：
 
 - **Seedream**：`ARK_API_KEYS`（逗号分隔，按请求轮询）、`SEEDREAM_MODEL=doubao-seedream-5-5-261028`、档位 `1K/1.5K/2K`、总像素 `921600–4624220`（官方 5.5 上限 8294400，扩大前先验证费用）、参考图 ≤10 张 ≤25MB、`watermark=false`、PNG、`b64_json`。Key 只在主机上，不下发到浏览器、不进日志和诊断包。
-- **大模型**：OpenAI 兼容 `/chat/completions`，默认用方舟地址和第一条 ARK Key；模型名必须按控制台填写。没配时：打标只做关键词，文案用模板草稿。
+- **大模型**：两种接口。`LLM_API=openai`（默认）：OpenAI 兼容 `/chat/completions`，默认用方舟地址和第一条 ARK Key；`LLM_API=lmstudio`：LM Studio 原生 `/api/v1/chat`，用 `reasoning:"off"` 关掉思考、返回速度统计，图片只能 base64。视觉模型可以单独走另一个服务（`VLM_API` / `VLM_BASE_URL` / `VLM_API_KEY`）。同一服务所有任务合计最多 `LLM_CONCURRENCY` 路在途。模型名必须按控制台或 `/v1/models` 填写。没配时：打标只做关键词，文案用模板草稿。
+- **本地模型打标（v2）**：本地模型输出慢（20–30 token/秒），打标按“少吐字”设计——文字可信的轴（品类、裙长、袖长、面料）标题有就不问；其余轴图文一起问，只输出短键 + 词表原词的一行 JSON（约 60–120 token，旧版约 350）；文字和图冲突或模型拿不准的款，只就争议的轴用大图复核；按图片内容缓存（TikTok 图片链接带签名、每次都变）；品牌商品按品牌轮流看、分布稳定就停；跑之前估分钟数，可设“最多跑几分钟”，到点停、下次接着跑。图片默认下载后转 JPEG（本地模型不认 webp）、长边 640，base64 放进请求；`VLM_IMAGE_TRANSPORT=host` 改走图床（`GEEKAI_API_KEY`）。探针 `scripts/llm-probe.mjs` 会测连通、哪种方式能关思考、能不能看图、图床链接能不能公开访问、并发几路最快，并给出建议的 `.env`。
 - **Ego / Echotik**：`EGO_DISABLED=1` 时只能用导入功能；接口翻榜（实验）的节奏 `ECHOTIK_PACE_MS`、`ECHOTIK_PAGES_PER_REST`、`ECHOTIK_REST_MS`；详情页采集 `ECHOTIK_DETAIL_BATCH`（每批款数，默认 10）、`ECHOTIK_DETAIL_REST_MS`（批间休息，默认 20000，±20%）、`ECHOTIK_DETAIL_ITEM_TIMEOUT_MS`（每款超时，默认 90000）、`ECHOTIK_DETAIL_MAX_DAYS`（区间最长天数，默认 183）。详情页采集要 Ego Lite 2.0 接口（`taskSpace` / `task.page`），主机页会显示有没有。
 
 ## Seedream 接入约定（按《Seedream 5.5 接入说明》）

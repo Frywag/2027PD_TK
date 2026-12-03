@@ -218,6 +218,7 @@ details.exp[open]>summary{margin:0}
       <div class="actions">
         <button class="btn small" id="btnFilter">按项目设置重新筛选</button>
         <label class="inline small">本次最多看图<input type="number" id="tagLimit" value="300"></label>
+        <label class="inline small" title="0 = 不限；到点停，下次接着跑（看过的不重看）">最多跑<input type="number" id="tagMinutes" value="0" min="0" style="width:64px">分钟</label>
         <button class="btn small" id="btnTag">打标</button>
         <button class="btn small" id="btnGrid">归格</button>
       </div></header>
@@ -730,7 +731,7 @@ $('btnCheck').onclick = act($('btnCheck'), async () => {
   toast(r.loggedIn ? 'Echotik 已登录' : `Echotik 没有登录或被拦：${JSON.stringify(r.gate || {}).slice(0, 160)}`, { error: !r.loggedIn });
 });
 $('btnFilter').onclick = act($('btnFilter'), () => TK.runJob('products.filter'));
-$('btnTag').onclick = act($('btnTag'), () => TK.runJob('products.tag', { params: { limit: Number($('tagLimit').value) || 0 } }));
+$('btnTag').onclick = act($('btnTag'), () => TK.runJob('products.tag', { params: { limit: Number($('tagLimit').value) || 0, minutes: Number($('tagMinutes').value) || 0 } }));
 $('btnGrid').onclick = act($('btnGrid'), () => TK.runJob('grid.assign'));
 $('q').oninput = TK.debounce(() => { offset = 0; load().catch(fail); }, 300);
 $('included').onchange = () => { offset = 0; load().catch(fail); };

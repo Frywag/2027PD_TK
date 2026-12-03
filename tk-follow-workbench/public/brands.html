@@ -34,6 +34,7 @@
         <label class="inline">中位价门槛 $<input type="number" id="threshold" min="0"></label>
         <button class="btn" id="btnSeed">导入种子品牌</button>
         <button class="btn" id="btnAdd">新增品牌</button>
+        <button class="btn" id="btnTagAll" title="目标品牌轮流看图，每个品牌分布稳定就停（自适应抽样）">目标品牌一起打标</button>
       </div></header>
     <div class="table-wrap"><table class="data" id="brandTable"><thead><tr><th>品牌</th><th class="num">中位价</th><th>目标</th><th>定位（人群×场合）</th><th class="num">商品</th><th class="num">已打标</th><th>设计语言</th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
@@ -55,8 +56,10 @@
 const { h, api, act, toast, fail } = TK;
 let threshold = 180;
 
+let lastBrands = [];
 async function load() {
   const data = await api('/api/brands');
+  lastBrands = data.brands;
   threshold = data.threshold;
   document.getElementById('threshold').value = threshold;
   // 主按钮只给“下一步”：没有品牌时导入种子品牌，有品牌但还没有商品时导入商品
@@ -107,6 +110,15 @@ async function openBrand(id) {
 }
 
 document.getElementById('threshold').onchange = act(null, async (e) => { await api('/api/brands/threshold', { method: 'PUT', body: { threshold: Number(e.target.value) } }); toast('门槛已更新'); load(); });
+document.getElementById('btnTagAll').onclick = act(document.getElementById('btnTagAll'), async () => {
+  const ids = lastBrands.filter((b) => (b.status === 'target' || (b.target && b.status !== 'excluded')) && b.stats?.products).map((b) => b.id);
+  if (!ids.length) { toast('还没有带商品的目标品牌：先导入品牌商品', { error: true }); return; }
+  const limit = prompt(`${ids.length} 个目标品牌轮流看图。每个品牌最多看多少款？（分布稳定会提前停）`, '80');
+  if (limit == null) return;
+  const minutes = prompt('这次最多跑几分钟？（0 = 不限；到点停，下次接着跑）', '0');
+  if (minutes == null) return;
+  await TK.runJob('brand.tag', { projectId: '', params: { brandIds: ids, limit: Number(limit) || 0, minutes: Number(minutes) || 0 } });
+});
 document.getElementById('btnSeed').onclick = act(document.getElementById('btnSeed'), async () => { const r = await api('/api/brands/seed', { method: 'POST' }); toast(`新增 ${r.added} 个，共 ${r.total} 个`); load(); });
 document.getElementById('btnAdd').onclick = () => {
   const form = h('form.col', h('label.field', h('span', '品牌名'), h('input', { name: 'name', required: true })), h('label.field', h('span', '官网'), h('input', { name: 'url' })), h('label.field', h('span', '中位价 $'), h('input', { name: 'medianPrice', type: 'number' })), h('label.field', h('span', '人群 × 场合'), h('input', { name: 'audience' })), h('button.btn.primary', '保存'));
