@@ -97,7 +97,7 @@ async function openCell(cell) {
   box.classList.remove('hidden');
   box.replaceChildren(h('header', h('div', h('h2', cell.replace('|', ' × ')), h('p', `${r.total} 款，按排名`)), h('div.actions', h('button.btn.small.ghost', { onclick: () => box.classList.add('hidden') }, '收起'))),
     r.products.length
-      ? h('div.cards', r.products.map((p) => h('div.card', TK.img(p.cover_url, 'x'), h('div.body', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, p.title.slice(0, 60)), h('span', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · GMV ${TK.money(p.gmv_30d)}`),
+      ? h('div.cards', r.products.map((p) => h('div.card', TK.coverImg(p, 'x'), h('div.body', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, p.title.slice(0, 60)), h('span', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · GMV ${TK.money(p.gmv_30d)}`),
         p.grid ? h('div.chips', h('span.tag', p.grid.style), (p.grid.timeTags || []).map((t) => h('span.tag.blue', t)), (p.grid.outOfScope || []).map((t) => h('span.tag.red', t))) : null))))
       : h('div.empty', '这个格子里没有款。'));
   box.scrollIntoView({ behavior: 'smooth' });

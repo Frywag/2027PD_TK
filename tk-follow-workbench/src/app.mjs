@@ -37,9 +37,10 @@ export function createApp(config, overrides = {}) {
     assets: join(config.dataDir, 'assets'),
     uploads: join(config.dataDir, 'uploads'),
     generations: join(config.dataDir, 'generations'),
+    covers: join(config.dataDir, 'covers'),
     public: join(APP_DIR, 'public'),
   };
-  for (const dir of [paths.data, paths.assets, paths.uploads, paths.generations]) mkdirSync(dir, { recursive: true });
+  for (const dir of [paths.data, paths.assets, paths.uploads, paths.generations, paths.covers]) mkdirSync(dir, { recursive: true });
 
   const store = overrides.store || createStore(config.dbFile);
   const repo = createRepo(store);
@@ -77,7 +78,7 @@ export function createApp(config, overrides = {}) {
   monitor = createMonitor({ ego, store, config, llm, seedream, jobs, imageHost });
   const taxonomies = overrides.taxonomies || createTaxonomyRegistry({ userDir: join(config.dataDir, 'taxonomies') });
   const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
-  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies });
+  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies, downloadImage: overrides.downloadImage });
 
   // ---------- SSE ----------
   const liveClients = new Set();
@@ -380,9 +381,12 @@ export function createApp(config, overrides = {}) {
     if (ordered && ids.length) repo.setCandidateListRanks(project.id, parsed.items.filter((i) => i.listRank != null).map((i) => [i.product.id, i.listRank]));
     const rejected = { count: parsed.rejectedCount || 0, roundedIds: parsed.roundedIds || 0, examples: (parsed.rejected || []).slice(0, 5), hint: parsed.roundedIds ? EXCEL_ID_REASON : '' };
     store.event('PRODUCTS_IMPORTED', `${file.filename}：${ids.length} 款${ordered ? '（官方导出，按文件顺序）' : ''}${tagged ? `（带标签 ${tagged}）` : ''}${enriched ? `，补月销/差评 ${enriched}` : ''}${rejected.count ? `，拒收 ${rejected.count} 行${rejected.roundedIds ? `（其中 ${rejected.roundedIds} 行商品 ID 被 Excel 存成了数字）` : ''}` : ''}`, { projectId: project.id, actor: actor(ctx), level: rejected.count ? 'WARN' : 'INFO' });
+    // 封面图马上存到主机：Echotik 导出表里的封面链接导出后约 24 小时就失效
+    const coverIds = ids.filter((id) => /^https?:\/\//i.test(repo.getProduct(id)?.cover_url || ''));
+    const coversJob = coverIds.some((id) => !repo.getProduct(id).cover_file) ? jobs.enqueue('products.covers', { projectId: project.id, params: { ids: coverIds }, createdBy: actor(ctx) }) : null;
     let job = null;
     if (ids.length && body.fields.autoFilter !== '0') job = jobs.enqueue('products.filter', { projectId: project.id, params: { chain: body.fields.chain === '1' }, createdBy: actor(ctx) });
-    return { kind: parsed.kind, ordered, imported: ids.length, tagged, enriched, rejected, job };
+    return { kind: parsed.kind, ordered, imported: ids.length, tagged, enriched, rejected, job, coversJob };
   });
   route('GET', '/api/projects/:id/products', (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
@@ -504,7 +508,7 @@ export function createApp(config, overrides = {}) {
     const counts = Object.fromEntries(DETAIL_DATASETS.map((d) => [d, { complete: 0, partial: 0, not_collected: 0, blocked_auth: 0 }]));
     const summary = { products: products.length, full: 0, partial: 0, notCollected: 0 };
     let rows = products.map((p) => {
-      const row = { id: p.id, title: p.title, cover_url: p.cover_url, rank: p.rank, listRank: p.listRank, included: p.included, ...coverageRow(cov.get(p.id)) };
+      const row = { id: p.id, title: p.title, cover_url: p.cover_url, cover_file: p.cover_file, rank: p.rank, listRank: p.listRank, included: p.included, ...coverageRow(cov.get(p.id)) };
       for (const d of DETAIL_DATASETS) counts[d][row.statuses[d]] += 1;
       const values = Object.values(row.statuses);
       if (values.every((s) => s === 'complete')) { row.state = 'complete'; summary.full += 1; }
@@ -849,7 +853,7 @@ export function createApp(config, overrides = {}) {
     const flat = flatAxes(p.tags);
     return {
       id: p.id, title: p.title, cn_name: p.cn_name, shop: p.shop, category: p.category, price: p.price, sales_30d: p.sales_30d, sales_90d: p.sales_90d, sales_total: p.sales_total,
-      gmv_30d: p.gmv_30d, gmv_total: p.gmv_total, creators: p.creators, videos: p.videos, listed_at: p.listed_at, cover_url: p.cover_url, url: p.url,
+      gmv_30d: p.gmv_30d, gmv_total: p.gmv_total, creators: p.creators, videos: p.videos, listed_at: p.listed_at, cover_url: p.cover_url, cover_file: p.cover_file, url: p.url,
       tags: flat, tagSource: p.tagSource, review: p.tags?.review || [], grid: p.grid?.cell ? { crowd: p.grid.crowd, scene: p.grid.scene, style: p.grid.style, styleName: p.grid.styleName, timeTags: p.grid.timeTags, outOfScope: p.grid.outOfScope, manual: Boolean(p.grid.manual) } : null,
       monthly: p.monthly, reviewStats: p.reviewStats, detail: p.detail?.range ? p.detail : null,
     };
@@ -895,6 +899,7 @@ export function createApp(config, overrides = {}) {
       const [, , kind, ...rest] = url.pathname.split('/').map((s) => decodeURIComponent(s));
       if (kind === 'assets') { if (serveStatic(req, res, paths.assets, rest.join('/'), { cache: 'private, max-age=3600' })) return undefined; }
       else if (kind === 'uploads') { if (serveStatic(req, res, paths.uploads, rest.join('/'), { cache: 'private, max-age=3600' })) return undefined; }
+      else if (kind === 'covers') { if (serveStatic(req, res, paths.covers, rest.join('/'), { cache: 'private, max-age=86400' })) return undefined; }
       else if (kind === 'generations') {
         const g = repo.getGeneration(rest[0]);
         if (g?.outputPath && safeJoin(paths.generations, g.outputPath.slice(paths.generations.length + 1)) && existsSync(g.outputPath)) {

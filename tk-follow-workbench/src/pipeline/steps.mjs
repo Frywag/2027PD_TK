@@ -9,7 +9,7 @@ export const detailParamsFor = (project) => ({ ...DETAIL_PARAM_DEFAULTS, ...(pro
 
 export const STEPS = [
   { no: 1, key: 'brands', title: '品牌设计语言', page: '/brands.html', goal: '找到美国受青中年女性欢迎、销售中位价 ≥ $180 的品牌；下载类目图片全量打标，抽象出品牌设计语言', jobs: ['brand.import', 'brand.crawl', 'brand.tag', 'brand.language'] },
-  { no: 2, key: 'echotik', title: 'Echotik 商品榜抓取', page: '/products.html', goal: '导入 Echotik 商品库官方导出的 top1000（按导出顺序），按动销筛选；图片打标；对候选款采详情页（区间销量、每日销量、低星评论）', jobs: ['echotik.collect', 'products.import', 'products.filter', 'products.tag', 'echotik.detail'] },
+  { no: 2, key: 'echotik', title: 'Echotik 商品榜抓取', page: '/products.html', goal: '导入 Echotik 商品库官方导出的 top1000（按导出顺序），按动销筛选；图片打标；对候选款采详情页（区间销量、每日销量、低星评论）', jobs: ['echotik.collect', 'products.import', 'products.filter', 'products.covers', 'products.tag', 'echotik.detail'] },
   { no: 3, key: 'grid', title: '人群 × 场景格子', page: '/grid.html', goal: '按人群、场景（、风格）给产品归格，找销售机会', jobs: ['grid.assign'] },
   { no: 4, key: 'funnel', title: '8 轮漏斗', page: '/funnel.html', goal: '品牌语言 × 1000 款交叉比对 → 放进格子 → 漏斗筛选；每个目标品牌重复一遍', jobs: ['funnel.run'] },
   { no: 5, key: 'competitors', title: '竞品数据与定价', page: '/selections.html#pricing', goal: '对选出的款补一轮竞品数据，给定价和成本核算做参考', jobs: ['competitors.collect', 'competitors.python'] },

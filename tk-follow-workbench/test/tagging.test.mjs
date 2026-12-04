@@ -247,10 +247,14 @@ test('图床：multipart 传 file + purpose=file-url，读 url；同一张图只
 // 模拟 LM Studio：/api/v1/chat + 商品图片（每张图颜色不同；dupA / dupB 内容相同，用来测按内容缓存）
 async function startMockLmStudio() {
   const requests = [];
+  const state = { expired: false, imageGets: 0 };
   const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     if (req.method === 'GET' && req.url.startsWith('/img/')) {
+      state.imageGets += 1;
+      // 模拟 Echotik 封面链接过期：带签名的链接到期后返回 403
+      if (state.expired) { res.writeHead(403); return res.end('expired'); }
       const id = req.url.slice(5).replace('.png', '');
       const seed = id.startsWith('dup') ? 7 : [...id].reduce((s, ch) => s + ch.charCodeAt(0), 0);
       res.writeHead(200, { 'content-type': 'image/png' });
@@ -268,7 +272,7 @@ async function startMockLmStudio() {
     res.writeHead(404); res.end('{}');
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${server.address().port}`, requests, close: () => new Promise((r) => server.close(r)) };
+  return { url: `http://127.0.0.1:${server.address().port}`, requests, state, close: () => new Promise((r) => server.close(r)) };
 }
 
 test('整条打标：LM Studio 原生接口 + 图片放进请求 + 复核 + 按内容缓存', async (t) => {
@@ -355,6 +359,93 @@ test('整条打标：LM Studio 原生接口 + 图片放进请求 + 复核 + 按�
   assert.equal(status.llm.reasoning, 'off');
   assert.ok(status.llm.tokensPerSecond > 0);
   assert.ok(!JSON.stringify(status).includes('lm-token'), '主机状态里不出现 Key');
+});
+
+test('封面图导入时存到主机：链接过期后打标、页面照样用存下来的图；没存下的提示重新导出', async (t) => {
+  const lm = await startMockLmStudio();
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-cover-'));
+  const config = loadConfig({
+    DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), PORT: '0', TRUST_LOOPBACK: '0',
+    LLM_API: 'lmstudio', LLM_BASE_URL: `${lm.url}/v1`, LLM_API_KEY: 'lm-token', LLM_MODEL: 'qwen-local', LLM_CONCURRENCY: '2', LLM_PRICE_IN: '0', LLM_PRICE_OUT: '0',
+  });
+  const app = createApp(config);
+  app.start();
+  await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  t.after(async () => { app.stop(); await new Promise((r) => app.server.close(r)); app.store.close(); await lm.close(); });
+  let cookie = '';
+  const call = async (path, { method = 'GET', body, form } = {}) => {
+    const headers = { cookie };
+    let payload = form;
+    if (body !== undefined) { headers['content-type'] = 'application/json'; payload = JSON.stringify(body); }
+    const res = await fetch(base + path, { method, headers, body: payload });
+    const set = res.headers.get('set-cookie');
+    if (set) cookie = set.split(';')[0];
+    const data = await res.json();
+    if (!res.ok) throw new Error(`${path} → ${res.status} ${data.error}`);
+    return data;
+  };
+  const settle = async () => {
+    await wait(100);
+    for (let i = 0; i < 200; i++) { const { jobs } = await call('/api/jobs?status=queued,running'); if (!jobs.length) return; await wait(100); }
+    throw new Error('任务一直没跑完');
+  };
+  await call('/api/auth/register', { method: 'POST', body: { username: 'alice', password: 'secret1' } });
+  const { project } = await call('/api/projects', { method: 'POST', body: { name: '连衣裙测试', brandIds: [] } });
+  const ids = ['1732000000000000001', '1732000000000000002', '1732000000000000003'];
+  const exportCsv = (third) => `导出自EchoTik.live\r\n${toCsv(['商品Id', '商品名称', '店铺名称', '封面图片', '分类'], ids.map((id, i) => [id, `Women Lace Puff Sleeve Mini Dress V Neck ${i}`, `Shop${i}`, i === 2 ? third : `${lm.url}/img/tk${i}.png`, '女装与女士内衣/女士连衣裙/女士休闲连衣裙']))}`;
+  const upload = async (csv) => { const fd = new FormData(); fd.append('file', new Blob([csv], { type: 'text/csv' }), '商品列表.csv'); return call(`/api/projects/${project.id}/products/import`, { method: 'POST', form: fd }); };
+
+  // 导入：第三款的封面链接已经打不开（404）
+  const imported = await upload(exportCsv(`${lm.url}/gone/tk2.png`));
+  assert.equal(imported.imported, 3);
+  assert.ok(imported.coversJob, '导入后马上排队存封面');
+  await settle();
+  const coversJob = await call(`/api/jobs/${imported.coversJob.id}`);
+  assert.equal(coversJob.job.status, 'done');
+  assert.match(coversJob.job.result.summary, /存好 2 张.*1 张没存下来/);
+  assert.ok(coversJob.logs.some((l) => /24 小时.*重新导出/.test(l.message)), '没存下来时提示链接过期、重新导出');
+  let list = await call(`/api/projects/${project.id}/products?included=all`);
+  assert.equal(list.counts.covers, 2);
+  assert.equal(list.counts.withCover, 3);
+  const p0 = list.products.find((p) => p.id === ids[0]);
+  assert.equal(p0.cover_file, `covers/${ids[0]}.png`);
+  assert.match(p0.cover_url, /^http/, '原链接保留');
+  const file = await fetch(`${base}/files/${p0.cover_file}`, { headers: { cookie } });
+  assert.equal(file.status, 200);
+  assert.equal(file.headers.get('content-type'), 'image/png');
+  assert.equal((await fetch(`${base}/files/${p0.cover_file}`)).status, 401, '存下来的图要登录才能看');
+
+  // 链接全部过期：打标用存下来的图，不再去下载
+  lm.state.expired = true;
+  const gets = lm.state.imageGets;
+  const { job } = await call('/api/jobs', { method: 'POST', body: { type: 'products.tag', projectId: project.id, params: { limit: 10 } } });
+  await settle();
+  const tagged = await call(`/api/jobs/${job.id}`);
+  assert.equal(tagged.job.status, 'done', JSON.stringify(tagged.logs.slice(-5)));
+  assert.equal(lm.state.imageGets, gets, '存过封面的款（含复核）不下载原链接');
+  assert.equal(tagged.logs.filter((l) => /看图失败/.test(l.message)).length, 1, '只有没存下封面的那款看图失败');
+  list = await call(`/api/projects/${project.id}/products?included=all`);
+  assert.equal(list.products.find((p) => p.id === ids[0]).tagSource, 'vision');
+  assert.ok(lm.requests.some((r) => /^data:image\/(png|jpeg);base64,/.test(r.input[0].data_url || '')), '本地图放进请求');
+
+  // 手动补存：链接还是打不开 → 任务失败并说明怎么办
+  const retry = (await call('/api/jobs', { method: 'POST', body: { type: 'products.covers', projectId: project.id } })).job;
+  await settle();
+  const failed = await call(`/api/jobs/${retry.id}`);
+  assert.equal(failed.job.status, 'failed');
+  assert.match(failed.job.error, /重新导出/);
+
+  // 重新导出（新链接）再导入：只补存缺的那张，已打的标签不丢
+  lm.state.expired = false;
+  const again = await upload(exportCsv(`${lm.url}/img/tk2.png`));
+  assert.ok(again.coversJob);
+  await settle();
+  const fill = await call(`/api/jobs/${again.coversJob.id}`);
+  assert.match(fill.job.result.summary, /存好 1 张.*之前已存 2 张/);
+  list = await call(`/api/projects/${project.id}/products?included=all`);
+  assert.equal(list.counts.covers, 3);
+  assert.equal(list.products.find((p) => p.id === ids[0]).tagSource, 'vision');
 });
 
 test('floral 有好几种意思：写明印花只在大小花里选；只说 floral 也可能是立体花、蕾丝花、纯色点缀', () => {

@@ -43,7 +43,7 @@ async function loadList() {
   selections = (await api(`/api/projects/${pid}/selections`)).selections;
   document.getElementById('listTitle').textContent = `打样名单 ${selections.length} 款`;
   document.getElementById('list').replaceChildren(...(selections.length ? selections.map((s) => h(`div.list-item${s.id === current ? '.on' : ''}`, { onclick: () => { current = s.id; const u = new URL(location.href); u.searchParams.set('selection', s.id); history.replaceState(null, '', u); loadList(); loadDetail(); } },
-    TK.img(s.finalImage ? `/files/generations/${s.finalImage}` : s.product?.cover_url),
+    s.finalImage ? TK.img(`/files/generations/${s.finalImage}`) : TK.coverImg(s.product),
     h('div.grow', h('b', s.styleCode), h('div.small', (s.product?.title || '').slice(0, 50)), h('div.chips',
       h('span.tag', s.brandName || '—'),
       s.pricing?.decision ? h(`span.tag.${s.pricing.decision.go === false ? 'red' : 'green'}`, `$${s.pricing.decision.price}`) : h('span.tag', '未定价'),
@@ -60,7 +60,7 @@ async function loadDetail() {
   const p = ctx.product;
   const box = document.getElementById('detail');
   box.replaceChildren(
-    h('div.row', TK.img(p.cover_url, 'thumb.lg'), h('div.grow.col', { style: { gap: '4px' } },
+    h('div.row', TK.coverImg(p, 'thumb.lg'), h('div.grow.col', { style: { gap: '4px' } },
       h('div.row', h('h2', { style: { margin: 0 } }, s.styleCode), h('span.tag', ctx.brand.name || ''), ctx.match.tier ? h(`span.tag.${TK.tierTone(ctx.match.tier)}`, `${ctx.match.tier} ${ctx.match.score}`) : null, ctx.funnel.destination ? h(`span.tag.${TK.destTone(ctx.funnel.destination)}`, ctx.funnel.destination) : null),
       h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, p.title),
       h('div.small.muted', `${p.shop} · ${TK.money(p.price)} · 近 30 天 ${TK.compact(p.sales_30d)} 件 / ${TK.money(p.gmv_30d)} · 达人 ${TK.num(p.creators)} · ${ctx.grid.crowd || ''} ${ctx.grid.scene || ''} ${ctx.grid.styleName || ''}`),

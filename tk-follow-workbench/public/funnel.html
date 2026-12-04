@@ -86,7 +86,7 @@ async function load() {
 function rowEl(r) {
   const p = r.product || {};
   const tr = h('tr',
-    h('td', TK.img(p.cover_url)),
+    h('td', TK.coverImg(p)),
     h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || r.productId).slice(0, 80)), h('div.small.muted', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · ${p.grid ? `${p.grid.crowd}·${p.grid.scene}` : ''}`), lacksDetail(r) ? h('span.tag', { title: '走到了需求证据，但还没采详情页（区间销量、每日销量、评论首页）' }, '缺详情页数据') : null),
     h('td.num', r.match?.score ?? ''),
     h('td', r.match ? h(`span.tag.${TK.tierTone(r.match.tier)}`, r.match.tier) : ''),

@@ -228,7 +228,9 @@
   };
 
   TK.imgFallback = (img) => { img.onerror = null; img.src = 'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="60" height="80"><rect width="60" height="80" fill="%238e8e93" fill-opacity=".14"/><text x="30" y="44" font-size="10" font-family="-apple-system,PingFang SC,sans-serif" text-anchor="middle" fill="%238e8e93">无图</text></svg>'; };
-  TK.img = (src, cls = 'thumb') => TK.h(`img.${cls}`, { src: src || '', loading: 'lazy', referrerpolicy: 'no-referrer', onerror: (e) => TK.imgFallback(e.target) });
+  TK.img = (src, cls = 'thumb', fallback = '') => TK.h(`img.${cls}`, { src: src || fallback || '', loading: 'lazy', referrerpolicy: 'no-referrer', onerror: (e) => { if (fallback && src && e.target.getAttribute('src') !== fallback) e.target.src = fallback; else TK.imgFallback(e.target); } });
+  /** 商品封面：先用存在主机上的那张（Echotik 的封面链接约 24 小时就失效），读不到再用原链接。 */
+  TK.coverImg = (p, cls = 'thumb') => (p?.cover_file ? TK.img(`/files/${p.cover_file.split('/').map(encodeURIComponent).join('/')}`, cls, p.cover_url) : TK.img(p?.cover_url, cls));
 
   window.TK = TK;
 })();

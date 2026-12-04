@@ -136,6 +136,8 @@ export function createStore(file = ':memory:') {
   ensureColumn('tk_products', 'detail_json', "TEXT NOT NULL DEFAULT '{}'");
   // 官方导出表里的顺序（导入顺序 = 榜单顺序），筛选时按它排
   ensureColumn('project_products', 'list_rank', 'INTEGER');
+  // 存在主机上的封面图（data/ 下的相对路径）：Echotik 导出表里的封面链接带签名，24 小时后就打不开了
+  ensureColumn('tk_products', 'cover_file', "TEXT NOT NULL DEFAULT ''");
 
   function transaction(fn) {
     db.exec('BEGIN');

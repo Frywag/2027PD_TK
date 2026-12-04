@@ -217,6 +217,7 @@ details.exp[open]>summary{margin:0}
     <header><div><h2>商品表</h2><p id="counts"></p></div>
       <div class="actions">
         <button class="btn small" id="btnFilter">按项目设置重新筛选</button>
+        <button class="btn small" id="btnCovers" title="导入时会自动存；没存全时点这里补存（Echotik 的封面链接导出后约 24 小时失效）">封面存到主机</button>
         <label class="inline small">本次最多看图<input type="number" id="tagLimit" value="300"></label>
         <label class="inline small" title="0 = 不限；到点停，下次接着跑（看过的不重看）">最多跑<input type="number" id="tagMinutes" value="0" min="0" style="width:64px">分钟</label>
         <button class="btn small" id="btnTag">打标</button>
@@ -349,7 +350,7 @@ function renderCoverage() {
     h('div.legend', order.map((st) => h('span', h(`i.covkey.${st}`), ST[st][0]))));
   const rows = [...c.rows].sort((a, b) => (a.state === 'complete') - (b.state === 'complete') || (a.listRank ?? a.rank ?? 1e9) - (b.listRank ?? b.rank ?? 1e9));
   $('covList').replaceChildren(h('div.touched', { role: 'list', 'aria-label': '采过详情页的款' }, rows.map((r) => h('div.list-item', { role: 'listitem', tabindex: 0, onclick: () => openDetail(r.id), onkeydown: (e) => { if (e.key === 'Enter') openDetail(r.id); } },
-    TK.img(r.cover_url),
+    TK.coverImg(r),
     h('div.grow', { style: { minWidth: 0 } }, h('div.small.clip1', r.title || r.id), h('div.small.muted', `#${r.listRank ?? r.rank ?? '–'} · ${r.id}`)),
     covChips(r)))));
 }
@@ -586,7 +587,7 @@ function renderSheet(d, reload, modal) {
   const issues = DS.filter(([k]) => ['partial', 'blocked_auth'].includes(statusOf(k)));
   const collectOne = h('button.btn.small', { type: 'button', onclick: act(null, async () => { await startDetail({ target: 'ids', ids: [p.id] }); modal.close(); loadCoverage(); }) }, DS.every(([k]) => statusOf(k) === 'complete') ? '重新检查这款' : '采这款（补缺）');
   const rangeSel = d.ranges.length > 1 ? h('select', { 'aria-label': '采集区间', onchange: (e) => { const [start, end] = e.target.value.split('|'); reload({ start, end }).catch(fail); } }, d.ranges.map((r) => h('option', { value: `${r.start}|${r.end}`, selected: r.start === d.range.start && r.end === d.range.end }, `${slash(r.start)} – ${slash(r.end)}`))) : h('span', `${slash(d.range.start)} – ${slash(d.range.end)}`);
-  const head = h('div.sheet-head', TK.img(p.cover_url, 'thumb.lg'), h('div.grow.col', { style: { gap: '6px' } },
+  const head = h('div.sheet-head', TK.coverImg(p, 'thumb.lg'), h('div.grow.col', { style: { gap: '6px' } },
     h('a', { href: p.url || `https://echotik.live/products/${p.id}`, target: '_blank', rel: 'noreferrer' }, p.title || p.id),
     h('div.small.muted', [p.shop, p.category, p.id].filter(Boolean).join(' · ')),
     h('div.chips', DS.map(([k, , label]) => h(`span.tag.${ST[statusOf(k)][1]}`, `${label} ${ST[statusOf(k)][0]}`))),
@@ -631,7 +632,7 @@ async function load() {
   const data = await api(`/api/projects/${pid()}/products?included=${inc}&q=${q}&offset=${offset}&limit=${limit}`);
   lastData = data;
   const c = data.counts;
-  $('counts').textContent = `top 名单 ${c.kept} 款 · 被筛掉 ${c.dropped} · 已打标 ${c.tagged} · 已归格 ${c.gridded}`;
+  $('counts').textContent = `top 名单 ${c.kept} 款 · 被筛掉 ${c.dropped} · 已打标 ${c.tagged} · 已归格 ${c.gridded}${c.withCover ? ` · 封面已存到主机 ${c.covers}/${c.withCover}` : ''}`;
   $('flow1').textContent = c.kept + c.dropped ? `候选 ${TK.num(c.kept + c.dropped)} 款 · top ${TK.num(c.kept)}` : '还没导入';
   $('pager').replaceChildren(`${data.total} 条`, h('button.btn.small', { disabled: offset === 0, onclick: () => { offset = Math.max(0, offset - limit); load().catch(fail); } }, '上一页'), data.total ? `${offset + 1}–${Math.min(offset + limit, data.total)}` : '', h('button.btn.small', { disabled: offset + limit >= data.total, onclick: () => { offset += limit; load().catch(fail); } }, '下一页'));
   const tbody = document.querySelector('#table tbody');
@@ -641,7 +642,7 @@ async function load() {
     tbody.replaceChildren(...data.products.map((p) => h('tr',
       h('td', h('input', { type: 'checkbox', checked: checked.has(p.id), 'aria-label': `勾选 ${p.id}`, onchange: (e) => { if (e.target.checked) checked.add(p.id); else checked.delete(p.id); renderChecked(); } })),
       h('td.num', p.rank ?? '–', p.listRank != null && p.listRank !== p.rank ? h('div.small.muted', { title: '导出表里的顺序' }, `导出 ${p.listRank}`) : null),
-      h('td', TK.img(p.cover_url)),
+      h('td', TK.coverImg(p)),
       h('td', { style: { minWidth: '240px' } }, h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || p.id).slice(0, 90)), h('div.small.muted', `${p.shop || ''} · ${p.id}`), p.filterReason ? h('div.small', h('span.tag.orange', p.filterReason)) : null),
       h('td.num', TK.money(p.price)), h('td.num', TK.compact(p.sales_30d)), h('td.num', TK.compact(p.sales_90d)), h('td.num', TK.money(p.gmv_30d)), h('td.num', TK.num(p.creators)),
       h('td.nowrap', { 'data-cov': p.id }, ...covCell(p.id)),
@@ -669,7 +670,7 @@ async function editTags(p) {
   const axesDef = lib?.groups?.axes || config.axes;
   const current = (axis) => p.tags?.[axis]?.value ?? p.tags?.axes?.[axis]?.value ?? p.tags?.[axis];
   const selects = Object.entries(axesDef).map(([axis, def]) => h('label.field', h('span', def.label), h('select', { name: axis }, h('option', { value: '' }, '—'), def.values.map((v) => h('option', { value: v, selected: current(axis) === v }, v)))));
-  const form = h('form', h('div.row', TK.img(p.cover_url, 'thumb.lg'), h('div.grow.small', p.title)), h('div.grid3', { style: { marginTop: '16px' } }, selects),
+  const form = h('form', h('div.row', TK.coverImg(p, 'thumb.lg'), h('div.grow.small', p.title)), h('div.grid3', { style: { marginTop: '16px' } }, selects),
     h('label.inline', h('input', { type: 'checkbox', name: 'sp3' }), '3 秒内能看出卖点'), h('div.row', { style: { marginTop: '16px' } }, h('button.btn.primary', '保存（人工确认的标签优先）')));
   const m = TK.modal(`改标签 · ${p.id}${lib ? ` · ${lib.name}库` : ''}`, form);
   form.onsubmit = act(null, async (e) => {
@@ -688,7 +689,8 @@ function renderImport(r, filename) {
     h('div.row.small', h('span.state.done', '已导入'), h('b', `${r.imported} 款`), filename ? h('span.muted.clip1', { style: { maxWidth: '220px' } }, filename) : null,
       h(`span.tag${r.kind === 'echotik-export' ? '.blue' : ''}`, `${KIND[r.kind] || r.kind || '文件'}${r.ordered ? ' · 按文件顺序' : ''}`),
       r.tagged ? h('span.tag', `带标签 ${r.tagged}`) : null, r.enriched ? h('span.tag', `补月销/差评 ${r.enriched}`) : null,
-      r.job ? h('a', { href: `/jobs.html?id=${r.job.id}` }, '已排队筛选') : null),
+      r.job ? h('a', { href: `/jobs.html?id=${r.job.id}` }, '已排队筛选') : null,
+      r.coversJob ? h('a', { href: `/jobs.html?id=${r.coversJob.id}` }, '封面图正在存到主机') : null),
     rej.count ? h('div.notice.orange', { style: { marginTop: '12px', marginBottom: 0 } },
       h('b', `拒收 ${rej.count} 行`), rej.roundedIds ? `，其中 ${rej.roundedIds} 行的商品 ID 被 Excel 存成了数字` : '',
       rej.hint ? h('div', { style: { marginTop: '4px' } }, rej.hint) : null,
@@ -735,6 +737,7 @@ $('btnCheck').onclick = act($('btnCheck'), async () => {
   toast(r.loggedIn ? 'Echotik 已登录' : `Echotik 没有登录或被拦：${JSON.stringify(r.gate || {}).slice(0, 160)}`, { error: !r.loggedIn });
 });
 $('btnFilter').onclick = act($('btnFilter'), () => TK.runJob('products.filter'));
+$('btnCovers').onclick = act($('btnCovers'), () => TK.runJob('products.covers'));
 $('btnTag').onclick = act($('btnTag'), () => TK.runJob('products.tag', { params: { limit: Number($('tagLimit').value) || 0, minutes: Number($('tagMinutes').value) || 0 } }));
 $('btnGrid').onclick = act($('btnGrid'), () => TK.runJob('grid.assign'));
 $('q').oninput = TK.debounce(() => { offset = 0; load().catch(fail); }, 300);

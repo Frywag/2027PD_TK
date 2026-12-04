@@ -23,7 +23,7 @@ export const parseProduct = (r) => r && ({
   id: r.id, title: r.title, cn_name: r.cn_name, shop: r.shop, shop_id: r.shop_id, category: r.category, categories: r.categories,
   price: r.price, price_min: r.price_min, price_max: r.price_max, sales_7d: r.sales_7d, sales_30d: r.sales_30d, sales_90d: r.sales_90d, sales_total: r.sales_total,
   gmv_7d: r.gmv_7d, gmv_30d: r.gmv_30d, gmv_90d: r.gmv_90d, gmv_total: r.gmv_total, creators: r.creators, videos: r.videos, lives: r.lives,
-  rating: r.rating, reviews: r.reviews, commission: r.commission, listed_at: r.listed_at, cover_url: r.cover_url, images: parseJson(r.images_json, []),
+  rating: r.rating, reviews: r.reviews, commission: r.commission, listed_at: r.listed_at, cover_url: r.cover_url, cover_file: r.cover_file || '', images: parseJson(r.images_json, []),
   url: r.url, region: r.region, seller_type: r.seller_type, tags: parseJson(r.tags_json, {}), tagSource: r.tag_source, taggedAt: r.tagged_at,
   grid: parseJson(r.grid_json, {}), monthly: parseJson(r.monthly_json, {}), reviewStats: parseJson(r.reviews_json, {}), media: parseJson(r.media_json, {}),
   detail: parseJson(r.detail_json, {}), source: r.source, collectedAt: r.collected_at, updatedAt: r.updated_at,
@@ -164,6 +164,7 @@ export function createRepo(store) {
     },
     getProduct: (id) => parseProduct(db.prepare('SELECT * FROM tk_products WHERE id=?').get(id)),
     setProductTags(id, tags, source) { db.prepare('UPDATE tk_products SET tags_json=?, tag_source=?, tagged_at=?, updated_at=? WHERE id=?').run(toJson(tags), source, nowIso(), nowIso(), id); },
+    setProductCover(id, file) { db.prepare('UPDATE tk_products SET cover_file=?, updated_at=? WHERE id=?').run(file, nowIso(), id); },
     setProductGrid(id, grid) { db.prepare('UPDATE tk_products SET grid_json=?, updated_at=? WHERE id=?').run(toJson(grid), nowIso(), id); },
     mergeProductEnrichment(id, { monthly, reviews, media } = {}) {
       const p = repo.getProduct(id);
@@ -215,8 +216,8 @@ export function createRepo(store) {
       touch('project', { id: projectId, projectId });
     },
     countProjectProducts(projectId) {
-      const r = db.prepare("SELECT SUM(included) kept, SUM(1-included) dropped, SUM(CASE WHEN included=1 AND p.tagged_at<>'' THEN 1 ELSE 0 END) tagged, SUM(CASE WHEN included=1 AND p.grid_json<>'{}' THEN 1 ELSE 0 END) gridded FROM project_products pp JOIN tk_products p ON p.id=pp.product_id WHERE pp.project_id=?").get(projectId);
-      return { kept: r.kept || 0, dropped: r.dropped || 0, tagged: r.tagged || 0, gridded: r.gridded || 0 };
+      const r = db.prepare("SELECT SUM(included) kept, SUM(1-included) dropped, SUM(CASE WHEN included=1 AND p.tagged_at<>'' THEN 1 ELSE 0 END) tagged, SUM(CASE WHEN included=1 AND p.grid_json<>'{}' THEN 1 ELSE 0 END) gridded, SUM(CASE WHEN p.cover_file<>'' THEN 1 ELSE 0 END) covers, SUM(CASE WHEN p.cover_file<>'' OR p.cover_url LIKE 'http%' THEN 1 ELSE 0 END) withCover FROM project_products pp JOIN tk_products p ON p.id=pp.product_id WHERE pp.project_id=?").get(projectId);
+      return { kept: r.kept || 0, dropped: r.dropped || 0, tagged: r.tagged || 0, gridded: r.gridded || 0, covers: r.covers || 0, withCover: r.withCover || 0 };
     },
 
     // ---------- Echotik 详情页 UI 采集（区间概览 / 每日销量 / 评论首页 / 覆盖状态） ----------

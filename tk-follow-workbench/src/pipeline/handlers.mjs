@@ -18,6 +18,7 @@ import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
 import { buildDossier, copyPrompt, templateCopy, complianceCheck } from '../domain/copywriting.mjs';
 import { unzip } from '../lib/xlsx.mjs';
 import { imageInfo } from '../lib/image-info.mjs';
+import { safeJoin } from '../lib/http.mjs';
 
 const BLOCKING = new Set(['ECHOTIK_LOGIN_REQUIRED', 'ECHOTIK_CAPTCHA', 'ECHOTIK_QUOTA', 'ECHOTIK_RATE_LIMITED', 'EGO_PROFILE_MISMATCH', 'EGO_PROFILE_UNSUPPORTED', 'USER_CONTROL', 'EGO_MISSING', 'EGO_TIMEOUT', 'ECHOTIK_HEADERS_NOT_CAPTURED', 'ECHOTIK_PAGE_CHANGED', 'EGO_API_UNSUPPORTED', 'EGO_SPACE_NOT_FOUND']);
 
@@ -30,11 +31,40 @@ function rethrowBrowser(error) {
 
 export function registerHandlers(runner, deps) {
   const { store, repo, config, ego, llm, seedream, imageHost = null, paths, notify = () => {}, taxonomies } = deps;
+  const fetchRemote = deps.downloadImage || downloadImage;
   const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
   const spaceFor = (job) => {
     const user = job.createdBy ? store.getUserByUsername(job.createdBy) : null;
     return user ? `${config.ego.spacePrefix}u-${user.slug}-echotik` : `${config.ego.spacePrefix}-echotik`;
   };
+
+  // ---------- 封面图存在主机上 ----------
+  // Echotik 导出表里的封面链接带签名和到期时间（导出后约 24 小时），过期返回 403。导入时把封面存进 data/covers/，
+  // 之后看图打标、以图搜款、素材整理、页面显示都先用存下来的图，没存的才用原链接。
+  const coversDir = join(paths.data, 'covers');
+  const isRemote = (u) => /^https?:\/\//i.test(String(u || ''));
+  const hasCover = (p) => { const f = p?.cover_file ? safeJoin(paths.data, p.cover_file) : null; return Boolean(f && existsSync(f)); };
+  /** 这款封面图从哪读：存在主机上的写成 local:covers/<文件名>，没存的用原链接。 */
+  const coverRef = (p) => (hasCover(p) ? `local:${p.cover_file}` : p?.cover_url || '');
+  /** 读图：local:covers/… 只从 data/covers/ 读，其余按链接下载。返回 { buffer, info }。 */
+  async function loadImage(ref) {
+    const s = String(ref || '');
+    if (!s.startsWith('local:')) return fetchRemote(s);
+    const name = s.match(/^local:covers\/(\w[\w.-]*)$/)?.[1];
+    if (!name) throw new Error(`不认识的本地图片：${s.slice(0, 80)}`);
+    const buffer = readFileSync(join(coversDir, name));
+    const info = imageInfo(buffer);
+    if (!info) throw new Error(`主机上存的封面图读不出来：${name}`);
+    return { buffer, info };
+  }
+  async function saveCover(p) {
+    const { buffer, info } = await fetchRemote(p.cover_url);
+    const name = `${String(p.id).replace(/[^\w-]/g, '_')}.${info.format === 'jpeg' ? 'jpg' : info.format}`;
+    mkdirSync(coversDir, { recursive: true });
+    writeFileSync(join(coversDir, name), buffer);
+    repo.setProductCover(p.id, `covers/${name}`);
+    return buffer.length;
+  }
 
   // ---------- 视觉打标（品牌商品和 TK 商品共用），方案见 domain/tagging.mjs 开头 ----------
   const sha1 = (v) => createHash('sha1').update(v).digest('hex');
@@ -54,7 +84,7 @@ export function registerHandlers(runner, deps) {
 
   /** 下载图片，转 JPEG 缩到 side，返回给模型的图片地址（Data URL 或图床链接）和原图内容 hash。 */
   async function imageForModel(url, side, mode, signal) {
-    const { buffer } = await downloadImage(url);
+    const { buffer } = await loadImage(url);
     const hash = sha1(buffer);
     const jpg = await toJpeg(buffer, { maxSide: side });
     if (mode === 'host') {
@@ -78,7 +108,8 @@ export function registerHandlers(runner, deps) {
     const constrained = fields.some((k) => tx.keys[k] && text?.all?.[tx.keys[k][1]]?.candidates);
     const byUrl = constrained ? null : fromCache(store.getSetting(urlKey(tx, imageUrl), null), fields);
     if (byUrl) return { tags: byUrl, cached: true };
-    const mode = transport();
+    // 存在主机上的图（local:）没有外链可给，改成放进请求
+    const mode = transport() === 'url' && !isRemote(imageUrl) ? 'inline' : transport();
     const userText = visionUserText({ title, description, text, fields, tx });
     const ask = (urls) => askVision({ imageUrls: urls, userText, fields, maxTokens: config.vlm.maxTokens, signal, tx, text });
     const started = Date.now();
@@ -115,7 +146,7 @@ export function registerHandlers(runner, deps) {
   async function recheckTag({ imageUrls, title, description, plan, signal, tx, text }) {
     const mode = transport() === 'url' ? 'url' : transport();
     const urls = [];
-    for (const u of imageUrls.slice(0, 2)) urls.push(mode === 'url' ? u : (await imageForModel(u, config.vlm.recheckSide, mode, signal)).url);
+    for (const u of imageUrls.slice(0, 2)) urls.push(mode === 'url' && isRemote(u) ? u : (await imageForModel(u, config.vlm.recheckSide, mode === 'url' ? 'inline' : mode, signal)).url);
     const fields = [...plan.map((p) => p.key), 'u'];
     const { parsed, reply } = await askVision({ imageUrls: urls, userText: visionUserText({ title, description, recheck: plan, tx }), fields, maxTokens: 80, signal, tx, text });
     return { tags: parsed, outputTokens: reply.outputTokens };
@@ -386,6 +417,8 @@ export function registerHandlers(runner, deps) {
         if (pagesSinceRest >= config.echotik.pagesPerRest) { const rest = config.echotik.restMs * (0.8 + Math.random() * 0.4); ctx.log(`连续查了 ${pagesSinceRest} 页，休息 ${Math.round(rest / 1000)} 秒`); await ctx.sleep(rest); pagesSinceRest = 0; }
       }
       if (ctx.job.projectId) repo.addProjectCandidates(ctx.job.projectId, [...ids]);
+      // 封面图存到主机（Echotik 的封面链接带到期时间）
+      if (ctx.job.projectId && [...ids].some((id) => { const x = repo.getProduct(id); return x && !x.cover_file && isRemote(x.cover_url); })) runner.enqueue('products.covers', { projectId: ctx.job.projectId, params: { ids: [...ids] }, createdBy: ctx.job.createdBy });
       return { summary: `采集 ${ids.size} 款（近 ${p.dateRange} 天榜）`, collected: ids.size };
     },
   });
@@ -492,6 +525,35 @@ export function registerHandlers(runner, deps) {
     },
   });
 
+  runner.register('products.covers', {
+    title: '封面图存到主机', lane: 'local',
+    async run(ctx) {
+      // 默认：项目里导入过的全部商品（含被筛掉的，改 top 以后还要用）；导入时只传这次导入的 ids
+      const ids = ctx.params.ids?.length ? ctx.params.ids : repo.projectCandidates(ctx.job.projectId).map((c) => c.id);
+      const items = ids.map((id) => repo.getProduct(id)).filter(Boolean);
+      const had = items.filter(hasCover).length;
+      const todo = items.filter((p) => isRemote(p.cover_url) && (ctx.params.force || !hasCover(p)));
+      const noLink = items.filter((p) => !hasCover(p) && !isRemote(p.cover_url)).length;
+      ctx.log(`${items.length} 款：已经存过 ${had} 张，这次下载 ${todo.length} 张${noLink ? `，${noLink} 款没有封面链接` : ''}`);
+      let saved = 0, failed = 0, expired = 0, bytes = 0, done = 0;
+      await mapPool(todo, 6, async (p) => {
+        // 先 await 再累加：写成 bytes += await … 时几路并发会互相覆盖
+        try { const n = await saveCover(p); bytes += n; saved += 1; } catch (error) {
+          failed += 1;
+          if (/HTTP 40[34]/.test(error.message)) expired += 1;
+          if (failed <= 5) ctx.log(`${p.id} 封面没存下来：${error.message}`, 'WARN');
+        }
+        done += 1;
+        if (done % 50 === 0 || done === todo.length) ctx.progress(done, todo.length, `已存 ${saved} 张`);
+      }, { signal: ctx.signal });
+      if (failed > 5) ctx.log(`另有 ${failed - 5} 张没存下来`, 'WARN');
+      const hint = expired ? 'Echotik 导出表里的封面链接导出后约 24 小时内有效，多半是过期了：用同样的条件重新导出一次再导入，会自动补存' : '';
+      if (hint) ctx.log(hint, 'WARN');
+      if (todo.length && !saved) throw new Error(`${failed} 张封面都没存下来${hint ? `。${hint}` : ''}`);
+      return { summary: `存好 ${saved} 张（${(bytes / 1024 / 1024).toFixed(1)}MB）${had ? `，之前已存 ${had} 张` : ''}${failed ? `，${failed} 张没存下来` : ''}`, saved, had, failed, expired };
+    },
+  });
+
   runner.register('products.tag', {
     title: 'TK 商品打标', lane: 'llm',
     async run(ctx) {
@@ -500,7 +562,7 @@ export function registerHandlers(runner, deps) {
       const tx = projectTaxonomy(repo.getProject(ctx.job.projectId));
       const r = await tagItems(ctx, items, {
         label: 'TK 商品', getTaxonomy: () => tx, limitVision: Number(ctx.params.limit ?? 300), minutes: Number(ctx.params.minutes || 0), force: Boolean(ctx.params.force),
-        getImage: (p) => p.cover_url || p.images?.[0], getImages: (p) => [p.cover_url, ...(p.images || [])].filter((u, i, a) => u && a.indexOf(u) === i),
+        getImage: (p) => coverRef(p) || p.images?.[0], getImages: (p) => [coverRef(p), ...(p.images || []).filter((u) => u !== p.cover_url)].filter((u, i, a) => u && a.indexOf(u) === i),
         getTitle: (p) => p.title, getDescription: (p) => p.description || '', getTags: (p) => p.tags,
         saveTags: (p, tags, source) => repo.setProductTags(p.id, tags, source),
       });
@@ -585,9 +647,9 @@ export function registerHandlers(runner, deps) {
 
   // ---------- 步骤 5 竞品 ----------
   async function productImageBase64(product) {
-    const url = product.cover_url || product.images?.[0];
+    const url = coverRef(product) || product.images?.[0];
     if (!url) throw new Error('这款没有主图');
-    const { buffer } = await downloadImage(url);
+    const { buffer } = await loadImage(url);
     const small = await shrinkForReference(buffer);
     // Echotik 以图搜款上传上限约 2MB
     return { base64: small.buffer.toString('base64'), mime: imageInfo(small.buffer)?.mime || 'image/jpeg', bytes: small.buffer.length };
@@ -637,7 +699,7 @@ export function registerHandlers(runner, deps) {
       mkdirSync(work, { recursive: true });
       const product = repo.getProduct(sel.productId);
       const image = join(work, 'target.jpg');
-      const { buffer } = await downloadImage(ctx.params.imageUrl || product.cover_url);
+      const { buffer } = await loadImage(ctx.params.imageUrl || coverRef(product));
       writeFileSync(image, buffer);
       const configPath = join(work, 'form_config.json');
       const stylePath = join(work, 'style_tags.json');
@@ -709,7 +771,8 @@ export function registerHandlers(runner, deps) {
           const existing = repo.listAssets(id).find((a) => a.kind === 'tk_image' && a.url === url && a.localPath);
           if (existing) continue;
           try {
-            const { buffer, info } = await downloadImage(url);
+            // 主图用导入时存在主机上的那张（原链接可能已经过期）
+            const { buffer, info } = await loadImage(url === product.cover_url && hasCover(product) ? coverRef(product) : url);
             k += 1;
             const file = `${sel.styleCode}_${product.id}_ref_${k}.${info.format === 'jpeg' ? 'jpg' : info.format}`;
             writeFileSync(join(dir, file), buffer);
@@ -742,12 +805,12 @@ export function registerHandlers(runner, deps) {
         if (ref.assetId) {
           const asset = repo.getAsset(ref.assetId);
           if (asset?.localPath) buffer = readFileSync(assetFile(paths, asset));
-          else if (asset?.url) buffer = (await downloadImage(asset.url)).buffer;
+          else if (asset?.url) buffer = (await fetchRemote(asset.url)).buffer;
         } else if (ref.generationId) {
           const g = repo.getGeneration(ref.generationId);
           if (g?.outputPath) buffer = readFileSync(g.outputPath);
         } else if (ref.upload) buffer = readFileSync(join(paths.uploads, basename(ref.upload)));
-        else if (ref.url) buffer = (await downloadImage(ref.url)).buffer;
+        else if (ref.url) buffer = (await fetchRemote(ref.url)).buffer;
         if (!buffer) throw new Error(`图${i + 1} 读不到`);
         const small = await shrinkForReference(buffer);
         references.push({ buffer: small.buffer, label: ref.label || '' });

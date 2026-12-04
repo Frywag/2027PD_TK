@@ -12,6 +12,8 @@ import { rangeDays, rangeLabel } from '../src/providers/echotik-detail.mjs';
 import { computeLanguage } from '../src/domain/matching.mjs';
 import { readWorkbookSheets } from '../src/lib/xlsx.mjs';
 import { toCsv } from '../src/lib/csv.mjs';
+import { imageInfo } from '../src/lib/image-info.mjs';
+import { makePng } from './helpers/mock-upstream.mjs';
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const IDS = ['1729000000000000101', '1729000000000000102', '1729000000000000103', '1729000000000000104', '1729000000000000105'];
@@ -55,7 +57,10 @@ test('详情页采集：导入官方导出 → 分批采集逐款落库 → 覆�
       return { ok: true, attempted: payload.targets.length, stopped: false, consecutiveFailures: 0, processed: payload.targets.map((x) => x.id) };
     },
   });
-  const app = createApp(config, { ego, notify: () => {} });
+  // 封面图下载换成假的：测试不连外网
+  const covers = [];
+  const downloadImage = async (url) => { covers.push(url); const buffer = makePng(30, 40); return { buffer, info: imageInfo(buffer) }; };
+  const app = createApp(config, { ego, notify: () => {}, downloadImage });
   app.start();
   await new Promise((resolve) => app.server.listen(0, '127.0.0.1', resolve));
   const base = `http://127.0.0.1:${app.server.address().port}`;
@@ -98,12 +103,15 @@ test('详情页采集：导入官方导出 → 分批采集逐款落库 → 覆�
   assert.equal(imported.kind, 'echotik-export');
   assert.equal(imported.ordered, true);
   assert.equal(imported.imported, 5);
+  assert.ok(imported.coversJob, '导入后排队把封面存到主机');
   assert.equal(imported.rejected.count, 1);
   assert.equal(imported.rejected.roundedIds, 1);
   assert.match(imported.rejected.hint, /商品 ID 被 Excel 存成了数字/);
   assert.equal(imported.rejected.examples[0].value, '1.72938E+18');
   await settle(project.id);
   const products = await call(`/api/projects/${project.id}/products?limit=10`);
+  assert.equal(covers.length, 5);
+  assert.equal(products.counts.covers, 5);
   assert.deepEqual(products.products.map((p) => p.id), IDS, '筛选按导出顺序，导出表没有销量列也不筛掉');
   assert.deepEqual(products.products.map((p) => p.listRank), [1, 2, 3, 4, 5]);
 
