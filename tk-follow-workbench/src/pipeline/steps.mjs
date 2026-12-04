@@ -1,5 +1,6 @@
 // 后手跟随爆款的 8 个步骤：定义、对应的后台任务、每步状态怎么算（看库里的数据，不靠人记）。
 import { isTarget } from '../domain/brands.mjs';
+import { MATRIX_BRAND } from '../domain/funnel.mjs';
 import { fusionReadiness } from '../domain/fusion.mjs';
 import { DEFAULT_DETAIL_RANGE, DETAIL_DATASETS } from '../providers/echotik-detail.mjs';
 
@@ -10,8 +11,8 @@ export const detailParamsFor = (project) => ({ ...DETAIL_PARAM_DEFAULTS, ...(pro
 export const STEPS = [
   { no: 1, key: 'brands', title: '品牌设计语言', page: '/brands.html', goal: '找到美国受青中年女性欢迎、销售中位价 ≥ $180 的品牌；下载类目图片全量打标，抽象出品牌设计语言', jobs: ['brand.import', 'brand.crawl', 'brand.tag', 'brand.language'] },
   { no: 2, key: 'echotik', title: 'Echotik 商品榜抓取', page: '/products.html', goal: '导入 Echotik 商品库官方导出的 top1000（按导出顺序），按动销筛选；图片打标；对候选款采详情页（区间销量、每日销量、低星评论）', jobs: ['echotik.collect', 'products.import', 'products.filter', 'products.covers', 'products.tag', 'echotik.detail'] },
-  { no: 3, key: 'grid', title: '人群 × 场景格子', page: '/grid.html', goal: '按人群、场景（、风格）给产品归格，找销售机会', jobs: ['grid.assign'] },
-  { no: 4, key: 'funnel', title: '8 轮漏斗', page: '/funnel.html', goal: '品牌语言 × 1000 款交叉比对 → 放进格子 → 漏斗筛选；每个目标品牌重复一遍', jobs: ['funnel.run'] },
+  { no: 3, key: 'grid', title: '格子矩阵', page: '/grid.html', goal: '矩阵式（v5 N04–N09）：清洁 → 全量落格（人群 × 场景 × 风格）→ 全部品牌语言注入 → 建表 → 切硬门槛 → 读机会格', jobs: ['matrix.build', 'grid.assign'] },
+  { no: 4, key: 'funnel', title: '候选与验证前筛选', page: '/funnel.html', goal: '在矩阵上按四个信号出候选（N10），再过当季 / 平替 / 需求 / 能拍 / 分档 / 供应链；旧的“每个品牌 8 轮漏斗”留作对照', jobs: ['funnel.run'] },
   { no: 5, key: 'competitors', title: '竞品数据与定价', page: '/selections.html#pricing', goal: '对选出的款补一轮竞品数据，给定价和成本核算做参考', jobs: ['competitors.collect', 'competitors.python'] },
   { no: 6, key: 'assets', title: 'TK 图片视频与链接', page: '/selections.html#assets', goal: '整理对应产品的 TK 详细图片、视频和链接，方便开品和图片视频同事', jobs: ['assets.collect'] },
   { no: 7, key: 'fusion', title: '溶图（Seedream 5.5）', page: '/studio.html', goal: '产品开发同事完成溶图：保存大牌参考链接，出对照图和单独图', jobs: ['seedream.generate'] },
@@ -23,12 +24,12 @@ export const JOB_STEP = Object.fromEntries(STEPS.flatMap((s) => s.jobs.map((j) =
 // 一键推进：上一个任务成功后自动排下一个（到需要人判断的地方停）
 export const CHAIN = {
   'echotik.collect': 'products.filter',
-  // 详情采完（每日销量 → 2–5 月销量、低星评论 → 差评占比和痛点）重跑漏斗
-  'echotik.detail': 'funnel.run',
+  // 详情采完（每日销量 → 2–5 月销量、低星评论 → 差评占比和痛点）重建矩阵（含验证前筛选）
+  'echotik.detail': 'matrix.build',
   'products.import': 'products.filter',
   'products.filter': 'products.tag',
-  'products.tag': 'grid.assign',
-  'grid.assign': 'funnel.run',
+  'products.tag': 'matrix.build',
+  'grid.assign': 'matrix.build',
   'competitors.collect': 'assets.collect',
   'assets.collect': 'copy.generate',
 };
@@ -43,7 +44,8 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
   const projectBrands = (project.brandIds || []).map((id) => brands.find((b) => b.id === id)).filter(Boolean);
   const targets = brands.filter((b) => isTarget(b, threshold));
   const counts = repo.countProjectProducts(project.id);
-  const funnelRows = repo.listFunnel(project.id);
+  const funnelRows = repo.listFunnel(project.id).filter((r) => r.brandId !== MATRIX_BRAND);
+  const matrixRows = repo.listFunnel(project.id, { brandId: MATRIX_BRAND });
   const selections = repo.listSelections(project.id);
   const detailRange = detailParamsFor(project);
   const out = [];
@@ -75,16 +77,24 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
       state = counts.kept ? (counts.tagged >= counts.kept ? 'done' : 'partial') : 'todo';
       if (counts.kept && counts.tagged < counts.kept) hints.push(`${counts.kept - counts.tagged} 款还没打标`);
     } else if (step.key === 'grid') {
-      const opp = project.stepState?.grid?.opportunities || [];
-      metrics = { 已归格: counts.gridded, 机会格子: opp.filter((c) => c.opportunity).length };
-      state = status(counts.gridded, counts.kept);
+      const mx = project.stepState?.matrix;
+      const s = mx?.summary;
+      metrics = s ? { 落格: `${s.placed}/${s.cleaned}`, 风格未判: s.unjudged, 带语言: s.lang, 机会格: s.opportunities, 观察格: s.watch } : { 已归格: counts.gridded };
+      // 矩阵建过、且之后没有新导入/新打标（版本由任务完成时间判断：最近一次 matrix.build 成功之后没有 products.tag 再成功）
+      const lastBuild = stepJobs.find((j) => j.type === 'matrix.build' && j.status === 'done');
+      const lastTag = jobs.find((j) => ['products.tag', 'products.import', 'products.filter'].includes(j.type) && j.status === 'done');
+      state = !s ? (counts.gridded ? 'partial' : 'todo') : lastTag && lastBuild && lastTag.finishedAt > lastBuild.finishedAt ? 'partial' : 'done';
+      if (state === 'partial' && s) hints.push('商品或标签有更新，重建一次矩阵');
+      for (const w of (mx?.warnings || []).slice(0, 2)) hints.push(w);
     } else if (step.key === 'funnel') {
-      const byBrand = new Set(funnelRows.map((r) => r.brandId));
       const dest = {};
-      for (const r of funnelRows) dest[r.destination] = (dest[r.destination] || 0) + 1;
-      metrics = { 已比对品牌: `${byBrand.size}/${projectBrands.length}`, ...dest };
-      state = status(projectBrands.filter((b) => byBrand.has(b.id)).length, projectBrands.length);
-      if (state === 'done' && !selections.length) hints.push('人工复核后把款加入打样名单');
+      for (const r of matrixRows) dest[r.destination] = (dest[r.destination] || 0) + 1;
+      const s = project.stepState?.matrix?.summary;
+      metrics = s ? { 候选: s.candidates, 稳妥款: dest['稳妥款'] || 0, 可做款: dest['可做款'] || 0, 待供应链审查: dest['待供应链审查'] || 0, 观察池: dest['观察池'] || 0 } : {};
+      const byBrand = new Set(funnelRows.map((r) => r.brandId));
+      if (byBrand.size) metrics['旧漏斗对照'] = `${byBrand.size} 个品牌`;
+      state = !s ? 'todo' : (dest['稳妥款'] || dest['可做款'] || dest['待供应链审查'] || dest['保留']) && selections.length ? 'done' : 'partial';
+      if (s && !selections.length) hints.push('人工复核候选后把款加入打样名单');
     } else if (step.key === 'competitors') {
       const done = selections.filter((s) => s.competitors?.stats?.n || s.pricing?.decision).length;
       metrics = { 打样名单: selections.length, 已补竞品: done, 已定价: selections.filter((s) => s.pricing?.decision).length };

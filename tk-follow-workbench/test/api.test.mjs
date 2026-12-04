@@ -103,27 +103,65 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   await settle(project.id);
   const { jobs } = await admin(`/api/jobs?projectId=${project.id}`);
   const types = jobs.map((j) => `${j.type}:${j.status}`);
-  for (const type of ['echotik.collect', 'products.filter', 'products.tag', 'grid.assign', 'funnel.run']) assert.ok(types.includes(`${type}:done`), `${type} 没跑完：${types.join(', ')}`);
+  for (const type of ['echotik.collect', 'products.filter', 'products.tag', 'matrix.build']) assert.ok(types.includes(`${type}:done`), `${type} 没跑完：${types.join(', ')}`);
   assert.equal(egoCalls.filter((c) => c.action === 'echotik-ranking')[0].payload.query.categoryId, '842504');
   const products = await admin(`/api/projects/${project.id}/products?limit=50`);
   assert.equal(products.total, 8, 'top N 生效');
   assert.equal(products.counts.dropped, 2);
   assert.ok(products.products.every((p) => p.grid && p.tags.length));
-  const funnel = await admin(`/api/projects/${project.id}/funnel?brandId=${bl.id}`);
+
+  // 步骤 3：矩阵（v5）——清洁去掉翻页重复的同款，全量落格，Buddy Love（$188）在语言层
+  const { matrix } = await admin(`/api/projects/${project.id}/grid`);
+  assert.ok(matrix.version);
+  assert.equal(matrix.summary.total, 8);
+  assert.equal(matrix.ledger.dup, 3, '同标题同价同图的重复铺货只留一条');
+  assert.deepEqual(matrix.layers.lang.map((b) => b.name), ['Buddy Love']);
+  assert.equal(matrix.summary.placed + matrix.summary.unplaced, matrix.summary.cleaned);
+  assert.ok(matrix.t10.length >= 1 && matrix.proj.length >= 1);
+  assert.ok(matrix.gates.G0.length && matrix.gates.G2.length);
+  const cellRows = await admin(`/api/projects/${project.id}/matrix/rows?cell3=${encodeURIComponent(matrix.t10[0].cell)}`);
+  assert.equal(cellRows.total, matrix.t10[0].n);
+
+  // 步骤 4：候选 + 验证前筛选（默认就是矩阵页签）
+  const funnel = await admin(`/api/projects/${project.id}/funnel`);
+  assert.equal(funnel.brandId, 'matrix');
   assert.equal(funnel.summary.total, 8);
+  assert.ok(funnel.rows.some((r) => r.destination === '出局' && /bodycon|贴身/.test(r.reason)), 'Bodycon 款在硬门槛被切');
+  assert.ok(funnel.rows.some((r) => /重复铺货/.test(r.reason)));
   const candidates = funnel.rows.filter((r) => ['稳妥款', '可做款', '待供应链审查'].includes(r.destination));
   assert.ok(candidates.length >= 1, JSON.stringify(funnel.summary.destinations));
-  assert.ok(funnel.rows.some((r) => r.destination === '出局' && /贴身|bodycon/.test(r.reason)), 'Bodycon 款被否决');
+  assert.deepEqual(candidates[0].matrix.signals, ['strong']);
+  assert.equal(candidates[0].matrix.lang.name, 'Buddy Love');
+  assert.equal(candidates[0].rounds[0].name, '矩阵候选');
   const detail = await admin(`/api/projects/${project.id}`);
-  assert.equal(detail.steps.find((s) => s.key === 'funnel').state, 'done');
+  assert.equal(detail.steps.find((s) => s.key === 'grid').state, 'done');
 
-  // 人工改判 + 加入打样名单（成员也能操作：数据团队共享）
+  // 人工：把一款被硬门槛切掉的放行，它就往下走验证前筛选；撤销后回到矩阵结论
+  const cut = funnel.rows.find((r) => r.matrix?.status === 'cut' && /人群、场景都没写明/.test(r.reason));
+  const released = await member(`/api/projects/${project.id}/funnel/matrix/${cut.productId}`, { method: 'PUT', body: { round: 'candidate', result: 'pass', note: '标题没写，但图上一看就是约会裙' } });
+  assert.ok(released.funnel.rounds.length > 1 && /人工放行/.test(released.funnel.rounds[0].reason));
+  const undone = await member(`/api/projects/${project.id}/funnel/matrix/${cut.productId}`, { method: 'PUT', body: { round: 'candidate', clear: true } });
+  assert.equal(undone.funnel.destination, '出局');
+
+  // 人工改判 + 加入打样名单（成员也能操作：数据团队共享）；从矩阵加入时参照品牌取矩阵里的命中品牌
   const pid = candidates[0].productId;
-  const manual = await member(`/api/projects/${project.id}/funnel/${bl.id}/${pid}`, { method: 'PUT', body: { round: 'supply', checks: { 成本: '通过', 工艺难度: '通过', 特殊面料: '通过', 上身效果: '通过' } } });
+  const manual = await member(`/api/projects/${project.id}/funnel/matrix/${pid}`, { method: 'PUT', body: { round: 'supply', checks: { 成本: '通过', 工艺难度: '通过', 特殊面料: '通过', 上身效果: '通过' } } });
   assert.equal(manual.funnel.destination, '保留');
-  const { selections } = await member(`/api/projects/${project.id}/selections`, { method: 'POST', body: { productId: pid, brandId: bl.id } });
+  const { selections } = await member(`/api/projects/${project.id}/selections`, { method: 'POST', body: { productId: pid, brandId: 'matrix' } });
   const sel = selections[0];
   assert.equal(sel.styleCode, 'QYFTK01');
+  assert.equal(sel.brandId, bl.id);
+  // 重建矩阵不丢人工结论
+  await admin('/api/jobs', { method: 'POST', body: { type: 'matrix.build', projectId: project.id } });
+  await settle(project.id);
+  assert.equal((await admin(`/api/projects/${project.id}/funnel?destination=${encodeURIComponent('保留')}`)).rows[0].productId, pid);
+
+  // 旧算法（每个品牌 8 轮漏斗）留作对照
+  await admin('/api/jobs', { method: 'POST', body: { type: 'funnel.run', projectId: project.id } });
+  await settle(project.id);
+  const old = await admin(`/api/projects/${project.id}/funnel?brandId=${bl.id}`);
+  assert.equal(old.summary.total, 8);
+  assert.ok(old.rows.some((r) => r.destination === '出局' && /贴身|bodycon/.test(r.reason)), 'Bodycon 款被否决');
 
   // 步骤 5、6、8：以图搜款 → 素材 → 文案（一键推进）
   await admin('/api/jobs', { method: 'POST', body: { type: 'competitors.collect', projectId: project.id, chain: true } });

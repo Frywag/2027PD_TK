@@ -25,7 +25,8 @@ import { AXES, RULERS, EXTRA, flatAxes, tagFromText, planFields, visionUserText,
 import { createTaxonomyRegistry, editorView, templateTaxonomy, validateTaxonomy, parseTaxonomyInput, compileTaxonomy, summarize, TaxonomyError, GROUPS, ASK } from './domain/taxonomy.mjs';
 import { profileFromScoredRows, describeLanguage, scoreProduct, TIER } from './domain/matching.mjs';
 import { CROWDS, SCENES, STYLES, DRESS_CODES, ENVS, assignGrid } from './domain/grid.mjs';
-import { ROUNDS, DEFAULT_PARAMS as FUNNEL_DEFAULTS, evaluateProduct, funnelSummary, funnelCoreOf } from './domain/funnel.mjs';
+import { ROUNDS, MATRIX_ROUNDS, MATRIX_BRAND, DEFAULT_PARAMS as FUNNEL_DEFAULTS, evaluateProduct, funnelSummary, funnelCoreOf } from './domain/funnel.mjs';
+import { MATRIX_DEFAULTS, SIGNALS, UNJUDGED } from './domain/matrix.mjs';
 import { parseProductFile, normalizeProduct, EXCEL_ID_REASON } from './domain/products.mjs';
 import { PRICING_DEFAULTS, TAIL_TIERS, pricingDecision, competitorStats } from './domain/pricing.mjs';
 import { PROMPT_TEMPLATES, fusionDefaults, fusionReadiness, fusionFileName } from './domain/fusion.mjs';
@@ -149,7 +150,8 @@ export function createApp(config, overrides = {}) {
     steps: STEPS, axes: AXES, rulers: RULERS, extra: EXTRA,
     taxonomies: taxonomies.list().map((t) => ({ id: t.id, name: t.name, aliases: t.aliases })), defaultTaxonomy: taxonomies.getDefault().id,
     grid: { crowds: CROWDS.map((c) => ({ key: c.key, en: c.en })), dressCodes: DRESS_CODES, envs: ENVS, scenes: SCENES, styles: STYLES },
-    funnel: { rounds: ROUNDS, defaults: FUNNEL_DEFAULTS },
+    funnel: { rounds: ROUNDS, matrixRounds: MATRIX_ROUNDS, defaults: FUNNEL_DEFAULTS },
+    matrix: { defaults: MATRIX_DEFAULTS, signals: SIGNALS, unjudged: UNJUDGED, brand: MATRIX_BRAND },
     pricing: { defaults: PRICING_DEFAULTS, tailTiers: TAIL_TIERS },
     seedreamOptions: { ratios: Object.keys(RATIOS), qualities: Object.keys(QUALITY_SIDE) },
     promptTemplates: Object.fromEntries(Object.entries(PROMPT_TEMPLATES).map(([k, v]) => [k, v.label])),
@@ -437,7 +439,7 @@ export function createApp(config, overrides = {}) {
   });
 
   // ----- Echotik 详情页 UI 采集（步骤 2 第二段） -----
-  const DETAIL_TARGETS = { funnel: '漏斗走到需求证据的款', top: '排名前 N 款', ids: '指定商品', selections: '打样名单' };
+  const DETAIL_TARGETS = { funnel: '候选走到需求证据的款', top: '排名前 N 款', ids: '指定商品', selections: '打样名单' };
   function detailRangeFrom(project, start, end) {
     const def = detailParamsFor(project);
     try { return validateRange(start || def.start, end || def.end, { maxDays: config.echotik.detail.maxDays }); } catch (e) { throw badRequest(e.message); }
@@ -448,8 +450,8 @@ export function createApp(config, overrides = {}) {
     if (target === 'funnel') {
       // 任一目标品牌在漏斗里走到第 5 轮「需求证据」（第 1–4 轮都通过，funnel.reached ≥ 5）：需求证据要用 2–5 月销量和差评
       const brands = new Set(project.brandIds || []);
-      const reached = new Set(repo.listFunnel(project.id).filter((r) => (!brands.size || brands.has(r.brandId)) && Number(r.reached) >= 5).map((r) => r.productId));
-      if (!reached.size) throw badRequest('漏斗里还没有走到第 5 轮「需求证据」的款：先跑步骤 4 漏斗，或者改选“排名前 N 款”/“指定商品”');
+      const reached = new Set(repo.listFunnel(project.id).filter((r) => (!brands.size || brands.has(r.brandId) || r.brandId === MATRIX_BRAND) && Number(r.reached) >= 5).map((r) => r.productId));
+      if (!reached.size) throw badRequest('矩阵候选（或旧漏斗）里还没有走到第 5 轮「需求证据」的款：先在步骤 3 建矩阵，或者改选“排名前 N 款”/“指定商品”');
       return ordered().filter((p) => reached.has(p.id)).map((p) => p.id);
     }
     if (target === 'top') {
@@ -596,41 +598,65 @@ export function createApp(config, overrides = {}) {
       add(cells, `${p.grid.crowd}|${p.grid.scene}`, p);
       add(styleCells, `${p.grid.style}|${p.grid.scene}`, p);
     }
-    return { cells, styleCells, opportunities: project.stepState?.grid?.opportunities || [], styleOpportunities: project.stepState?.grid?.styleCells || [], gridded: items.filter((p) => p.grid?.cell).length, total: items.length };
+    const matrix = repo.getMatrix(project.id);
+    return { matrix, cells, styleCells, opportunities: project.stepState?.grid?.opportunities || [], styleOpportunities: project.stepState?.grid?.styleCells || [], gridded: items.filter((p) => p.grid?.cell).length, total: items.length };
+  }, { write: false });
+  // 矩阵里的款（落地图点格子/方块、机会格读数点一行时列出来）：按 T8 查，cell3 = 人群|场景|风格，cell2 = 人群|场景
+  route('GET', '/api/projects/:id/matrix/rows', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const q = (k) => ctx.query.get(k) || '';
+    let rows = repo.listMatrixRows(project.id, { status: q('status'), cell3: q('cell3'), cell2: q('cell2') });
+    if (q('style')) rows = rows.filter((r) => r.style === q('style'));
+    const order = { candidate: 0, pool: 1, quota: 2, none: 3, cut: 4, unplaced: 5, dropped: 6 };
+    rows.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || (a.order || 1e9) - (b.order || 1e9) || (b.gmv || 0) - (a.gmv || 0));
+    const limit = Math.min(500, Number(q('limit')) || 120);
+    return { total: rows.length, rows: rows.slice(0, limit).map((r) => ({ ...r, product: compactProduct(repo.getProduct(r.id) || { id: r.id }) })) };
   }, { write: false });
 
   // ----- 漏斗（步骤 4） -----
   route('GET', '/api/projects/:id/funnel', (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
-    const brandId = ctx.query.get('brandId') || project.brandIds[0] || '';
+    const brandId = ctx.query.get('brandId') || MATRIX_BRAND;
+    const isMatrix = brandId === MATRIX_BRAND;
     const rows = repo.listFunnel(project.id, { brandId, destination: ctx.query.get('destination') || '' });
     const all = ctx.query.get('destination') ? repo.listFunnel(project.id, { brandId }) : rows;
-    const matches = new Map(repo.listMatches(project.id, { brandId }).map((m) => [m.productId, m]));
+    const matches = isMatrix ? new Map() : new Map(repo.listMatches(project.id, { brandId }).map((m) => [m.productId, m]));
+    const mrows = isMatrix ? new Map(repo.listMatrixRows(project.id).map((r) => [r.id, r])) : new Map();
     const selections = new Map(repo.listSelections(project.id).map((s) => [s.productId, s]));
     const order = { 稳妥款: 0, 可做款: 1, 待供应链审查: 2, 保留: 3, 观察池: 4, 淘汰: 5, 出局: 6 };
+    const brandNames = new Map(repo.listBrands().map((b) => [b.id, b.name]));
     const list = rows.map((r) => {
       const p = repo.getProduct(r.productId);
-      return { ...r, product: p && compactProduct(p), match: matches.get(r.productId) || null, selectionId: selections.get(r.productId)?.id || '' };
-    }).sort((a, b) => (order[a.destination] ?? 9) - (order[b.destination] ?? 9) || (b.match?.score || 0) - (a.match?.score || 0));
+      const m = mrows.get(r.productId);
+      const mx = m ? { status: m.status, signals: m.signals || [], tier: m.tier || null, order: m.order || null, cell3: m.cell3 || '', inOpportunity: Boolean(m.inOpportunity), inWatch: Boolean(m.inWatch), recalled: Boolean(m.recalled), lang: m.lang?.best ? { name: m.lang.best.name, tier: m.lang.best.tier, score: m.lang.best.score, elements: m.lang.best.elements } : null, styleRef: m.styleRef?.best ? { name: m.styleRef.best.name } : null, refBrandId: m.refBrandId || '', refBrand: brandNames.get(m.refBrandId) || '', gmv: m.gmv, gmvBasis: m.gmvBasis, conf: m.conf, low: m.low, gates: m.gates, reason: m.reason } : null;
+      return { ...r, product: p && compactProduct(p), match: matches.get(r.productId) || null, matrix: mx, selectionId: selections.get(r.productId)?.id || '' };
+    }).sort((a, b) => (order[a.destination] ?? 9) - (order[b.destination] ?? 9) || (isMatrix ? (a.matrix?.order || 1e9) - (b.matrix?.order || 1e9) || (b.matrix?.gmv || 0) - (a.matrix?.gmv || 0) : (b.match?.score || 0) - (a.match?.score || 0)));
     const limit = Math.min(1000, Number(ctx.query.get('limit')) || 300);
-    return { brandId, summary: funnelSummary(all), total: list.length, rows: list.slice(0, limit), byBrand: project.stepState?.funnel?.summaries || {} };
+    return { brandId, matrix: isMatrix ? { version: repo.getMatrix(project.id)?.version || '', summary: project.stepState?.matrix?.summary || null } : null, summary: funnelSummary(all, isMatrix ? MATRIX_ROUNDS : ROUNDS), total: list.length, rows: list.slice(0, limit), byBrand: project.stepState?.funnel?.summaries || {} };
   }, { write: false });
   route('PUT', '/api/projects/:id/funnel/:brandId/:productId', async (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
-    const brand = need(repo.getBrand(ctx.params.brandId), '品牌不存在');
+    const isMatrix = ctx.params.brandId === MATRIX_BRAND;
     const product = need(repo.getProduct(ctx.params.productId), '商品不存在');
+    const row = isMatrix ? need(repo.getMatrixRow(project.id, product.id), '矩阵里没有这款：先在步骤 3 建矩阵') : null;
+    const brand = isMatrix ? (repo.getBrand(row.refBrandId) || { id: MATRIX_BRAND, name: '', language: null }) : need(repo.getBrand(ctx.params.brandId), '品牌不存在');
     const body = await jsonBody(ctx.req);
-    const current = repo.getFunnel(project.id, brand.id, product.id);
+    const current = repo.getFunnel(project.id, isMatrix ? MATRIX_BRAND : brand.id, product.id);
     const manual = { ...(current?.manual || {}) };
     if (body.round) {
       if (body.clear) delete manual[body.round];
       else manual[body.round] = { ...(manual[body.round] || {}), ...(body.result ? { result: body.result } : {}), ...(body.checks ? { checks: { ...(manual[body.round]?.checks || {}), ...body.checks } } : {}), note: body.note ?? manual[body.round]?.note ?? '', by: actor(ctx), at: new Date().toISOString() };
     }
-    const match = scoreProduct(product.tags, brand.language || {});
-    const res = evaluateProduct({ product, tags: product.tags, grid: product.grid, match, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual, monthly: product.monthly, reviews: product.reviewStats, coreAxes: funnelCoreOf(projectTaxonomy(project)) }, project.params.funnel || {});
-    repo.saveFunnel(project.id, brand.id, product.id, res, manual);
+    const match = brand.language ? scoreProduct(product.tags, brand.language) : {};
+    const input = { product, tags: product.tags, grid: product.grid, match, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual, monthly: product.monthly, reviews: product.reviewStats, coreAxes: funnelCoreOf(projectTaxonomy(project)) };
+    // 矩阵：候选、或人工在第 1 轮放行的非候选，才往下走验证前筛选；撤销放行的回到矩阵里的结论
+    const res = !isMatrix ? evaluateProduct(input, project.params.funnel || {})
+      : row.status === 'candidate' || manual.candidate?.result === 'pass' ? evaluateProduct({ ...input, matrix: row }, project.params.funnel || {})
+        : { rounds: [{ key: 'candidate', no: 1, name: MATRIX_ROUNDS[0].name, result: row.status === 'pool' ? 'pool' : 'fail', reason: row.reason || row.status }], reached: 1, destination: row.status === 'pool' ? '观察池' : '出局', reason: row.reason || row.status };
+    const key = isMatrix ? MATRIX_BRAND : brand.id;
+    repo.saveFunnel(project.id, key, product.id, res, manual);
     store.event('FUNNEL_MANUAL', `${product.id} ${body.round || ''} → ${res.destination}`, { projectId: project.id, actor: actor(ctx) });
-    return { funnel: repo.getFunnel(project.id, brand.id, product.id), match };
+    return { funnel: repo.getFunnel(project.id, key, product.id), match };
   });
 
   // ----- 打样名单（步骤 5–8） -----
@@ -651,7 +677,9 @@ export function createApp(config, overrides = {}) {
     const created = [];
     for (const productId of ids.filter(Boolean)) {
       need(repo.getProduct(productId), `商品 ${productId} 不存在`);
-      created.push(repo.createSelection({ projectId: project.id, productId, brandId: body.brandId || '', createdBy: actor(ctx), styleCodePrefix: project.params.styleCodePrefix || 'QYFTK', notes: body.notes || '' }));
+      // 从矩阵候选加入的：参照品牌 = 矩阵里这款的语言层/款式层命中品牌，或这一格 T9 里款最多的品牌
+      const brandId = body.brandId === MATRIX_BRAND ? (repo.getMatrixRow(project.id, productId)?.refBrandId || '') : (body.brandId || '');
+      created.push(repo.createSelection({ projectId: project.id, productId, brandId, createdBy: actor(ctx), styleCodePrefix: project.params.styleCodePrefix || 'QYFTK', notes: body.notes || '' }));
     }
     store.event('SELECTION_ADDED', `加入打样名单 ${created.map((s) => s.styleCode).join('、')}`, { projectId: project.id, actor: actor(ctx) });
     return { selections: created };

@@ -10,8 +10,9 @@ import { downloadImage, shrinkForReference, toJpeg } from '../providers/fetch-im
 import { SeedreamError } from '../providers/seedream.mjs';
 import { tagFromText, planFields, visionSystemPrompt, visionUserText, visionSchema, parseVisionTags, mergeTags, recheckPlan, needsVision, createConvergence, interleave, estimateVisionCost, estimateVisionMinutes, textSettled, TAG_PROMPT_VERSION } from '../domain/tagging.mjs';
 import { computeLanguage, scoreProduct, TIER } from '../domain/matching.mjs';
-import { assignGrid, opportunityCells } from '../domain/grid.mjs';
-import { evaluateProduct, funnelSummary, funnelCoreOf } from '../domain/funnel.mjs';
+import { assignGrid, opportunityCells, styleFor, seenImage } from '../domain/grid.mjs';
+import { evaluateProduct, funnelSummary, funnelCoreOf, MATRIX_BRAND, MATRIX_ROUNDS } from '../domain/funnel.mjs';
+import { buildMatrix, matrixParams } from '../domain/matrix.mjs';
 import { normalizeProduct, rankAndFilter } from '../domain/products.mjs';
 import { parseBrandProducts, median } from '../domain/brands.mjs';
 import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
@@ -571,20 +572,102 @@ export function registerHandlers(runner, deps) {
   });
 
   // ---------- 步骤 3 格子 ----------
+  /** 归格（人工改过的维度保留）。返回带新 grid 的商品。 */
+  function regrid(items) {
+    return items.map((p) => {
+      const manual = p.grid?.manual;
+      const auto = assignGrid(p);
+      const grid = manual ? { ...auto, ...manual, manual, cell: `${manual.crowd || auto.crowd}|${manual.scene || auto.scene}` } : auto;
+      repo.setProductGrid(p.id, grid);
+      return { ...p, grid };
+    });
+  }
+
   runner.register('grid.assign', {
     title: '人群 × 场景归格', lane: 'local',
     async run(ctx) {
-      const items = repo.listProjectProducts(ctx.job.projectId);
-      let n = 0;
-      for (const p of items) {
-        const manual = p.grid?.manual;
-        const grid = assignGrid(p);
-        repo.setProductGrid(p.id, manual ? { ...grid, ...manual, manual } : grid);
-        n += 1;
-        if (n % 100 === 0) ctx.progress(n, items.length, `已归格 ${n}`);
-      }
+      const items = regrid(repo.listProjectProducts(ctx.job.projectId));
       updateOpportunities(ctx.job.projectId);
-      return { summary: `归格 ${n} 款` };
+      return { summary: `归格 ${items.length} 款` };
+    },
+  });
+
+  // ---------- 步骤 3–4 矩阵式（v5 N04–N10，再接 N11–N15） ----------
+  const matrixSummaryLine = (s) => `清洁后 ${s.cleaned} 款（剔 ${s.dropped}）→ 落格 ${s.placed}（无格 ${s.unplaced}，风格未判 ${s.unjudged}）→ 带语言 ${s.lang}、款式参考 ${s.styleRef} → 过硬门槛 ${s.gatesPassed}（配额截 ${s.quotaCut}）→ 机会格 ${s.opportunities}、观察格 ${s.watch} → 候选 ${s.candidates}（补收 ${s.recalled}，观察池 ${s.pool}）`;
+  runner.register('matrix.build', {
+    title: '矩阵：清洁 → 全量落格 → 品牌注入 → 建表 → 读数 → 候选', lane: 'local',
+    async run(ctx) {
+      const projectId = ctx.job.projectId;
+      const project = repo.getProject(projectId);
+      if (!project) throw new Error('项目不存在');
+      const listed = repo.listProjectProducts(projectId);
+      if (!listed.length) throw new Error('项目里还没有商品（步骤 2）');
+      const tx = projectTaxonomy(project);
+      const coreAxes = funnelCoreOf(tx);
+      // N05 先按最新的标签重新归格；主机上存了封面的算一下图片指纹（N04 去重用）
+      const items = regrid(listed).map((p) => {
+        const file = p.cover_file ? safeJoin(paths.data, p.cover_file) : null;
+        return file && existsSync(file) ? { ...p, coverHash: createHash('sha1').update(readFileSync(file)).digest('hex') } : p;
+      });
+      ctx.progress(1, 4, '已归格');
+      const brands = repo.listBrands();
+      const withLang = brands.filter((b) => b.language?.affinity && b.status !== 'excluded');
+      const brandProducts = Object.fromEntries(withLang.map((b) => [b.id, repo.listBrandProducts(b.id)]));
+      const styleOf = (bp) => (seenImage(bp.tags || {}) ? styleFor(bp.tags, bp.title).code : null);
+      const params = matrixParams(project);
+      const m = buildMatrix({ products: items, brands, brandProducts, params, coreAxes, styleOf });
+      ctx.progress(2, 4, '已建表');
+      // 注入结果也写进 matches（商品页的匹配列、打样名单的产品档案按品牌读它）
+      const byBrand = new Map();
+      for (const x of m.matches) { if (!byBrand.has(x.brandId)) byBrand.set(x.brandId, []); byBrand.get(x.brandId).push(x); }
+      for (const [brandId, rows] of byBrand) repo.saveMatches(projectId, brandId, rows);
+      // N11–N15：候选（和人工放行的）走当季 / 平替 / 需求 / 能拍 / 分档 / 供应链
+      const manualMap = repo.manualFor(projectId, MATRIX_BRAND);
+      const brandById = new Map(brands.map((b) => [b.id, b]));
+      const cellTop = new Map();
+      for (const [cell, per] of Object.entries(m.t9.cells)) {
+        const best = Object.entries(per).sort((a, b) => (a[1].layer === b[1].layer ? b[1].n - a[1].n : a[1].layer === 'lang' ? -1 : 1))[0];
+        if (best) cellTop.set(cell, best[0]);
+      }
+      const byId = new Map(items.map((p) => [p.id, p]));
+      const all = [...m.rows, ...m.unplaced, ...m.dropped.map((d) => ({ id: d.id, status: 'dropped', reason: d.reason, kind: d.kind, mainId: d.mainId || '' }))];
+      const results = [];
+      for (const row of all) {
+        const p = byId.get(row.id);
+        if (!p) continue;
+        const manual = manualMap[row.id] || {};
+        // 参照品牌：语言层命中 → 款式层命中 → 这一格 T9 里款最多的品牌（N12 平替用“该格的品牌代表款”）
+        row.refBrandId = row.lang?.best?.brandId || row.styleRef?.best?.brandId || cellTop.get(row.cell3) || '';
+        let res;
+        if (row.status === 'candidate' || manual.candidate?.result === 'pass') {
+          const brand = brandById.get(row.refBrandId) || {};
+          const match = brand.language ? scoreProduct(p.tags, brand.language) : {};
+          res = evaluateProduct({ product: p, tags: p.tags, grid: p.grid, match, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual, monthly: p.monthly, reviews: p.reviewStats, coreAxes, matrix: row }, project.params.funnel || {});
+        } else {
+          const result = row.status === 'pool' ? 'pool' : 'fail';
+          res = { rounds: [{ key: 'candidate', no: 1, name: MATRIX_ROUNDS[0].name, result, reason: row.reason || row.status }], reached: 1, destination: result === 'pool' ? '观察池' : '出局', reason: row.reason || row.status, grade: '' };
+        }
+        row.destination = res.destination;
+        repo.saveFunnel(projectId, MATRIX_BRAND, row.id, res, manual);
+        results.push(res);
+      }
+      repo.pruneFunnel(projectId, MATRIX_BRAND, all.map((r) => r.id));
+      const summary = funnelSummary(results, MATRIX_ROUNDS);
+      const data = {
+        summary: m.summary, ledger: m.ledger, dupGroups: m.dupGroups, gates: m.gates, params: m.params,
+        layers: { lang: m.layers.lang.map((b) => ({ id: b.id, name: b.name, medianPrice: b.medianPrice })), style: m.layers.style.map((b) => ({ id: b.id, name: b.name, medianPrice: b.medianPrice })), noProfile: m.layers.noProfile.map((b) => ({ id: b.id, name: b.name, medianPrice: b.medianPrice })) },
+        t10: m.t10, proj: m.proj, styleScene: m.styleScene, t9: m.t9, opp: { cells: m.opp.cells.map(({ cell, opportunity, watch, failed }) => ({ cell, opportunity, watch, failed })), sensitivity: m.opp.sensitivity, opportunities: m.opp.opportunities, watch: m.opp.watch },
+        funnel: summary,
+      };
+      repo.saveMatrix(projectId, { rows: all, data, version: m.version });
+      repo.setStepState(projectId, 'matrix', { version: m.version, builtAt: new Date().toISOString(), summary: m.summary, destinations: summary.destinations, warnings: Object.values(m.gates).flat().filter((g) => !g.ok).map((g) => `${g.name}：${g.detail}`) });
+      ctx.progress(4, 4, '完成');
+      ctx.log(matrixSummaryLine(m.summary));
+      if (m.summary.gmvBasis.includes('7d')) ctx.log('成交额按 Echotik 导出的近 7 天 × 30/7 折成近 30 天；导出时间如果碰上大促（黑五、网一），会偏高', 'WARN');
+      for (const g of Object.values(m.gates).flat().filter((x) => !x.ok)) ctx.log(`${g.name}没过（${g.rule}）：${g.detail}`, 'WARN');
+      const picks = (summary.destinations['稳妥款'] || 0) + (summary.destinations['可做款'] || 0) + (summary.destinations['待供应链审查'] || 0);
+      notify(`「${project.name}」矩阵建好：机会格 ${m.summary.opportunities} 个，候选 ${m.summary.candidates} 款，验证前筛选后 ${picks} 款待人工复核`);
+      return { summary: `${matrixSummaryLine(m.summary)}；验证前筛选后稳妥/可做/待审 ${picks} 款`, version: m.version, destinations: summary.destinations };
     },
   });
 
@@ -594,7 +677,8 @@ export function registerHandlers(runner, deps) {
     const matches = repo.listMatches(projectId);
     const langBy = new Map();
     for (const m of matches) if (m.tier === TIER.A || m.tier === TIER.B) langBy.set(m.productId, true);
-    const potential = new Set(repo.listFunnel(projectId).filter((f) => ['稳妥款', '可做款', '待供应链审查', '保留'].includes(f.destination)).map((f) => f.productId));
+    // 旧算法（2D 格 + 每个品牌的 8 轮漏斗）留作对照：潜力款只看旧漏斗的结论
+    const potential = new Set(repo.listFunnel(projectId).filter((f) => f.brandId !== MATRIX_BRAND && ['稳妥款', '可做款', '待供应链审查', '保留'].includes(f.destination)).map((f) => f.productId));
     const rows = items.filter((p) => p.grid?.cell).map((p) => ({ productId: p.id, cell: p.grid.cell, styleCell: `${p.grid.style}|${p.grid.scene}`, gmv: p.gmv_30d, hasLanguage: langBy.has(p.id), potential: potential.has(p.id) }));
     const opportunities = opportunityCells(rows);
     const styleCells = opportunityCells(rows, { cellKey: 'styleCell' });
@@ -898,7 +982,8 @@ export function selectionContext(repo, selectionId, taxonomies = null) {
   const product = repo.getProduct(selection.productId) || {};
   const brand = selection.brandId ? repo.getBrand(selection.brandId) : null;
   const match = selection.brandId ? repo.listMatches(selection.projectId, { brandId: selection.brandId, productId: selection.productId })[0] || {} : {};
-  const funnel = selection.brandId ? repo.getFunnel(selection.projectId, selection.brandId, selection.productId) || {} : {};
+  // 矩阵式（v5）的结论存在 brand_id = matrix 下；没有再看旧漏斗里这个品牌的结论
+  const funnel = repo.getFunnel(selection.projectId, MATRIX_BRAND, selection.productId) || (selection.brandId ? repo.getFunnel(selection.projectId, selection.brandId, selection.productId) : null) || {};
   return {
     selection, product, tags: product.tags || {}, grid: product.grid || {}, match, funnel,
     brand: brand ? { id: brand.id, name: brand.name, medianPrice: brand.medianPrice, url: brand.url, language: brand.language } : {},

@@ -1,4 +1,4 @@
-// 步骤 2 推荐做法的接口链路：导入官方导出表 → 详情页采集（假 Ego，逐款回传）→ 覆盖 → 导出 xlsx → 自动重跑漏斗；
+// 步骤 2 推荐做法的接口链路：导入官方导出表 → 详情页采集（假 Ego，逐款回传）→ 覆盖 → 导出 xlsx → 自动重建矩阵（含验证前筛选）；
 // 遇到验证码停下等人，人点继续后接着采。不碰真实网站。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,7 +18,7 @@ import { makePng } from './helpers/mock-upstream.mjs';
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const IDS = ['1729000000000000101', '1729000000000000102', '1729000000000000103', '1729000000000000104', '1729000000000000105'];
 
-test('详情页采集：导入官方导出 → 分批采集逐款落库 → 覆盖与导出 → 自动重跑漏斗 → 验证码停下、继续', async (t) => {
+test('详情页采集：导入官方导出 → 分批采集逐款落库 → 覆盖与导出 → 自动重建矩阵 → 验证码停下、继续', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'tkf-detail-'));
   const config = loadConfig({ DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), PORT: '0', ECHOTIK_DETAIL_REST_MS: '0' });
   const calls = [];
@@ -134,10 +134,10 @@ test('详情页采集：导入官方导出 → 分批采集逐款落库 → 覆�
   assert.equal(job.status, 'done');
   assert.match(job.message, /2 款三项齐全，1 款待补/);
   assert.ok(!existsSync(join(dir, 'echotik-detail')) || !readdirSync(join(dir, 'echotik-detail')).length, '停止标记文件用完就删');
-  // 采完自动重跑漏斗
+  // 采完自动重建矩阵（含验证前筛选：2–5 月销量、差评要重算）
   const { jobs } = await call(`/api/jobs?projectId=${project.id}`);
-  const funnelRun = jobs.find((j) => j.type === 'funnel.run');
-  assert.ok(funnelRun && funnelRun.status === 'done' && funnelRun.createdAt > job.createdAt, '详情采完自动跑漏斗');
+  const rebuilt = jobs.find((j) => j.type === 'matrix.build');
+  assert.ok(rebuilt && rebuilt.status === 'done' && rebuilt.createdAt > job.createdAt, '详情采完自动重建矩阵');
 
   // 覆盖
   const cov = await call(`/api/projects/${project.id}/echotik/coverage`);

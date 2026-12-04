@@ -399,6 +399,40 @@ export function createRepo(store) {
     manualFor(projectId, brandId) {
       return Object.fromEntries(db.prepare('SELECT product_id, manual_json FROM funnel WHERE project_id=? AND brand_id=?').all(projectId, brandId).map((r) => [r.product_id, parseJson(r.manual_json, {})]));
     },
+    /** 删掉某个“品牌”下这些商品以外的漏斗行（矩阵每次重建后，不在项目里的款不留旧结论）。 */
+    pruneFunnel(projectId, brandId, keepIds = []) {
+      const keep = new Set(keepIds);
+      const del = db.prepare('DELETE FROM funnel WHERE project_id=? AND brand_id=? AND product_id=?');
+      store.transaction(() => { for (const r of db.prepare('SELECT product_id FROM funnel WHERE project_id=? AND brand_id=?').all(projectId, brandId)) if (!keep.has(r.product_id)) del.run(projectId, brandId, r.product_id); });
+    },
+
+    // ---------- 矩阵（v5 N04–N10） ----------
+    saveMatrix(projectId, { rows = [], data = {}, version = '' }) {
+      const t = nowIso();
+      store.transaction(() => {
+        db.prepare('DELETE FROM matrix_rows WHERE project_id=?').run(projectId);
+        const ins = db.prepare('INSERT INTO matrix_rows(project_id,product_id,status,cell3,cell2,row_json,updated_at) VALUES(?,?,?,?,?,?,?)');
+        for (const r of rows) ins.run(projectId, r.id, r.status || '', r.cell3 || '', r.cell2 || '', toJson(r), t);
+        db.prepare(`INSERT INTO matrix_builds(project_id,version,data_json,built_at) VALUES(?,?,?,?)
+          ON CONFLICT(project_id) DO UPDATE SET version=excluded.version, data_json=excluded.data_json, built_at=excluded.built_at`).run(projectId, version, toJson(data), t);
+      });
+    },
+    getMatrix(projectId) {
+      const r = db.prepare('SELECT * FROM matrix_builds WHERE project_id=?').get(projectId);
+      return r ? { ...parseJson(r.data_json, {}), version: r.version, builtAt: r.built_at } : null;
+    },
+    listMatrixRows(projectId, { status = '', cell3 = '', cell2 = '', ids = null } = {}) {
+      const where = ['project_id=?']; const args = [projectId];
+      if (status) { where.push('status=?'); args.push(status); }
+      if (cell3) { where.push('cell3=?'); args.push(cell3); }
+      if (cell2) { where.push('cell2=?'); args.push(cell2); }
+      const rows = db.prepare(`SELECT row_json FROM matrix_rows WHERE ${where.join(' AND ')}`).all(...args).map((r) => parseJson(r.row_json, {}));
+      return ids ? rows.filter((r) => ids.has(r.id)) : rows;
+    },
+    getMatrixRow(projectId, productId) {
+      const r = db.prepare('SELECT row_json FROM matrix_rows WHERE project_id=? AND product_id=?').get(projectId, productId);
+      return r ? parseJson(r.row_json, {}) : null;
+    },
 
     // ---------- 打样名单 ----------
     listSelections: (projectId) => db.prepare(`SELECT * FROM selections ${projectId ? 'WHERE project_id=?' : ''} ORDER BY style_code, created_at`).all(...(projectId ? [projectId] : [])).map(parseSelection),

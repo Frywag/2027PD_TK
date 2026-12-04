@@ -106,6 +106,13 @@ CREATE TABLE IF NOT EXISTS tk_coverage(
   status TEXT NOT NULL CHECK(status IN ('complete','partial','not_collected','blocked_auth')),
   expected INTEGER, collected INTEGER NOT NULL DEFAULT 0, last_error TEXT, sort_evidence TEXT, checked_at TEXT NOT NULL,
   PRIMARY KEY(product_id, dataset, date_start, date_end));
+-- 矩阵式选品（v5 N04–N10）：每次 matrix.build 整体重建。matrix_rows 一款一行（T8：三维坐标、注入结果、门槛、信号、状态），
+-- matrix_builds 存项目级的表（T9 格×品牌、T10 格读数、投影、门槛、清洁台账）和版本指纹
+CREATE TABLE IF NOT EXISTS matrix_rows(
+  project_id TEXT NOT NULL, product_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT '', cell3 TEXT NOT NULL DEFAULT '', cell2 TEXT NOT NULL DEFAULT '',
+  row_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL, PRIMARY KEY(project_id, product_id));
+CREATE TABLE IF NOT EXISTS matrix_builds(
+  project_id TEXT PRIMARY KEY, version TEXT NOT NULL DEFAULT '', data_json TEXT NOT NULL DEFAULT '{}', built_at TEXT NOT NULL);
 `;
 
 const USER_COLUMNS = 'id, username, display_name, slug, role, ego_profile_id, ego_profile_name, disabled, created_at';

@@ -2,17 +2,53 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>人群 × 场景格子 · 后手跟款工作台</title>
+<title>格子矩阵 · 后手跟款工作台</title>
 <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
 <script src="/common.js"></script><script src="/shell.js" defer></script>
 <style>
-/* 本页布局：热力格横向滚动、空格子、图例、可点的排行行 */
-.heat-scroll{overflow-x:auto;padding:4px;margin:-4px;overscroll-behavior-x:contain}
-#heat{width:calc(100% + 8px)}
-.legend{margin:16px 0 0}
-.legend i.scale{background:linear-gradient(90deg,var(--fill-soft),rgb(var(--heat-rgb) / .55))}
+/* 本页：矩阵流水条、质量门槛、格中格落地图（3 人群 × 11 场景，格里按风格分块）、T10/T9 表 */
+.flowline{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:12px;margin:4px 0 14px}
+.flowline .f{background:var(--fill);border-radius:10px;padding:6px 10px;line-height:1.35}
+.flowline .f b{display:block;font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.flowline .f small{color:var(--text-2)}
+.flowline .ar{color:var(--text-3)}
+.gates{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.gates>div{background:var(--fill-soft);border-radius:14px;padding:12px 14px;box-shadow:var(--card-ring);min-width:0}
+.gates h3{margin:0 0 6px;font-size:13px}
+.gates p{margin:6px 0 0;font-size:12px;line-height:1.5;color:var(--text-2)}
+.gates p b{color:var(--text);font-weight:600}
+.ground-wrap{overflow-x:auto;padding:2px;margin:-2px;overscroll-behavior-x:contain}
+.ground{display:grid;grid-template-columns:104px repeat(3,minmax(232px,1fr));gap:8px;min-width:820px}
+.ground .gh{font-size:12px;color:var(--text-2);padding:4px 6px}
+.ground .gh b{display:block;color:var(--text);font-size:13px}
+.ground .rl{background:var(--fill);border-radius:12px;padding:8px 10px;font-size:12px;display:flex;flex-direction:column;justify-content:center}
+.ground .rl b{font-size:13px}
+.gcell{background:var(--surface);border-radius:12px;box-shadow:var(--card-ring);padding:8px 9px;cursor:pointer;min-width:0;display:flex;flex-direction:column;gap:6px}
+.gcell:hover{box-shadow:0 0 0 2px var(--accent)}
+.gcell.empty{cursor:default;background:transparent;box-shadow:inset 0 0 0 1px var(--hairline);color:var(--text-3);font-size:12px;justify-content:center}
+.gcell .top{display:flex;justify-content:space-between;align-items:baseline;gap:6px;font-size:12px;color:var(--text-2)}
+.gcell .top b{font-size:15px;color:var(--text);font-weight:600}
+.gcell .body{display:flex;gap:8px}
+.blocks{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px;flex:1;min-width:0}
+.sb{border-radius:7px;padding:3px 0;text-align:center;line-height:1.15;font-size:10px;border:1px solid transparent;position:relative}
+.sb b{display:block;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
+.sb.z{color:var(--text-3);border:1px dashed var(--hairline)}
+.sb.u{background:var(--fill);color:var(--text-2)}
+.sb.opp{box-shadow:0 0 0 2px var(--orange-solid)}
+.sb.watch{box-shadow:0 0 0 1px var(--orange-solid)}
+.sb i{position:absolute;top:2px;right:3px;width:5px;height:5px;border-radius:50%;background:currentColor;opacity:.9}
+.thumbs{display:grid;grid-template-columns:1fr 1fr;gap:3px;width:64px;flex:none;align-content:start}
+.thumbs img{width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:5px;background:var(--fill)}
+.gcell .foot{display:flex;justify-content:space-between;font-size:11px;color:var(--text-2);gap:6px}
 .legend i.opp{box-shadow:inset 0 0 0 2px var(--orange-solid)}
-#opps{min-width:940px}
+.legend i.lang{width:6px;height:6px;border-radius:50%;background:var(--text-2)}
+.t9 td,.t9 th{text-align:center;min-width:34px;padding:6px 4px;font-variant-numeric:tabular-nums}
+.t9 th.rl,.t9 td.rl{text-align:left;min-width:210px;position:sticky;left:0;background:var(--surface);z-index:1}
+.t9 td.sep,.t9 th.sep{min-width:8px;padding:0;background:transparent}
+.t9 td.v{background:linear-gradient(rgb(var(--heat-rgb) / calc(var(--heat) * .55)),rgb(var(--heat-rgb) / calc(var(--heat) * .55))),var(--fill-soft);border-radius:6px}
+.heat-scroll{overflow-x:auto;padding:4px;margin:-4px;overscroll-behavior-x:contain}
+#t10{min-width:980px}
+@media(max-width:760px){.gates{grid-template-columns:minmax(0,1fr)}}
 </style>
 </head>
 <body>
@@ -20,34 +56,54 @@
   <header class="page-head">
     <div class="grow">
       <p class="eyebrow">步骤 3</p>
-      <h1>人群 × 场景格子</h1>
-      <p class="lead">按《女装消费需求格子划分标准 v1》：人群 3 格（孕期 → 大码 → 标准码），场景 = 着装要求 6 级 × 环境 2 种（居家·户外不存在），风格 S1–S8 三把尺子。格子里有大牌设计语言的款比没有的卖得更好，所以每格都算了“有语言 / 没语言”的平均 GMV 倍数。</p>
+      <h1>格子矩阵</h1>
+      <p class="lead">矩阵式选品（v5）：先把清洁后的全部款落进「人群 × 场景 × 风格」264 个格，再把全部品牌的设计语言注入（中高价品牌 = 语言层，较低价品牌 = 款式参考层，分开存），建好表以后才切价格、达人、上架天数、同店配额这些硬门槛，在表上读机会格。选择被推到最后，格子的分母是全量。</p>
     </div>
-    <div class="actions"><div id="picker"></div><button class="btn primary" id="btnAssign">重新归格</button></div>
+    <div class="actions"><div id="picker"></div><button class="btn primary" id="btnBuild">重建矩阵</button></div>
   </header>
+
+  <section class="block" id="overview"><div class="empty">加载中…</div></section>
+
   <section class="block">
-    <header><div><h2 id="title">人群 × 场景</h2><p id="sub"></p></div>
+    <header><div><h2>格中格落地图</h2><p>横向人群、纵向场景；格里 9 个小方块是风格 S1–S8 和「未判」（没看过图），数字是这一格这个风格的款数，颜色越深越多。小圆点 = 里面有带中高价品牌语言的款；橙框 = 机会格（细框 = 观察格，只差一条）。点方块列出这些款，点格子空白处列出整格。</p></div>
+      <div class="actions"><button class="btn small ghost" id="btnAll">显示全部 11 个场景</button></div></header>
+    <div class="ground-wrap"><div class="ground" id="ground"></div></div>
+    <div class="legend" id="legend"></div>
+  </section>
+
+  <section class="block hidden" id="cellBox"></section>
+
+  <section class="block">
+    <header><div><h2>机会格读数（T10）</h2><p>六条全满足才是机会格：① 格内 ≥10 款（全量）；② 头部单品 &lt; 格内成交 50%；③ ≥3 款带中高价品牌语言（款式参考层不算）；④ 这些款的平均成交 ≥ 格内平均 1.5 倍；⑤ 去掉头部单品仍 ≥1.5 倍；⑥ 格里有款过了硬门槛。未判风格的格不判。<span id="t10scan"></span></p></div>
+      <div class="actions"><label class="inline">显示<select id="t10filter"><option value="key">机会格、观察格和 ≥10 款的格</option><option value="all">全部有货的格</option></select></label></div></header>
+    <div class="table-wrap"><table class="data" id="t10"><thead><tr><th>格子（人群 · 场景 · 风格）</th><th class="num">款数</th><th class="num">平均成交</th><th class="num">头部占比</th><th class="num">带语言</th><th class="num">有语言/格内</th><th class="num">去头部后</th><th class="num">款式参考</th><th class="num">候选</th><th>结论</th></tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section class="block">
+    <header><div><h2>格 × 品牌（T9）</h2><p>每格里像哪个品牌的款有几款（左边语言层，右边款式参考层）。0 不代表品牌不行，是这个品牌在这一格没有供给——某格有成交、带语言的款又少，才是白空间。下面一张是品牌侧：每个品牌自己的款（看过图的）按同一套风格尺子落到 S1–S8 的分布，整列为 0 的风格就是 24 个品牌里没人做、没有参照。</p></div></header>
+    <div class="heat-scroll"><table class="data t9" id="t9"></table></div>
+    <div class="heat-scroll" style="margin-top:16px"><table class="data t9" id="side"></table></div>
+  </section>
+
+  <section class="block">
+    <header><div><h2 id="projTitle">投影：人群 × 场景</h2><p id="projSub">三维格加起来看：人群 × 场景（33 格）或风格 × 场景（88 格），只用来看分布，不在这里判机会格。</p></div>
       <div class="actions">
         <label class="inline">看<select id="view"><option value="crowd">人群 × 场景</option><option value="style">风格 × 场景</option></select></label>
-        <label class="inline">数值<select id="metric"><option value="count">款数</option><option value="gmv">近 30 天 GMV</option><option value="lift">有语言/格内平均</option></select></label>
+        <label class="inline">数值<select id="metric"><option value="count">款数</option><option value="gmv">近 30 天成交</option><option value="lang">带语言款</option></select></label>
       </div></header>
     <div class="heat-scroll"><table class="heat" id="heat"></table></div>
-    <div class="legend">
-      <span><i class="scale"></i>颜色越深，数值越大</span>
-      <span><i class="opp"></i>橙框 = 满足机会格子六条（≥10 款；头部单品 &lt;50% GMV；≥3 款带高价品牌语言；这些款平均 GMV ≥ 格内平均 1.5 倍；去掉头部仍 ≥1.5 倍；至少 1 个潜力款）。点格子看款。</span>
-    </div>
   </section>
-  <section class="block"><header><div><h2>格子排行</h2><p>先看机会格子，再看第二梯队；没有满足的条件写在“没过”里。点一行看款。</p></div></header>
-    <div class="table-wrap"><table class="data" id="opps"><thead><tr><th>格子</th><th class="num">款数</th><th class="num">平均 GMV</th><th class="num">有语言款</th><th class="num">有语言/格内</th><th class="num">去头部后</th><th class="num">有语言/没语言</th><th class="num">潜力款</th><th>结论</th></tr></thead><tbody></tbody></table></div>
-  </section>
-  <section class="block hidden" id="cellBox"></section>
 </main>
 <script>
 const { h, api, act, fail } = TK;
 let config;
 let data;
-// h() 会把第二个参数 0 当成空属性吞掉，数字一律转成字符串
-const n = (v) => (v == null ? '–' : String(v));
+let showAll = false;
+const s = (v) => (v == null ? '–' : String(v));   // h() 会吞掉数字 0
+const pct = (v) => (v == null ? '–' : `${Math.round(v * 100)}%`);
+const STYLE_COLORS = { S1: '77 124 138', S2: '193 136 63', S3: '180 85 63', S4: '207 111 134', S5: '63 95 125', S6: '79 143 107', S7: '138 115 80', S8: '109 122 74' };
+const CHECK = { count: '≥10款', topShare: '头部<50%', language: '≥3语言款', lift: '≥1.5倍', liftNoTop: '去头部≥1.5倍', potential: '有能进候选的款' };
+const STATUS = { candidate: ['候选', 'green'], pool: ['观察池', 'orange'], cut: ['硬门槛切掉', 'red'], quota: ['同店配额', 'orange'], none: ['没信号', ''], unplaced: ['无格', 'red'], dropped: ['清洁剔除', 'red'] };
 
 async function load() {
   const pid = TK.projectId();
@@ -58,56 +114,188 @@ async function load() {
 }
 
 function render() {
-  const view = document.getElementById('view').value;
-  const metric = document.getElementById('metric').value;
-  const rows = view === 'crowd' ? config.grid.crowds.map((c) => c.key) : config.grid.styles.map((s) => s.code);
-  const rowLabel = (r) => (view === 'crowd' ? r : `${r} ${config.grid.styles.find((s) => s.code === r)?.name || ''}`);
-  const cols = config.grid.scenes;
-  const cells = view === 'crowd' ? data.cells : data.styleCells;
-  const opps = new Map((view === 'crowd' ? data.opportunities : data.styleOpportunities).map((o) => [o.cell, o]));
-  const values = Object.values(cells).map((c) => (metric === 'gmv' ? c.gmv : c.count));
-  const max = Math.max(1, ...values);
-  document.getElementById('title').textContent = view === 'crowd' ? '人群 × 场景（11 格 × 3 人群）' : '风格 × 场景（8 × 11）';
-  document.getElementById('sub').textContent = `已归格 ${data.gridded}/${data.total} 款`;
-  const heat = document.getElementById('heat');
-  heat.replaceChildren(
-    h('thead', h('tr', h('th', ''), cols.map((c) => h('th', c.replace('·', ' · '))))),
-    h('tbody', rows.map((r) => h('tr', h('th', rowLabel(r)), cols.map((c) => {
-      const key = `${r}|${c}`;
-      const cell = cells[key];
-      const o = opps.get(key);
-      if (!cell) return h('td.na', c === '居家·户外' ? '不存在' : '·');
-      const v = metric === 'gmv' ? cell.gmv : metric === 'lift' ? (o?.lift || 0) : cell.count;
-      const intensity = metric === 'lift' ? Math.min(1, v / 3) : v / max;
-      return h(`td${o?.opportunity ? '.opp' : ''}`, { style: `--heat:${intensity.toFixed(3)}`, tabindex: '0', title: o ? `有语言/格内 ${o.lift}；没过：${o.failed.join('、') || '全部满足'}` : '', onclick: () => openCell(key).catch(fail), onkeydown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openCell(key).catch(fail); } } },
-        h('div.n', metric === 'gmv' ? TK.compact(cell.gmv) : metric === 'lift' ? (o ? `${o.lift}×` : '–') : n(cell.count)),
-        h('div.small.muted', `语言 ${cell.language}`));
-    })))));
-  const checkName = { count: '≥10款', topShare: '头部<50%', language: '≥3语言款', lift: '≥1.5倍', liftNoTop: '去头部≥1.5倍', potential: '有潜力款' };
-  const tbody = document.querySelector('#opps tbody');
-  if (!opps.size) { tbody.replaceChildren(h('tr', h('td.empty', { colSpan: 9 }, '还没有格子排行：先点「重新归格」把商品放进格子。'))); return; }
-  tbody.replaceChildren(...[...opps.values()].slice(0, 80).map((o) => h('tr.click', { onclick: () => openCell(o.cell).catch(fail) },
-    h('td.nowrap', o.cell.replace('|', ' × ')), h('td.num', {}, n(o.count)), h('td.num', TK.money(o.avgGmv)), h('td.num', {}, n(o.languageCount)), h('td.num', `${o.lift}×`), h('td.num', `${o.liftNoTop}×`), h('td.num', o.languageVsNone == null ? '–' : `${o.languageVsNone}×`), h('td.num', {}, n(o.potential)),
-    h('td', o.opportunity ? h('span.tag.orange', '机会格子') : h('span.small.muted', `没过：${o.failed.map((f) => checkName[f] || f).join('、')}`)))));
+  const m = data.matrix;
+  const ov = document.getElementById('overview');
+  if (!m) {
+    ov.replaceChildren(h('div.notice.blue', h('b', '还没建矩阵。'), ' 商品导入、打标以后会自动建；也可以点右上角「重建矩阵」。没看过图的款风格是「未判」，先在步骤 2 跑看图打标，矩阵才完整。'));
+    ['ground', 't9', 'side', 'heat'].forEach((id) => document.getElementById(id).replaceChildren());
+    document.querySelector('#t10 tbody').replaceChildren(h('tr', h('td.empty', { colSpan: 10 }, '还没建矩阵')));
+    return;
+  }
+  renderOverview(m);
+  renderGround(m);
+  renderT10(m);
+  renderT9(m);
+  renderHeat(m);
 }
 
-async function openCell(cell) {
+function renderOverview(m) {
+  const ov = document.getElementById('overview');
+  const sm = m.summary;
+  const f = (n, label, sub) => h('div.f', h('b', s(n)), label, sub ? h('small', ` ${sub}`) : null);
+  const ar = () => h('span.ar', '→');
+  const flow = h('div.flowline',
+    f(sm.total, '款进来'), ar(), f(sm.cleaned, '清洁后', `剔 ${sm.dropped}`), ar(), f(sm.placed, '落格', `无格 ${sm.unplaced} · 未判 ${sm.unjudged}`), ar(),
+    f(sm.lang, '带语言', `款式参考 ${sm.styleRef}`), ar(), f(sm.gatesPassed, '过硬门槛', `配额截 ${sm.quotaCut}`), ar(),
+    f(sm.opportunities, '机会格', `观察格 ${sm.watch}`), ar(), f(sm.candidates, '候选', `补收 ${sm.recalled} · 观察池 ${sm.pool}`));
+  const gate = (title, list) => h('div', h('h3', title), list.map((g) => h('p', h(`span.tag.${g.ok ? 'green' : 'orange'}`, g.ok ? '过' : '注意'), ' ', h('b', g.name), ` ${typeof g.value === 'number' && g.value <= 1 && /率|占比/.test(g.name) ? pct(g.value) : s(g.value)}（${g.rule}）`, h('br'), g.detail)));
+  const L = m.layers;
+  const led = m.ledger;
+  const basis = (sm.gmvBasis || []).includes('7d') ? h('div.notice.orange', h('b', '成交额是折算的。'), ' Echotik 官方导出只有近 7 天，按 × 30/7 折成近 30 天；导出时碰上大促（黑五、网一）会偏高，$1,500 / $500 这两条线对 top 榜单基本都过。') : null;
+  ov.replaceChildren(
+    h('header', h('div', h('h2', '这一版矩阵'), h('p', `版本 ${m.version} · ${TK.time(m.builtAt)} 建 · 三维格 ${sm.occupied}/${sm.cells3} 个有货 · 信号：强 ${sm.signals.strong} / 趋势 ${sm.signals.trend} / 款式参考 ${sm.signals.styleRef} / 人群缺口 ${sm.signals.gap}（候选里 ${sm.multiSignal} 款同时命中两个以上）`)),
+      h('div.actions', h('a.btn.small', { href: `/funnel.html?project=${TK.projectId()}` }, '看候选 →'))),
+    flow, basis,
+    h('div.gates', gate('G0 骨架（N05 落格）', m.gates.G0), gate('G1 语言（N06 注入）', m.gates.G1), gate('G2 读数（N09 机会格）', m.gates.G2)),
+    h('p.small.muted', { style: { marginTop: '12px' } },
+      `清洁（N04）：重复铺货 ${led.dup} 款并到主记录、非真实商品 ${led.status}、价格解析不出 ${led.price}；字段不全 ${led.incomplete} 款照样进矩阵${led.suspect ? `；标题一样价格差很多、待人看 ${led.suspect} 款` : ''}。`,
+      ` 语言层 ${L.lang.length} 个品牌（中位价 ≥ $${m.params.langPriceMin}）：${L.lang.map((b) => b.name).join('、') || '无'}；款式参考层 ${L.style.length} 个：${L.style.map((b) => b.name).join('、') || '无'}`,
+      L.noProfile.length ? `；还没有设计语言、没参与注入的 ${L.noProfile.length} 个：${L.noProfile.map((b) => b.name).join('、')}（到步骤 1 打标、算语言）` : '', '。'));
+}
+
+// 判定顺序是 孕期 → 大码 → 标准码，展示时标准码在前
+function displayCrowds() { return [...config.grid.crowds.map((c) => c.key)].reverse(); }
+function styleCodes() { return [...config.grid.styles.map((x) => x.code), config.matrix.unjudged]; }
+
+function renderGround(m) {
+  const crowds = displayCrowds();
+  const scenes = config.grid.scenes;
+  const byCell2 = new Map(m.proj.map((c) => [c.cell, c]));
+  const t10 = new Map(m.t10.map((c) => [c.cell, c]));
+  const g = document.getElementById('ground');
+  const nodes = [h('div')];
+  for (const c of crowds) {
+    const tot = m.proj.filter((x) => x.crowd === c).reduce((a, x) => a + x.n, 0);
+    nodes.push(h('div.gh', h('b', c), `${tot} 款`));
+  }
+  for (const sc of scenes) {
+    const rowTot = crowds.reduce((a, c) => a + (byCell2.get(`${c}|${sc}`)?.n || 0), 0);
+    if (!showAll && !rowTot) continue;
+    nodes.push(h('div.rl', h('b', sc), h('span.small.muted', `${rowTot} 款`)));
+    for (const c of crowds) {
+      const cell = byCell2.get(`${c}|${sc}`);
+      if (!cell) { nodes.push(h('div.gcell.empty', '这一格没人做')); continue; }
+      const codes = styleCodes();
+      const max = Math.max(1, ...codes.slice(0, 8).map((k) => cell.styles[k] || 0));
+      const blocks = codes.map((k) => {
+        const n = cell.styles[k] || 0;
+        const c3 = t10.get(`${c}|${sc}|${k}`);
+        const cls = `${n ? '' : '.z'}${k === config.matrix.unjudged && n ? '.u' : ''}${c3?.opportunity ? '.opp' : c3?.watch ? '.watch' : ''}`;
+        const a = 0.12 + 0.55 * (n / max);
+        const style = n && STYLE_COLORS[k] ? `background:rgb(${STYLE_COLORS[k]} / ${a.toFixed(2)});color:${a > 0.44 ? '#fff' : 'inherit'}` : '';
+        const title = `${k === config.matrix.unjudged ? '未判（没看过图）' : `${k} ${config.grid.styles.find((x) => x.code === k)?.name || ''}`}：${n} 款${cell.styleLang[k] ? `，带语言 ${cell.styleLang[k]}` : ''}${c3?.opportunity ? ' · 机会格' : c3?.watch ? ` · 观察格（差：${c3.failed.map((f) => CHECK[f]).join('、')}）` : ''}`;
+        return h(`div.sb${cls}`, { style, title, onclick: (e) => { e.stopPropagation(); if (n) openRows({ cell3: `${c}|${sc}|${k}` }, `${c} · ${sc} · ${k}`).catch(fail); } }, cell.styleLang[k] ? h('i') : null, h('b', s(n)), k === config.matrix.unjudged ? '未判' : k);
+      });
+      const opp = m.t10.filter((x) => x.crowd === c && x.scene === sc && x.opportunity).length;
+      nodes.push(h('div.gcell', { tabindex: '0', onclick: () => openRows({ cell2: `${c}|${sc}` }, `${c} · ${sc}`).catch(fail), onkeydown: (e) => { if (e.key === 'Enter') openRows({ cell2: `${c}|${sc}` }, `${c} · ${sc}`).catch(fail); } },
+        h('div.top', h('span', h('b', s(cell.n)), ' 款'), h('span', `带语言 ${cell.lang}`)),
+        h('div.body', h('div.blocks', blocks)),
+        h('div.foot', h('span', opp ? h('span.tag.orange', `机会格 ${opp}`) : `价格中位 ${TK.money(cell.priceMedian)}`), h('span', `成交 ${TK.compact(cell.gmv)}`))));
+    }
+  }
+  g.replaceChildren(...nodes);
+  document.getElementById('btnAll').textContent = showAll ? '只显示有货的场景' : '显示全部 11 个场景';
+  document.getElementById('legend').replaceChildren(
+    ...config.grid.styles.map((x) => h('span', h('i', { style: `background:rgb(${STYLE_COLORS[x.code]} / .6)` }), `${x.code} ${x.name}`)),
+    h('span', h('i', { style: 'background:var(--fill)' }), '未判 = 没看过图'), h('span', h('i.opp'), '机会格'), h('span', h('i.lang'), '有带语言的款'));
+}
+
+function verdict(c) {
+  if (c.style === config.matrix.unjudged) return h('span.small.muted', '风格未判，不判机会格');
+  if (c.opportunity) return h('span.tag.orange', '机会格');
+  const failed = (c.failed || []).map((f) => CHECK[f] || f);
+  return c.watch ? h('span', h('span.tag', '观察格'), h('span.small.muted', ` 差：${failed.join('、')}`)) : h('span.small.muted', `没过：${failed.join('、')}`);
+}
+
+function renderT10(m) {
+  const mode = document.getElementById('t10filter').value;
+  const rank = (c) => (c.opportunity ? 0 : c.watch ? 1 : 2);
+  const list = m.t10.filter((c) => mode === 'all' || c.opportunity || c.watch || c.n >= m.params.minCount).sort((a, b) => rank(a) - rank(b) || b.n - a.n);
+  document.getElementById('t10scan').textContent = ` 阈值扫描：${m.gates.G2[0].detail}。`;
+  document.querySelector('#t10 tbody').replaceChildren(...(list.length ? list.map((c) => h('tr.click', { onclick: () => openRows({ cell3: c.cell }, c.cell.replaceAll('|', ' · ')).catch(fail) },
+    h('td.nowrap', c.cell.replaceAll('|', ' · ')), h('td.num', s(c.n)), h('td.num', TK.money(c.avgGmv)), h('td.num', pct(c.topShare)), h('td.num', s(c.lang)),
+    h('td.num', c.lift == null || !c.lang ? '–' : `${c.lift}×`), h('td.num', c.liftNoTop == null || !c.lang ? '–' : `${c.liftNoTop}×`), h('td.num', s(c.styleRef)), h('td.num', s(c.candidates)), h('td', verdict(c))))
+    : [h('tr', h('td.empty', { colSpan: 10 }, '没有满足条件的格'))]));
+}
+
+function renderT9(m) {
+  const brands = m.t9.brands;
+  const t9 = document.getElementById('t9');
+  const side = document.getElementById('side');
+  if (!brands.length) { t9.replaceChildren(h('tbody', h('tr', h('td.empty', '还没有品牌有设计语言，注入不了：到步骤 1 给品牌打标、算语言。')))); side.replaceChildren(); return; }
+  const lang = brands.filter((b) => b.layer === 'lang');
+  const style = brands.filter((b) => b.layer === 'style');
+  const t10 = new Map(m.t10.map((c) => [c.cell, c]));
+  const cells = Object.keys(m.t9.cells).map((k) => ({ cell: k, n: t10.get(k)?.n || 0, hits: Object.values(m.t9.cells[k]).reduce((a, e) => a + e.n, 0), opp: t10.get(k)?.opportunity })).sort((a, b) => Number(b.opp) - Number(a.opp) || b.hits - a.hits).slice(0, 24);
+  const max = Math.max(1, ...cells.flatMap((c) => Object.values(m.t9.cells[c.cell]).map((e) => e.n)));
+  const headRow = (first) => h('tr', h('th.rl', first), lang.map((b) => h('th', { title: `${b.name} $${b.medianPrice ?? '?'}` }, b.name.slice(0, 6))), style.length ? h('th.sep') : null, style.map((b) => h('th', { title: `${b.name} $${b.medianPrice ?? '?'}（款式参考）` }, b.name.slice(0, 6))));
+  const val = (n) => (n ? h('td.v', { style: `--heat:${(n / max).toFixed(3)}` }, s(n)) : h('td.muted', '·'));
+  t9.replaceChildren(h('thead', headRow(`格子（有货 ${m.t10.length} 格，列出品牌命中最多的 ${cells.length} 格）`)),
+    h('tbody', cells.map((c) => h('tr', h('td.rl', `${c.cell.replaceAll('|', ' · ')}（${c.n} 款）`, c.opp ? h('span.tag.orange', { style: { marginLeft: '6px' } }, '机会格') : null),
+      lang.map((b) => val(m.t9.cells[c.cell][b.id]?.n || 0)), style.length ? h('td.sep') : null, style.map((b) => val(m.t9.cells[c.cell][b.id]?.n || 0))))));
+  const codes = config.grid.styles.map((x) => x.code);
+  const bs = m.t9.brandSide || {};
+  const colTot = Object.fromEntries(codes.map((k) => [k, brands.reduce((a, b) => a + (bs[b.id]?.[k] || 0), 0)]));
+  const smax = Math.max(1, ...brands.flatMap((b) => codes.map((k) => bs[b.id]?.[k] || 0)));
+  side.replaceChildren(h('thead', h('tr', h('th.rl', '品牌侧（品牌自己的款按风格尺子落格）'), codes.map((k) => h('th', { title: config.grid.styles.find((x) => x.code === k).name }, k)), h('th', '看过图'))),
+    h('tbody', brands.map((b) => h('tr', h('td.rl', `${b.name}${b.layer === 'style' ? '（款式参考）' : ''}`), codes.map((k) => { const n = bs[b.id]?.[k] || 0; return n ? h('td.v', { style: `--heat:${(n / smax).toFixed(3)}` }, s(n)) : h('td.muted', '·'); }), h('td', `${s(bs[b.id]?.judged || 0)}/${s(bs[b.id]?.total || 0)}`))),
+      h('tr', h('td.rl', h('b', '合计')), codes.map((k) => h('td', colTot[k] ? h('b', s(colTot[k])) : h('span.tag.red', '无参照'))), h('td'))));
+}
+
+function renderHeat(m) {
+  const view = document.getElementById('view').value;
+  const metric = document.getElementById('metric').value;
+  const cols = config.grid.scenes;
+  const rows = view === 'crowd' ? displayCrowds() : styleCodes();
+  const list = view === 'crowd' ? m.proj : m.styleScene;
+  const cells = new Map(list.map((c) => [c.cell, c]));
+  const val = (c) => (metric === 'gmv' ? c.gmv : metric === 'lang' ? c.lang : c.n);
+  const max = Math.max(1, ...list.map(val));
+  document.getElementById('projTitle').textContent = view === 'crowd' ? '投影：人群 × 场景（33 格）' : '投影：风格 × 场景（88 格 + 未判）';
+  document.getElementById('heat').replaceChildren(
+    h('thead', h('tr', h('th', ''), cols.map((c) => h('th', c.replace('·', ' · '))))),
+    h('tbody', rows.map((r) => h('tr', h('th', view === 'crowd' ? r : `${r} ${config.grid.styles.find((x) => x.code === r)?.name || '没看过图'}`), cols.map((c) => {
+      const cell = cells.get(`${r}|${c}`);
+      if (!cell) return h('td.na', c === '居家·户外' ? '不存在' : '·');
+      const v = val(cell);
+      const key = view === 'crowd' ? { cell2: cell.cell } : null;
+      return h('td', { style: `--heat:${(v / max).toFixed(3)}`, tabindex: '0', onclick: () => (key ? openRows(key, cell.cell.replace('|', ' · ')) : openRows({ style: r, scene: c }, `${r} · ${c}`)).catch(fail) },
+        h('div.n', metric === 'gmv' ? TK.compact(v) : s(v)), h('div.small.muted', `语言 ${cell.lang}`));
+    })))));
+}
+
+async function openRows(q, label) {
   const box = document.getElementById('cellBox');
-  const r = await api(`/api/projects/${TK.projectId()}/products?cell=${encodeURIComponent(cell)}&limit=60`);
+  const params = new URLSearchParams({ limit: '120' });
+  if (q.cell3) params.set('cell3', q.cell3);
+  if (q.cell2) params.set('cell2', q.cell2);
+  if (q.style) params.set('style', q.style);
+  const r = await api(`/api/projects/${TK.projectId()}/matrix/rows?${params}`);
+  const rows = q.scene ? r.rows.filter((x) => x.scene === q.scene) : r.rows;
   box.classList.remove('hidden');
-  box.replaceChildren(h('header', h('div', h('h2', cell.replace('|', ' × ')), h('p', `${r.total} 款，按排名`)), h('div.actions', h('button.btn.small.ghost', { onclick: () => box.classList.add('hidden') }, '收起'))),
-    r.products.length
-      ? h('div.cards', r.products.map((p) => h('div.card', TK.coverImg(p, 'x'), h('div.body', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, p.title.slice(0, 60)), h('span', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · GMV ${TK.money(p.gmv_30d)}`),
-        p.grid ? h('div.chips', h('span.tag', p.grid.style), (p.grid.timeTags || []).map((t) => h('span.tag.blue', t)), (p.grid.outOfScope || []).map((t) => h('span.tag.red', t))) : null))))
-      : h('div.empty', '这个格子里没有款。'));
+  box.replaceChildren(h('header', h('div', h('h2', label), h('p', `${q.scene ? rows.length : r.total} 款 · 候选在前，按候选顺序和成交排`)), h('div.actions', h('button.btn.small.ghost', { onclick: () => box.classList.add('hidden') }, '收起'))),
+    rows.length ? h('div.cards', rows.map((x) => {
+      const p = x.product || {};
+      const st = STATUS[x.status] || [x.status, ''];
+      return h('div.card', TK.coverImg(p, 'x'), h('div.body',
+        h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || x.id).slice(0, 60)),
+        h('span', `${TK.money(x.price)} · 30 天成交 ${TK.money(x.gmv)}${x.gmvBasis === '7d' ? '（7 天折算）' : ''}`),
+        h('div.chips', h(`span.tag${st[1] ? `.${st[1]}` : ''}`, { title: x.reason || '' }, st[0]), h('span.tag', x.style === config.matrix.unjudged ? `未判（猜 ${x.styleGuess}）` : x.style),
+          x.lang?.best ? h('span.tag.green', { title: (x.lang.best.elements || []).join('、') }, `${x.lang.best.name} ${x.lang.best.tier.slice(0, 1)}`) : null,
+          x.styleRef?.best ? h('span.tag.blue', `像 ${x.styleRef.best.name}`) : null,
+          (x.signals || []).map((k) => h('span.tag.violet', config.matrix.signals[k]?.name || k)), x.low ? h('span.tag.orange', { title: JSON.stringify(x.confBy) }, '低置信') : null),
+        x.reason ? h('span.small.muted', x.reason) : null));
+    })) : h('div.empty', '这里没有款。'));
   box.scrollIntoView({ behavior: 'smooth' });
 }
 
-document.getElementById('view').onchange = render;
-document.getElementById('metric').onchange = render;
-document.getElementById('btnAssign').onclick = act(document.getElementById('btnAssign'), () => TK.runJob('grid.assign'));
+document.getElementById('view').onchange = () => data?.matrix && renderHeat(data.matrix);
+document.getElementById('metric').onchange = () => data?.matrix && renderHeat(data.matrix);
+document.getElementById('t10filter').onchange = () => data?.matrix && renderT10(data.matrix);
+document.getElementById('btnAll').onclick = () => { showAll = !showAll; if (data?.matrix) renderGround(data.matrix); };
+document.getElementById('btnBuild').onclick = act(document.getElementById('btnBuild'), () => TK.runJob('matrix.build'));
 window.addEventListener('tk:project', () => load().catch(fail));
-TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && e.status === 'done' && ['grid.assign', 'funnel.run'].includes(e.type), () => load().catch(fail));
+TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && e.status === 'done' && ['matrix.build', 'grid.assign'].includes(e.type), () => load().catch(fail));
 TK.projectPicker(document.getElementById('picker')).catch(fail);
 </script>
 </body>

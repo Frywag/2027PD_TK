@@ -37,6 +37,17 @@ export const ROUNDS = [
   { key: 'supply', no: 8, name: '供应链审查', mode: 'manual', checks: ['成本', '工艺难度', '特殊面料', '上身效果'] },
 ];
 export const DESTINATIONS = ['出局', '观察池', '稳妥款', '可做款', '待供应链审查', '保留', '淘汰'];
+// 矩阵式（v5）：前两轮换成“矩阵候选”（N10 出的候选）和“品牌语言”（N06 注入结果，只记录不淘汰）；
+// 第 3 轮只留当季判定（价格带、紧身词、范围外已经在 N08 硬门槛切过）；第 4–8 轮 = N12 平替 / N13 需求 / N14 能拍 / N15 分档 / 供应链，不变。
+// 结果存在 funnel 表 brand_id = 'matrix' 下。
+export const MATRIX_BRAND = 'matrix';
+export const MATRIX_ROUNDS = [
+  { key: 'candidate', no: 1, name: '矩阵候选', mode: 'auto' },
+  { key: 'language', no: 2, name: '品牌语言（只记录）', mode: 'auto' },
+  { key: 'veto', no: 3, name: '当季判定', mode: 'auto' },
+  ...ROUNDS.slice(3),
+];
+const SIGNAL_NAMES = { strong: '强信号', trend: '趋势', styleRef: '款式参考', gap: '人群缺口' };
 
 const HOLIDAY = /christmas|xmas|thanksgiving|holiday party|new year|\bnye\b|halloween|valentine/i;
 const strongest = (grades) => (grades.includes('弱') ? '弱' : grades.every((g) => g === '强') ? '强' : '中');
@@ -104,15 +115,28 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
   const price = Number(product.price) || 0;
   const rounds = [];
   const push = (round, auto) => { const r = applyManual(round, { key: round.key, no: round.no, name: round.name, ...auto }, manual); rounds.push(r); return r; };
-  const [R1, R2, R3, R4, R5, R6, R7, R8] = ROUNDS;
+  const mx = input.matrix || null;
+  const [R1, R2, R3, R4, R5, R6, R7, R8] = mx ? MATRIX_ROUNDS : ROUNDS;
+  let r;
 
+  if (mx) {
+    // 1 矩阵候选（N10）：信号、梯队、是不是补收的；人工放行的非候选也从这里往下走
+    const released = mx.status !== 'candidate';
+    r = push(R1, { result: 'pass', reason: released ? `人工放行（矩阵里：${mx.reason || mx.status}）` : `${(mx.signals || []).map((s) => SIGNAL_NAMES[s] || s).join(' + ')}${mx.tier ? ` · 第 ${mx.tier} 梯队` : ''}${mx.inOpportunity ? ' · 在机会格' : ''}${mx.recalled ? ' · 同店配额截掉后补收' : ''}` });
+    // 人工把候选剔掉（第 1 轮改成出局/观察池）
+    if (r.result !== 'pass') return finish(rounds, r.result === 'pool' ? '观察池' : '出局', r.reason || '人工剔除');
+    // 2 品牌语言（N06）：只记录，不淘汰——没有语言的趋势款照样往下走
+    const best = mx.lang?.best;
+    const ref = mx.styleRef?.best;
+    r = push(R2, { result: 'pass', grade: best ? (best.strength >= 2 ? '强' : '中') : '', reason: best ? `${best.name} ${best.tier}（${best.score}，判别元素 ${best.elements?.length ?? 0} 个）` : ref ? `没有中高价品牌语言；款式像 ${ref.name}（只作款式参考）` : mx.unknown ? '核心轴不到 3 个，没法比对（LANG_UNKNOWN）' : '没有品牌语言' });
+  } else {
   // 1 打标可行性
   // 核心轴由品类标签库决定（库里 funnel.core，没写就用库的核心轴）；连衣裙是 裙长/裙型/面料/图案/袖长，至少打出 3 个
   const coreKnown = coreAxes.filter((a) => flat[a]).length;
   const coreNeed = Math.min(3, coreAxes.length);
   // 已经看图打过标的（视觉模型或导入的看图结果）不要求库里还有主图链接
   const seenImage = tags.vision || Object.values(tags.axes || {}).some((a) => ['vision', 'both', 'imported', 'manual'].includes(a?.source));
-  let r = push(R1, !product.cover_url && !(product.images || []).length && !seenImage
+  r = push(R1, !product.cover_url && !(product.images || []).length && !seenImage
     ? { result: 'fail', reason: '没有主图' }
     : coreKnown < coreNeed ? { result: 'fail', reason: `打标不全（核心轴只打出 ${coreKnown} 个），先补打标` } : { result: 'pass', reason: `核心轴 ${coreKnown}/${coreAxes.length}` });
   if (r.result !== 'pass') return finish(rounds, '出局', r.reason);
@@ -125,14 +149,17 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
       : { result: 'fail', reason: match.negative ? '硬反信号（非连衣裙/运动/针织开衫等）' : `未命中${brand.name || '品牌'}设计语言（${match.score ?? '未打分'}）` });
   if (r.result === 'pool') return finish(rounds, '观察池', r.reason);
   if (r.result !== 'pass') return finish(rounds, '出局', r.reason);
+  }
 
-  // 3 否决
+  // 3 否决（矩阵式：只剩当季判定；价格带、紧身词、范围外在 N08 硬门槛已经切过）
   const vetoes = [];
-  if (p.priceMin && price && price < p.priceMin) vetoes.push(`价格 $${price} 低于 $${p.priceMin}`);
-  if (p.priceMax && price && price > p.priceMax) vetoes.push(`价格 $${price} 高于 $${p.priceMax}`);
-  const banned = (p.vetoWords || []).filter((w) => title.toLowerCase().includes(w));
-  if (banned.length) vetoes.push(`标题含 ${banned.join('/')}（紧身/修身/戏服类）`);
-  for (const reason of grid.outOfScope || []) vetoes.push(reason);
+  if (!mx) {
+    if (p.priceMin && price && price < p.priceMin) vetoes.push(`价格 $${price} 低于 $${p.priceMin}`);
+    if (p.priceMax && price && price > p.priceMax) vetoes.push(`价格 $${price} 高于 $${p.priceMax}`);
+    const banned = (p.vetoWords || []).filter((w) => title.toLowerCase().includes(w));
+    if (banned.length) vetoes.push(`标题含 ${banned.join('/')}（紧身/修身/戏服类）`);
+    for (const reason of grid.outOfScope || []) vetoes.push(reason);
+  }
   if (p.vetoHolidays && HOLIDAY.test(title)) vetoes.push('节日款（圣诞/感恩节/跨年/万圣/情人节）');
   const timeTags = grid.timeTags || [];
   if (p.targetSeason === '春夏' && timeTags.includes('秋冬') && !timeTags.includes('春夏')) vetoes.push('只写了秋冬');
@@ -165,19 +192,22 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
 
   // 5 需求证据
   const creators = Number(product.creators) || 0;
-  const sales30 = Number(product.sales_30d) || 0;
+  // Echotik 官方导出只有近 7 天销量：没有 30 天的按 7 天 × 30/7 折算
+  const est30 = product.sales_30d == null && product.sales_7d != null;
+  const sales30 = est30 ? Math.round((Number(product.sales_7d) * 30) / 7) : Number(product.sales_30d) || 0;
+  const s30 = `近 30 天 ${sales30} 件${est30 ? '（近 7 天折算）' : ''}`;
   const gmv30 = Number(product.gmv_30d) || 0;
   const gmvTotal = Number(product.gmv_total) || 0;
   const seasonCheck = spring
     ? { grade: spring.total >= p.springMin && spring.rising ? '强' : spring.total > p.springWeak ? '中' : '弱', detail: `${spring.year} 年 2–5 月 ${spring.total} 件（${Object.values(spring.byMonth).join('/')}）${spring.rising ? (spring.missing?.includes(p.springMonths[0]) ? `，${spring.firstMonth} 月之后走高` : '，3–5 月高于 2 月') : ''}${spring.missing?.length ? `；缺 ${spring.missing.join('、')} 月数据（按 0 计）` : ''}` }
-    : { grade: sales30 >= p.springMin ? '强' : sales30 > p.springWeak ? '中' : '弱', detail: `缺月销数据，按近 30 天 ${sales30} 件判断` };
+    : { grade: sales30 >= p.springMin ? '强' : sales30 > p.springWeak ? '中' : '弱', detail: `缺月销数据，按${s30}判断` };
   const newProduct = listedDays != null && listedDays <= p.newProductDays && gmv30 >= p.newProductGmv && gmvTotal && gmv30 / gmvTotal >= 0.5;
   const demandChecks = {
     季节: seasonCheck,
     成交结构: { grade: creators >= p.creatorsStrong ? '强' : creators >= p.creatorsMin ? '中' : '弱', detail: `带货达人 ${creators}` },
     持续性: listedDays == null
       ? { grade: sales30 > 0 ? '中' : '弱', detail: '缺上架时间' }
-      : { grade: listedDays >= p.listedDaysMin && sales30 > 0 ? '强' : newProduct ? '中' : '弱', detail: `上架 ${listedDays} 天，近 30 天 ${sales30} 件${newProduct ? '（新品起量通道）' : ''}` },
+      : { grade: listedDays >= p.listedDaysMin && sales30 > 0 ? '强' : newProduct ? '中' : '弱', detail: `上架 ${listedDays} 天，${s30}${newProduct ? '（新品起量通道）' : ''}` },
   };
   const demandGrade = strongest(R5.checks.map((c) => demandChecks[c].grade));
   r = push(R5, { result: demandGrade === '弱' ? 'pool' : 'pass', grade: demandGrade, checks: demandChecks, reason: demandGrade === '弱' ? `需求证据弱：${R5.checks.filter((c) => demandChecks[c].grade === '弱').map((c) => `${c}（${demandChecks[c].detail}）`).join('；')}` : '需求证据成立' });
@@ -222,8 +252,8 @@ function finish(rounds, destination, reason, grade = '') {
 }
 
 /** 漏斗每一轮进、出、剩多少（给页面画漏斗条）。 */
-export function funnelSummary(results = []) {
-  const rows = ROUNDS.map((round) => ({ no: round.no, key: round.key, name: round.name, entered: 0, passed: 0, failed: 0, pooled: 0, pending: 0 }));
+export function funnelSummary(results = [], rounds = ROUNDS) {
+  const rows = rounds.map((round) => ({ no: round.no, key: round.key, name: round.name, entered: 0, passed: 0, failed: 0, pooled: 0, pending: 0 }));
   for (const res of results) {
     for (const r of res.rounds || []) {
       const row = rows.find((x) => x.key === r.key);

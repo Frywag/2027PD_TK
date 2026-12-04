@@ -7,7 +7,7 @@
     { href: '/brands.html', label: '1 品牌语言' },
     { href: '/products.html', label: '2 榜单' },
     { href: '/grid.html', label: '3 格子' },
-    { href: '/funnel.html', label: '4 漏斗' },
+    { href: '/funnel.html', label: '4 候选' },
     { href: '/selections.html', label: '5·6·8 打样名单' },
     { href: '/studio.html', label: '7 溶图' },
     { href: '/taxonomies.html', label: '标签库' },

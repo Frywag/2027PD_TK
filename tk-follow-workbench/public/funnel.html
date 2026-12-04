@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>8 轮漏斗 · 后手跟款工作台</title>
+<title>候选与验证前筛选 · 后手跟款工作台</title>
 <link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
 <script src="/common.js"></script><script src="/shell.js" defer></script>
 <style>
@@ -31,12 +31,12 @@
 <body>
 <main>
   <header class="page-head">
-    <div class="grow"><p class="eyebrow">步骤 4</p><h1>品牌语言比对 + 8 轮漏斗</h1>
-  <p class="lead">① 用品牌语言和 top1000 逐款比对（总分 = 0.22 图案 + 0.20 面料 + 0.18 袖子 + 0.14 裙型 + 0.12 色彩 + 0.10 长度 + 0.04 领口；A ≥0.72 且有签名，B 0.62–0.72，C 0.50–0.62）→ ② 放进人群×场景格子 → ③ 按漏斗筛 → ④ 每个目标品牌重复一遍。每轮只给 强/中/弱，出局后不再往下看；需要人看的轮次可以逐项改。</p></div>
+    <div class="grow"><p class="eyebrow">步骤 4</p><h1>候选与验证前筛选</h1>
+  <p class="lead">「矩阵候选」是新算法（v5）：在步骤 3 的矩阵上按四个信号出候选——强信号（成交 ≥$1,500 且带中高价品牌语言）、趋势（90 天内上架、正在起量）、款式参考（像较低价品牌）、人群缺口（大码/孕期 × 日常）——一款可以同时命中几个，不排他；候选再过当季 / 平替 / 需求 / 能拍 / 分档 / 供应链。品牌名页签是旧算法（每个品牌串行 8 轮漏斗），留作对照。需要人看的轮次可以逐项改；被硬门槛切掉的款可以在第 1 轮人工放行。</p></div>
     <div class="actions"><div id="picker"></div></div>
   </header>
   <section class="block">
-    <header><div><h2>品牌</h2><p id="brandHint"></p></div><div class="row"><button class="btn primary" id="btnRun">重新比对 + 跑漏斗（全部品牌）</button></div></header>
+    <header><div><h2 id="tabTitle">候选</h2><p id="brandHint"></p></div><div class="row"><button class="btn primary" id="btnRun">重建矩阵</button></div></header>
     <div class="tabs" id="brandTabs"></div>
     <div class="grid2">
       <div id="bars"></div>
@@ -54,7 +54,8 @@
 <script>
 const { h, api, act, toast, fail } = TK;
 let project;
-let brandId = '';
+let brandId = 'matrix';
+const isMatrix = () => brandId === 'matrix';
 let config;
 let rows = [];
 
@@ -64,11 +65,16 @@ async function load() {
   config = config || await api('/api/config');
   const p = await api(`/api/projects/${pid}`);
   project = p.project;
-  if (!brandId || !project.brandIds.includes(brandId)) brandId = project.brandIds[0] || '';
-  document.getElementById('brandTabs').replaceChildren(...p.brands.map((b) => h('button', { class: b.id === brandId ? 'on' : '', onclick: () => { brandId = b.id; load(); } }, `${b.name}${b.languageSummary ? '' : '（无画像）'}`)));
+  if (!isMatrix() && !project.brandIds.includes(brandId)) brandId = 'matrix';
+  document.getElementById('brandTabs').replaceChildren(h('button', { class: isMatrix() ? 'on' : '', onclick: () => { brandId = 'matrix'; load(); } }, '矩阵候选（新算法）'),
+    ...p.brands.map((b) => h('button', { class: b.id === brandId ? 'on' : '', onclick: () => { brandId = b.id; load(); } }, `旧漏斗 · ${b.name}${b.languageSummary ? '' : '（无画像）'}`)));
   const brand = p.brands.find((b) => b.id === brandId);
-  document.getElementById('brandHint').textContent = brand ? `${brand.name} · 中位价 $${brand.medianPrice} · ${brand.languageSummary?.text || '还没有设计语言，先到步骤 1'}` : '项目还没有目标品牌';
-  if (!brandId) return;
+  const sm = project.stepState?.matrix?.summary;
+  document.getElementById('tabTitle').textContent = isMatrix() ? '矩阵候选' : `旧漏斗 · ${brand?.name || ''}`;
+  document.getElementById('btnRun').textContent = isMatrix() ? '重建矩阵' : '重新比对 + 跑漏斗（全部品牌，旧算法）';
+  document.getElementById('brandHint').textContent = isMatrix()
+    ? (sm ? `矩阵版本 ${project.stepState.matrix.version} · 候选 ${sm.candidates} 款（强信号 ${sm.signals.strong} / 趋势 ${sm.signals.trend} / 款式参考 ${sm.signals.styleRef} / 人群缺口 ${sm.signals.gap}，同店配额截掉后补收 ${sm.recalled}）· 硬门槛切掉 ${sm.gateCut} · 机会格 ${sm.opportunities}` : '还没建矩阵：到步骤 3 点「重建矩阵」，或等导入打标后自动建')
+    : brand ? `${brand.name} · 中位价 $${brand.medianPrice} · ${brand.languageSummary?.text || '还没有设计语言，先到步骤 1'}` : '项目还没有目标品牌';
   const dest = document.getElementById('destFilter').value;
   const data = await api(`/api/projects/${pid}/funnel?brandId=${brandId}&destination=${encodeURIComponent(dest)}&limit=600`);
   rows = data.rows;
@@ -77,7 +83,8 @@ async function load() {
     h('div.row.small', h('b', `${r.no} ${r.name}`), h('span.muted', `进 ${r.entered} · 过 ${r.passed}${r.failed ? ` · 出局 ${r.failed}` : ''}${r.pooled ? ` · 观察池 ${r.pooled}` : ''}${r.pending ? ` · 待人工 ${r.pending}` : ''}`)),
     h('div.progress', h('i', { style: { width: `${Math.round((r.entered / total) * 100)}%` } })))));
   document.getElementById('dest').replaceChildren(...Object.entries(data.summary.destinations).map(([k, v]) => h(`span.tag.${TK.destTone(k)}`, { style: { cursor: 'pointer' }, onclick: () => { document.getElementById('destFilter').value = k; load(); } }, `${k} ${v}`)));
-  document.getElementById('tableHint').textContent = `${data.total} 款${dest ? `（${dest}）` : ''}，按去向和分数排序`;
+  document.getElementById('tableHint').textContent = `${data.total} 款${dest ? `（${dest}）` : ''}，按去向和${isMatrix() ? '候选顺序（机会格 → 语言强度 → 信号数 → 成交）' : '分数'}排序`;
+  document.querySelector('#table thead').replaceChildren(h('tr', h('th'), h('th', '商品'), h('th.num', isMatrix() ? '顺序' : '分'), h('th', isMatrix() ? '信号 / 品牌语言' : '档'), h('th', '轮次'), h('th', '去向'), h('th', '原因'), h('th')));
   renderDetailGap();
   const tbody = document.querySelector('#table tbody');
   tbody.replaceChildren(...rows.map((r) => rowEl(r)));
@@ -87,15 +94,17 @@ function rowEl(r) {
   const p = r.product || {};
   const tr = h('tr',
     h('td', TK.coverImg(p)),
-    h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || r.productId).slice(0, 80)), h('div.small.muted', `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · ${p.grid ? `${p.grid.crowd}·${p.grid.scene}` : ''}`), lacksDetail(r) ? h('span.tag', { title: '走到了需求证据，但还没采详情页（区间销量、每日销量、评论首页）' }, '缺详情页数据') : null),
-    h('td.num', r.match?.score ?? ''),
-    h('td', r.match ? h(`span.tag.${TK.tierTone(r.match.tier)}`, r.match.tier) : ''),
+    h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || r.productId).slice(0, 80)), h('div.small.muted', isMatrix() && r.matrix ? `${TK.money(p.price)} · 30 天成交 ${TK.money(r.matrix.gmv)}${r.matrix.gmvBasis === '7d' ? '（7 天折算）' : ''} · ${(r.matrix.cell3 || '').replaceAll('|', '·')}` : `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · ${p.grid ? `${p.grid.crowd}·${p.grid.scene}` : ''}`), lacksDetail(r) ? h('span.tag', { title: '走到了需求证据，但还没采详情页（区间销量、每日销量、评论首页）' }, '缺详情页数据') : null),
+    isMatrix() ? h('td.num', r.matrix?.order ? `${r.matrix.order}${r.matrix.tier ? ` · ${r.matrix.tier}梯队` : ''}` : '') : h('td.num', r.match?.score ?? ''),
+    isMatrix() ? h('td', h('div.chips', (r.matrix?.signals || []).map((k) => h('span.tag.violet', config.matrix.signals[k]?.name || k)), r.matrix?.inOpportunity ? h('span.tag.orange', '机会格') : null,
+      r.matrix?.lang ? h(`span.tag.${TK.tierTone(r.matrix.lang.tier)}`, { title: (r.matrix.lang.elements || []).join('、') }, `${r.matrix.lang.name} ${r.matrix.lang.tier.slice(0, 1)}`) : r.matrix?.styleRef ? h('span.tag.blue', `像 ${r.matrix.styleRef.name}`) : null))
+      : h('td', r.match ? h(`span.tag.${TK.tierTone(r.match.tier)}`, r.match.tier) : ''),
     h('td', r.rounds.map((x) => h(`span.round-chip.${x.result}`, { title: `${x.name}：${x.reason || ''}` }, x.no))),
     h('td', h(`span.tag.${TK.destTone(r.destination)}`, r.destination)),
     h('td.small', r.reason),
     h('td', h('div.row', h('button.btn.small', { onclick: () => toggle(tr, r) }, '详情'),
       r.selectionId ? h('a.btn.small', { href: `/selections.html?project=${project.id}&selection=${r.selectionId}` }, '已入名单')
-        : ['稳妥款', '可做款', '待供应链审查', '保留'].includes(r.destination) ? h('button.btn.small.primary', { onclick: act(null, async () => { await api(`/api/projects/${project.id}/selections`, { method: 'POST', body: { productId: r.productId, brandId } }); toast('已加入打样名单'); load(); }) }, '加入打样') : null)));
+        : ['稳妥款', '可做款', '待供应链审查', '保留'].includes(r.destination) ? h('button.btn.small.primary', { title: isMatrix() ? `参照品牌：${r.matrix?.refBrand || '没有'}` : '', onclick: act(null, async () => { await api(`/api/projects/${project.id}/selections`, { method: 'POST', body: { productId: r.productId, brandId } }); toast('已加入打样名单'); load(); }) }, '加入打样') : null)));
   return tr;
 }
 
@@ -103,7 +112,7 @@ function toggle(tr, r) {
   if (tr.nextSibling?.classList?.contains('detail')) { tr.nextSibling.remove(); return; }
   const grades = ['强', '中', '弱'];
   const roundsBox = r.rounds.map((x) => {
-    const def = config.funnel.rounds.find((d) => d.key === x.key) || {};
+    const def = [...config.funnel.rounds, ...config.funnel.matrixRounds].find((d) => d.key === x.key) || {};
     const checks = Object.entries(x.checks || {}).filter(([k]) => k !== 'vetoes');
     const editable = ['dupe', 'shootable', 'demand'].includes(x.key);
     return h('div',
@@ -112,6 +121,8 @@ function toggle(tr, r) {
         `${name}：`, editable ? h('select', { style: { width: 'auto', padding: '0 2px', border: 0, background: 'transparent' }, onchange: act(null, async (e) => { await saveManual(r, x.key, { checks: { [name]: { grade: e.target.value, detail: `人工：${c.detail || ''}` } } }); }) }, grades.map((g) => h('option', { selected: (c.grade || c) === g }, g))) : (c.grade || c),
         c.detail ? h('span.muted', ` ${c.detail}`) : null))) : null,
       def.key === 'veto' && x.result === 'fail' ? h('button.btn.small', { onclick: act(null, () => saveManual(r, 'veto', { result: 'pass', note: '人工放行' })) }, '人工放行') : null,
+      x.key === 'candidate' && x.result !== 'pass' ? h('button.btn.small', { title: '矩阵没把它选成候选（硬门槛、配额或没信号）；人看过觉得值得做，可以放行，它会接着走当季 / 平替 / 需求 / 能拍', onclick: act(null, async () => { const note = prompt('放行理由（会留痕）', '人工看过，值得做'); if (note == null) return; await saveManual(r, 'candidate', { result: 'pass', note }); }) }, '人工放行') : null,
+      x.key === 'candidate' && x.result === 'pass' && !x.manual ? h('button.btn.small.ghost', { onclick: act(null, async () => { const note = prompt('剔除理由（会留痕）', ''); if (note == null) return; await saveManual(r, 'candidate', { result: 'fail', note: note || '人工剔除' }); }) }, '人工剔除') : null,
       x.manual ? h('button.btn.small.ghost', { onclick: act(null, () => saveManual(r, x.key, { clear: true })) }, '撤销人工') : null);
   });
   const supply = r.manual?.supply?.checks || {};
@@ -127,12 +138,12 @@ const pad2 = (n) => String(n).padStart(2, '0');
 const detailUrl = (id) => `/products.html?project=${project.id}&detail=${id}`;
 async function collectDetail(body) {
   const res = await api(`/api/projects/${project.id}/echotik/detail`, { method: 'POST', body: { chain: true, ...body } });
-  toast(res.job.status === 'blocked' ? '同样的采集任务停在“待人工处理”，到步骤 2 处理' : `已排队采详情：${res.queued} 款${res.alreadyComplete ? `（${res.alreadyComplete} 款已采齐跳过）` : ''}，采完自动重跑漏斗`, { error: res.job.status === 'blocked' });
+  toast(res.job.status === 'blocked' ? '同样的采集任务停在“待人工处理”，到步骤 2 处理' : `已排队采详情：${res.queued} 款${res.alreadyComplete ? `（${res.alreadyComplete} 款已采齐跳过）` : ''}，采完自动重建矩阵`, { error: res.job.status === 'blocked' });
 }
 function renderDetailGap() {
   const missing = rows.filter(lacksDetail);
-  document.getElementById('detailGap').replaceChildren(missing.length ? h('div.notice.blue', h('b', `当前列表里 ${missing.length} 款走到了需求证据，还没采详情页。`), ' 第 5 轮的 2–5 月销量和第 4 轮的差评占比现在用的是导入的数据；采到区间销量、每日销量和低星评论后会重跑漏斗。',
-    h('div.row', { style: { marginTop: '10px' } }, h('button.btn.small.primary', { onclick: act(null, () => collectDetail({ target: 'funnel' })) }, '采漏斗候选的详情'), h('a.btn.small.ghost', { href: `/products.html?project=${project.id}#detail` }, '去步骤 2 选区间和对象'))) : '');
+  document.getElementById('detailGap').replaceChildren(missing.length ? h('div.notice.blue', h('b', `当前列表里 ${missing.length} 款走到了需求证据，还没采详情页。`), ` 第 5 轮的 2–5 月销量和第 4 轮的差评占比现在用的是导入的数据；采到区间销量、每日销量和低星评论后会${isMatrix() ? '重建矩阵' : '重跑漏斗'}。`,
+    h('div.row', { style: { marginTop: '10px' } }, h('button.btn.small.primary', { onclick: act(null, () => collectDetail({ target: 'funnel' })) }, '采这些款的详情'), h('a.btn.small.ghost', { href: `/products.html?project=${project.id}#detail` }, '去步骤 2 选区间和对象'))) : '');
 }
 function springOf(monthly = {}) {
   const keys = Object.keys(monthly || {}).filter((k) => /^\d{4}-\d{2}$/.test(k));
@@ -173,7 +184,7 @@ async function saveManual(r, round, patch) {
   load();
 }
 
-document.getElementById('btnRun').onclick = act(document.getElementById('btnRun'), () => TK.runJob('funnel.run'));
+document.getElementById('btnRun').onclick = act(document.getElementById('btnRun'), () => TK.runJob(isMatrix() ? 'matrix.build' : 'funnel.run'));
 document.getElementById('destFilter').onchange = () => load().catch(fail);
 document.getElementById('btnAddAll').onclick = act(document.getElementById('btnAddAll'), async () => {
   const picks = rows.filter((r) => ['稳妥款', '可做款', '待供应链审查', '保留'].includes(r.destination) && !r.selectionId).map((r) => r.productId);
@@ -183,7 +194,7 @@ document.getElementById('btnAddAll').onclick = act(document.getElementById('btnA
   toast(`已加入 ${picks.length} 款`); load();
 });
 window.addEventListener('tk:project', () => load().catch(fail));
-TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && e.type === 'funnel.run' && e.status === 'done', () => load().catch(fail));
+TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && ['funnel.run', 'matrix.build'].includes(e.type) && e.status === 'done', () => load().catch(fail));
 TK.projectPicker(document.getElementById('picker')).catch(fail);
 </script>
 </body>

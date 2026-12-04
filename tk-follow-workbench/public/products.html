@@ -142,7 +142,7 @@ details.exp[open]>summary{margin:0}
           <span class="btn small">选择文件</span>
           <input type="file" id="fileImport" accept=".xlsx,.csv,.json" class="hidden">
         </label>
-        <label class="inline"><input type="checkbox" id="iChain">导入后自动推进：筛选 → 打标 → 归格 → 漏斗</label>
+        <label class="inline"><input type="checkbox" id="iChain">导入后自动推进：筛选 → 打标 → 建矩阵</label>
         <div id="importResult"></div>
       </div>
     </div>
@@ -172,7 +172,7 @@ details.exp[open]>summary{margin:0}
         </div>
         <div class="grid2">
           <label class="field"><span>采集对象</span><select id="dTarget">
-            <option value="funnel">漏斗候选：走到需求证据的款</option>
+            <option value="funnel">候选：走到需求证据的款</option>
             <option value="top">排名前 N 款</option>
             <option value="selections">打样名单</option>
             <option value="ids">勾选的款</option>
@@ -182,7 +182,7 @@ details.exp[open]>summary{margin:0}
           <label class="field"><span>Ego 空间 ID（可不填）</span><input id="dSpace" inputmode="numeric" placeholder="不填用你的采集窗口"></label>
         </div>
         <p class="small muted" id="targetNote" style="margin:0"></p>
-        <label class="inline"><input type="checkbox" id="dChain" checked>采完重跑漏斗（需求证据和差评占比用新数据）</label>
+        <label class="inline"><input type="checkbox" id="dChain" checked>采完重建矩阵（需求证据和差评占比用新数据）</label>
         <div class="row"><button class="btn primary" id="btnDetail" type="submit">开始采集</button><span class="small muted">遇到登录、验证或页面对不上会停下等人处理。</span></div>
         <div class="jobbox" id="detailJob"></div>
       </form>
@@ -208,7 +208,7 @@ details.exp[open]>summary{margin:0}
         <label class="inline grow">类目 ID<input id="cCategory" placeholder="例如女士连衣裙 842504（来自 /products/filters）"></label>
         <label class="inline grow">关键词<input id="cKeyword" placeholder="可留空"></label>
       </div>
-      <div class="row" style="margin-top:12px"><label class="inline"><input type="checkbox" id="cChain" checked>采完自动 筛选 → 打标 → 归格 → 漏斗</label><span class="grow"></span><button class="btn" id="btnCheck" type="button">检查 Echotik 登录</button><button class="btn" id="btnCollect" type="button">开始翻榜</button></div>
+      <div class="row" style="margin-top:12px"><label class="inline"><input type="checkbox" id="cChain" checked>采完自动 筛选 → 打标 → 建矩阵</label><span class="grow"></span><button class="btn" id="btnCheck" type="button">检查 Echotik 登录</button><button class="btn" id="btnCollect" type="button">开始翻榜</button></div>
       <div id="collectJob" class="jobbox"></div>
     </div>
   </details>
@@ -221,7 +221,7 @@ details.exp[open]>summary{margin:0}
         <label class="inline small">本次最多看图<input type="number" id="tagLimit" value="300"></label>
         <label class="inline small" title="0 = 不限；到点停，下次接着跑（看过的不重看）">最多跑<input type="number" id="tagMinutes" value="0" min="0" style="width:64px">分钟</label>
         <button class="btn small" id="btnTag">打标</button>
-        <button class="btn small" id="btnGrid">归格</button>
+        <button class="btn small" id="btnGrid" title="重新归格并重建矩阵（落格、品牌注入、机会格、候选）">重建矩阵</button>
       </div></header>
     <div class="toolbar">
       <input id="q" type="search" placeholder="搜标题 / 店铺 / ID" style="max-width:260px" aria-label="搜索">
@@ -376,7 +376,7 @@ function updateTargetUi() {
   const t = $('dTarget').value;
   $('topField').classList.toggle('hidden', t !== 'top');
   const notes = {
-    funnel: '任一目标品牌在漏斗里走到第 5 轮「需求证据」的款，按榜单顺序。没跑过漏斗时先选“排名前 N 款”。',
+    funnel: '矩阵候选（或旧漏斗任一目标品牌）走到第 5 轮「需求证据」的款，按榜单顺序。还没建矩阵时先选“排名前 N 款”。',
     top: '按导出表顺序（没有导出顺序时按筛选排名）取前 N 款。',
     selections: '打样名单里的款。',
     ids: checked.size ? `已勾选 ${checked.size} 款（在下面商品表里勾）。` : '在下面商品表里勾选要采的款。单款试采就勾 1 款。',
@@ -396,7 +396,7 @@ async function startDetail({ target = $('dTarget').value, ids = [...checked] } =
   if (space) body.spaceId = space;
   const r = await api(`/api/projects/${pid()}/echotik/detail`, { method: 'POST', body });
   if (r.job.status === 'blocked') toast('同样的采集任务已经停在“待人工处理”，处理完点“继续”', { error: true });
-  else toast(`已排队：${r.queued} 款${r.alreadyComplete ? `，另有 ${r.alreadyComplete} 款已采齐跳过` : ''}${body.chain ? '，采完重跑漏斗' : ''}`);
+  else toast(`已排队：${r.queued} 款${r.alreadyComplete ? `，另有 ${r.alreadyComplete} 款已采齐跳过` : ''}${body.chain ? '，采完重建矩阵' : ''}`);
   // 实时推送可能已经先把这个任务的新状态（例如“待人工处理”）画出来了，不要用排队时的旧状态盖掉
   if (shownJobId !== r.job.id) renderDetailJob(r.job);
   return r;
@@ -678,7 +678,7 @@ async function editTags(p) {
     const fd = new FormData(form);
     const axes = Object.fromEntries(Object.keys(axesDef).map((k) => [k, fd.get(k) || '']));
     await api(`/api/products/${p.id}/tags`, { method: 'PUT', body: { axes, projectId: pid(), sellingPoint3s: fd.get('sp3') === 'on' ? true : undefined } });
-    m.close(); toast('已保存，重新跑归格/漏斗后生效'); load().catch(fail);
+    m.close(); toast('已保存，重建矩阵后生效'); load().catch(fail);
   });
 }
 
@@ -739,7 +739,7 @@ $('btnCheck').onclick = act($('btnCheck'), async () => {
 $('btnFilter').onclick = act($('btnFilter'), () => TK.runJob('products.filter'));
 $('btnCovers').onclick = act($('btnCovers'), () => TK.runJob('products.covers'));
 $('btnTag').onclick = act($('btnTag'), () => TK.runJob('products.tag', { params: { limit: Number($('tagLimit').value) || 0, minutes: Number($('tagMinutes').value) || 0 } }));
-$('btnGrid').onclick = act($('btnGrid'), () => TK.runJob('grid.assign'));
+$('btnGrid').onclick = act($('btnGrid'), () => TK.runJob('matrix.build'));
 $('q').oninput = TK.debounce(() => { offset = 0; load().catch(fail); }, 300);
 $('included').onchange = () => { offset = 0; load().catch(fail); };
 $('checkAll').onchange = (e) => { for (const p of lastData?.products || []) { if (e.target.checked) checked.add(p.id); else checked.delete(p.id); } load().catch(fail); };

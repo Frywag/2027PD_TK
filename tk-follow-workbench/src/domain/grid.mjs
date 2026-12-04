@@ -150,6 +150,36 @@ export function crowdFor(tags = {}, title = '') {
   return { crowd: crowd || '标准码', height, labels };
 }
 
+// 看过图的打标来源（视觉模型、复核、人工、导入的看图结果）
+const SEEN = ['vision', 'both', 'recheck', 'manual', 'imported'];
+export const seenImage = (tags = {}) => Boolean(tags.vision) || Object.values(tags.axes || {}).some((a) => SEEN.includes(a?.source));
+// 三维互相矛盾的组合：运动场景配缎面/亮片/蕾丝，正式场景配针织弹力
+const CONFLICTS = [[/^运动/, ['光泽垂坠', '亮片闪光', '镂空花型']], [/^正式/, ['针织弹力']]];
+
+/**
+ * 逐维置信度（矩阵式 N05.1/N05.2）：
+ *  人群：标题写明 1.0 / 看图身材 0.8 / 默认标准码 0.7；
+ *  场景：标题一个场合 0.9 / 多个场合取最正式 0.8 / 没写场合按标准默认休闲·城市 0.6 / 和面料矛盾 0.5；
+ *  风格：看图给了三把尺子 0.9 / 看过图、由图上的标签推断 0.7 / 没看过图 = 未判（0.3，只留个猜测）。
+ * 低于 0.6 算低置信。
+ */
+export function gridConfidence({ tags = {}, title = '', crowd, scene, style }) {
+  const crowdBy = CROWDS.find((c) => c.test && c.test.test(title)) ? '标题' : crowd.crowd !== '标准码' ? '看图' : '默认';
+  const sceneLevels = new Set(scene.hits.map((h) => h.scene));
+  let sceneBy = scene.defaulted ? '默认' : sceneLevels.size > 1 ? '多场合取最正式' : '标题';
+  let sceneConf = scene.defaulted ? 0.6 : sceneLevels.size > 1 ? 0.8 : 0.9;
+  const texture = flatAxes(tags).texture;
+  if (CONFLICTS.some(([re, list]) => re.test(scene.main) && list.includes(texture))) { sceneConf = 0.5; sceneBy = `和面料矛盾（${texture}）`; }
+  const judged = style.source === 'vision' || style.source === 'manual' || seenImage(tags);
+  const styleConf = style.source === 'manual' ? 1 : style.source === 'vision' ? 0.9 : judged ? 0.7 : 0.3;
+  return {
+    crowd: crowdBy === '标题' ? 1 : crowdBy === '看图' ? 0.8 : 0.7, crowdBy,
+    scene: sceneConf, sceneBy,
+    style: styleConf, styleBy: style.source === 'manual' ? '人工' : style.source === 'vision' ? '看图三把尺子' : judged ? '看图标签推断' : '未看图',
+    styleJudged: judged,
+  };
+}
+
 /** 给一个商品归格。返回存进 tk_products.grid_json 的对象。 */
 export function assignGrid(product = {}) {
   const title = String(product.title || '');
@@ -158,6 +188,7 @@ export function assignGrid(product = {}) {
   const crowd = crowdFor(tags, title);
   const scene = sceneFromTitle(title);
   const style = styleFor(tags, title);
+  const conf = gridConfidence({ tags, title, crowd, scene, style });
   const seasons = SEASON_WORDS.filter(([, p]) => p.test(title)).map(([s]) => s);
   if (tags.extra?.season && tags.extra.season !== '四季' && !seasons.includes(tags.extra.season)) seasons.push(tags.extra.season);
   const attrs = {
@@ -188,6 +219,8 @@ export function assignGrid(product = {}) {
     sceneDefaulted: scene.defaulted,
     outOfScope,
     cell: `${crowd.crowd}|${scene.main}`,
+    conf,
+    styleJudged: conf.styleJudged,
   };
 }
 

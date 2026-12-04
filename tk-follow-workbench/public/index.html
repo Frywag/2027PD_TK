@@ -16,14 +16,14 @@
 <main>
   <header class="page-head">
     <div class="grow"><p class="eyebrow">流程看板</p><h1>后手跟随爆款</h1>
-      <p class="lead">确定性来自 TikTok 已验证的爆款：品牌设计语言 → Echotik 榜单 top1000 → 人群×场景格子 → 8 轮漏斗 → 竞品定价 → TK 素材 → 溶图 → 卖点文案。每一步的状态都从数据里算出来，后台任务实时推送。</p></div>
+      <p class="lead">确定性来自 TikTok 已验证的爆款：品牌设计语言 → Echotik 榜单 top1000 → 格子矩阵（全量落格 + 品牌注入 + 机会格）→ 候选与验证前筛选 → 竞品定价 → TK 素材 → 溶图 → 卖点文案。每一步的状态都从数据里算出来，后台任务实时推送。</p></div>
   </header>
   <section class="toolbar raised" id="projectBar">
     <div id="picker"></div>
       <button class="btn" id="btnSettings">项目设置</button>
       <button class="btn" id="btnNew">新建项目</button>
       <span class="grow"></span>
-      <button class="btn primary" id="btnChainA" title="筛选 top1000 → 打标 → 归格 → 漏斗，到人工复核停下">一键推进：筛选 → 漏斗</button>
+      <button class="btn primary" id="btnChainA" title="筛选 top1000 → 打标 → 建矩阵（落格、注入、机会格、候选、验证前筛选），到人工复核停下">一键推进：筛选 → 矩阵候选</button>
       <button class="btn" id="btnChainB" title="以图搜款补竞品 → 整理素材 → 文案草稿">选品后推进：竞品 → 素材 → 文案</button>
   </section>
   <section id="onboard" class="block hidden"></section>
@@ -65,8 +65,8 @@ function renderEmpty() {
 const QUICK = {
   brands: [['算设计语言', () => TK.runJob('brand.language', { params: { brandIds: project.brandIds } })]],
   echotik: [['筛选 top1000', () => TK.runJob('products.filter')], ['打标', () => TK.runJob('products.tag')], ['采详情', collectDetail]],
-  grid: [['重新归格', () => TK.runJob('grid.assign')]],
-  funnel: [['跑漏斗', () => TK.runJob('funnel.run')]],
+  grid: [['重建矩阵', () => TK.runJob('matrix.build')]],
+  funnel: [['重建矩阵', () => TK.runJob('matrix.build')], ['旧漏斗对照', () => TK.runJob('funnel.run')]],
   competitors: [['以图搜款补竞品', () => TK.runJob('competitors.collect')]],
   assets: [['整理素材', () => TK.runJob('assets.collect')]],
   fusion: [],
@@ -77,7 +77,7 @@ const QUICK = {
 async function collectDetail() {
   const r = await api(`/api/projects/${project.id}/echotik/detail`, { method: 'POST', body: { target: 'funnel', chain: true } });
   if (r.job.status === 'blocked') toast('同样的采集任务停在“待人工处理”，处理完点“已处理，继续”', { error: true });
-  else toast(`已排队采详情：${r.queued} 款${r.alreadyComplete ? `（${r.alreadyComplete} 款已采齐跳过）` : ''}，采完重跑漏斗`);
+  else toast(`已排队采详情：${r.queued} 款${r.alreadyComplete ? `（${r.alreadyComplete} 款已采齐跳过）` : ''}，采完重建矩阵`);
 }
 const DETAIL_KEYS = ['已采详情', '详情待补'];
 /** 步骤 2 卡片上的详情页覆盖：三项齐的款数、没采齐的款数（项目默认区间）。 */
@@ -131,7 +131,7 @@ async function openSettings(isNew = false) {
     h('div.grid2', h('label.field', h('span', '项目名'), input('name', p.name)),
       h('label.field', h('span', '品类（打标用哪个标签库）'), h('select', { name: 'taxonomy' }, libs.map((t) => h('option', { value: t.id, selected: libOf(p)?.id === t.id }, t.name))),
         h('span.small.muted', '没有想要的品类？去 ', h('a', { href: '/taxonomies.html', target: '_blank' }, '标签库'), ' 加一个'))),
-    h('div.field', h('span.small.muted', `目标品牌（中位价 ≥ $${threshold} 的默认勾选；每个品牌各跑一遍漏斗）`),
+    h('div.field', h('span.small.muted', `目标品牌（中位价 ≥ $${threshold} 的默认勾选；旧漏斗每个品牌各跑一遍。矩阵不看这里：所有有设计语言的品牌都注入，中位价 ≥ $150 的算语言层）`),
       h('div.chips', brands.map((b) => h('label.inline.tag', { title: b.languageSummary?.text || '还没有设计语言' }, h('input', { type: 'checkbox', name: 'brand', value: b.id, checked: p.brandIds.includes(b.id) }), `${b.name} $${b.medianPrice ?? '?'}${b.languageSummary ? ' ✓' : ''}`)))),
     h('h3', '步骤 2 筛选'),
     h('div.row', h('label.inline', '窗口', h('select', { name: 'window' }, [7, 30, 90].map((d) => h('option', { value: d, selected: Number(f.window) === d }, `近 ${d} 天`)))),
