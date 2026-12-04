@@ -30,6 +30,10 @@ function client(base) {
   };
 }
 
+// 夹具只有 8 款（去重后 5 款），默认阈值（格内 ≥10 款、≥3 款带语言、每个方向 ≥4 款）下一个机会格都不会有；
+// 在项目设置里把阈值放到“两款同格同语言就算机会格”，只为走通整条流程
+const MINI_MATRIX = { minCount: 2, minLanguage: 2, minLift: 1, maxTopShare: 0.6, minPerDirection: 1 };
+
 test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → 打样 → 竞品 → 素材 → 溶图 → 文案 → 资料包', async (t) => {
   const mock = await startMockUpstream();
   const img = (id) => `${mock.url.replace('/api/v3', '')}/img/${id}.png`;
@@ -98,7 +102,7 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   assert.ok(brand.language.signatureWords.includes('lace'));
 
   // 项目 + 步骤 2–4：采集后自动推进
-  const { project } = await admin('/api/projects', { method: 'POST', body: { name: '2027 春夏连衣裙', category: '连衣裙', brandIds: [bl.id], params: { filter: { window: 90, topN: 8, minSales: 1, minSales30d: 1 } } } });
+  const { project } = await admin('/api/projects', { method: 'POST', body: { name: '2027 春夏连衣裙', category: '连衣裙', brandIds: [bl.id], params: { filter: { window: 90, topN: 8, minSales: 1, minSales30d: 1 }, matrix: MINI_MATRIX } } });
   await admin('/api/jobs', { method: 'POST', body: { type: 'echotik.collect', projectId: project.id, chain: true, params: { dateRange: 90, maxPages: 5, chunk: 2, categoryId: '842504' } } });
   await settle(project.id);
   const { jobs } = await admin(`/api/jobs?projectId=${project.id}`);
@@ -110,19 +114,22 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   assert.equal(products.counts.dropped, 2);
   assert.ok(products.products.every((p) => p.grid && p.tags.length));
 
-  // 步骤 3：矩阵（v5）——清洁去掉翻页重复的同款，全量落格，Buddy Love（$188）在语言层
+  // 步骤 3：矩阵（规则 v1.2）——清洁去掉翻页重复的同款，硬门砍掉 bodycon，Buddy Love（$188）计 lang_k
   const { matrix } = await admin(`/api/projects/${project.id}/grid`);
   assert.ok(matrix.version);
   assert.equal(matrix.summary.total, 8);
   assert.equal(matrix.ledger.dup, 3, '同标题同价同图的重复铺货只留一条');
   assert.deepEqual(matrix.layers.lang.map((b) => b.name), ['Buddy Love']);
-  assert.equal(matrix.summary.placed + matrix.summary.unplaced, matrix.summary.cleaned);
-  assert.ok(matrix.t10.length >= 1 && matrix.proj.length >= 1);
+  assert.equal(matrix.summary.pool + matrix.summary.gateCut, matrix.summary.cleaned);
+  assert.equal(matrix.summary.doorCut.fit, 1, 'bodycon 在硬门（落格之前）就砍掉');
+  assert.ok(matrix.cells.length >= 1 && matrix.proj.length >= 1);
   assert.ok(matrix.gates.G0.length && matrix.gates.G2.length);
-  const cellRows = await admin(`/api/projects/${project.id}/matrix/rows?cell3=${encodeURIComponent(matrix.t10[0].cell)}`);
-  assert.equal(cellRows.total, matrix.t10[0].n);
+  const opp = matrix.cells.find((c) => c.opportunity);
+  assert.ok(opp, '项目设置里放低的阈值生效：两款同格同语言 → 机会格');
+  const cellRows = await admin(`/api/projects/${project.id}/matrix/rows?cell3=${encodeURIComponent(opp.cell)}`);
+  assert.equal(cellRows.total, opp.G + opp.gateCut);
 
-  // 步骤 4：候选 + 验证前筛选（默认就是矩阵页签）
+  // 步骤 4：名单 + 验证前筛选（默认就是矩阵页签）
   const funnel = await admin(`/api/projects/${project.id}/funnel`);
   assert.equal(funnel.brandId, 'matrix');
   assert.equal(funnel.summary.total, 8);
@@ -130,15 +137,17 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   assert.ok(funnel.rows.some((r) => /重复铺货/.test(r.reason)));
   const candidates = funnel.rows.filter((r) => ['稳妥款', '可做款', '待供应链审查'].includes(r.destination));
   assert.ok(candidates.length >= 1, JSON.stringify(funnel.summary.destinations));
-  assert.deepEqual(candidates[0].matrix.signals, ['strong']);
+  assert.equal(candidates[0].matrix.quota, '探索', '没有上架时间 → 按新品对待，只进探索位');
+  assert.equal(candidates[0].matrix.lane, 'unknown');
+  assert.equal(candidates[0].matrix.langK, 1);
   assert.equal(candidates[0].matrix.lang.name, 'Buddy Love');
-  assert.equal(candidates[0].rounds[0].name, '矩阵候选');
+  assert.equal(candidates[0].rounds[0].name, '矩阵名单');
   const detail = await admin(`/api/projects/${project.id}`);
   assert.equal(detail.steps.find((s) => s.key === 'grid').state, 'done');
 
-  // 人工：把一款被硬门槛切掉的放行，它就往下走验证前筛选；撤销后回到矩阵结论
-  const cut = funnel.rows.find((r) => r.matrix?.status === 'cut' && /人群、场景都没写明/.test(r.reason));
-  const released = await member(`/api/projects/${project.id}/funnel/matrix/${cut.productId}`, { method: 'PUT', body: { round: 'candidate', result: 'pass', note: '标题没写，但图上一看就是约会裙' } });
+  // 人工：把一款被硬门砍掉的放行，它就往下走验证前筛选；撤销后回到矩阵结论
+  const cut = funnel.rows.find((r) => r.matrix?.status === 'cut' && /bodycon/.test(r.reason));
+  const released = await member(`/api/projects/${project.id}/funnel/matrix/${cut.productId}`, { method: 'PUT', body: { round: 'candidate', result: 'pass', note: '图上看是宽松款，标题写错了' } });
   assert.ok(released.funnel.rounds.length > 1 && /人工放行/.test(released.funnel.rounds[0].reason));
   const undone = await member(`/api/projects/${project.id}/funnel/matrix/${cut.productId}`, { method: 'PUT', body: { round: 'candidate', clear: true } });
   assert.equal(undone.funnel.destination, '出局');

@@ -47,12 +47,27 @@ export function reviewStats(rows = [], { total = null, pageSize = 50, capturedAt
     avgRating: avg,
     lowStarSamples: low.filter((r) => String(r.text || '').trim()).slice(0, 5).map((r) => shortText(r.text)),
     sampleSize: valid.length,
+    skuSizes: sizesFromSkus(rows.map((r) => r.sku)),
     source: 'echotik-ui',
     scope: `评论列表首页，低星优先，每页 ${pageSize} 条`,
     ...(capturedAt ? { capturedAt } : {}),
   };
   if (total != null && Number.isFinite(Number(total))) out.total = Math.max(Number(total), low.length);
   return out;
+}
+
+// 尺码段：XS–5XL、1X–5X、0X；评论规格一般是「Black / M」「Floral, 2XL」
+const SIZE_TOKEN = /^(?:x{0,3}s|m|x{0,4}l|[2-6]xl|[0-6]x)$/i;
+/** 评论规格 → 读到的尺码段（矩阵硬门「尺码可读」用）。rows = 带规格的评论条数，太少时不下“读不到”的结论。 */
+export function sizesFromSkus(skus = []) {
+  const sizes = [];
+  let rows = 0;
+  for (const s of skus) {
+    if (!s || !String(s).trim()) continue;
+    rows += 1;
+    for (const t of String(s).split(/[\s,/|;:()\-_]+/)) if (SIZE_TOKEN.test(t) && !sizes.includes(t.toUpperCase())) sizes.push(t.toUpperCase());
+  }
+  return { sizes, rows };
 }
 
 /** 有痛点的低星评论例句（产品档案“差评”行用）。 */

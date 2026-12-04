@@ -26,7 +26,7 @@ import { createTaxonomyRegistry, editorView, templateTaxonomy, validateTaxonomy,
 import { profileFromScoredRows, describeLanguage, scoreProduct, TIER } from './domain/matching.mjs';
 import { CROWDS, SCENES, STYLES, DRESS_CODES, ENVS, assignGrid } from './domain/grid.mjs';
 import { ROUNDS, MATRIX_ROUNDS, MATRIX_BRAND, DEFAULT_PARAMS as FUNNEL_DEFAULTS, evaluateProduct, funnelSummary, funnelCoreOf } from './domain/funnel.mjs';
-import { MATRIX_DEFAULTS, SIGNALS, UNJUDGED } from './domain/matrix.mjs';
+import { MATRIX_DEFAULTS, LANES, CHECKS, STATUS as MATRIX_STATUS, UNJUDGED } from './domain/matrix.mjs';
 import { parseProductFile, normalizeProduct, EXCEL_ID_REASON } from './domain/products.mjs';
 import { PRICING_DEFAULTS, TAIL_TIERS, pricingDecision, competitorStats } from './domain/pricing.mjs';
 import { PROMPT_TEMPLATES, fusionDefaults, fusionReadiness, fusionFileName } from './domain/fusion.mjs';
@@ -151,7 +151,7 @@ export function createApp(config, overrides = {}) {
     taxonomies: taxonomies.list().map((t) => ({ id: t.id, name: t.name, aliases: t.aliases })), defaultTaxonomy: taxonomies.getDefault().id,
     grid: { crowds: CROWDS.map((c) => ({ key: c.key, en: c.en })), dressCodes: DRESS_CODES, envs: ENVS, scenes: SCENES, styles: STYLES },
     funnel: { rounds: ROUNDS, matrixRounds: MATRIX_ROUNDS, defaults: FUNNEL_DEFAULTS },
-    matrix: { defaults: MATRIX_DEFAULTS, signals: SIGNALS, unjudged: UNJUDGED, brand: MATRIX_BRAND },
+    matrix: { defaults: MATRIX_DEFAULTS, lanes: LANES, checks: CHECKS, status: MATRIX_STATUS, unjudged: UNJUDGED, brand: MATRIX_BRAND },
     pricing: { defaults: PRICING_DEFAULTS, tailTiers: TAIL_TIERS },
     seedreamOptions: { ratios: Object.keys(RATIOS), qualities: Object.keys(QUALITY_SIDE) },
     promptTemplates: Object.fromEntries(Object.entries(PROMPT_TEMPLATES).map(([k, v]) => [k, v.label])),
@@ -607,13 +607,14 @@ export function createApp(config, overrides = {}) {
     const q = (k) => ctx.query.get(k) || '';
     let rows = repo.listMatrixRows(project.id, { status: q('status'), cell3: q('cell3'), cell2: q('cell2') });
     if (q('style')) rows = rows.filter((r) => r.style === q('style'));
-    const order = { candidate: 0, pool: 1, quota: 2, none: 3, cut: 4, unplaced: 5, dropped: 6 };
-    rows.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || (a.order || 1e9) - (b.order || 1e9) || (b.gmv || 0) - (a.gmv || 0));
+    const order = { candidate: 0, quota: 1, reserve: 2, out: 3, idle: 4, unjudged: 5, cut: 6, dropped: 7 };
+    rows.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9) || (a.pickRank || 1e9) - (b.pickRank || 1e9) || (b.gmv || 0) - (a.gmv || 0));
     const limit = Math.min(500, Number(q('limit')) || 120);
     return { total: rows.length, rows: rows.slice(0, limit).map((r) => ({ ...r, product: compactProduct(repo.getProduct(r.id) || { id: r.id }) })) };
   }, { write: false });
 
   // ----- 漏斗（步骤 4） -----
+  const QUOTA_ORDER = { 正式: 0, 探索: 1, 落选: 2 };
   route('GET', '/api/projects/:id/funnel', (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
     const brandId = ctx.query.get('brandId') || MATRIX_BRAND;
@@ -628,9 +629,9 @@ export function createApp(config, overrides = {}) {
     const list = rows.map((r) => {
       const p = repo.getProduct(r.productId);
       const m = mrows.get(r.productId);
-      const mx = m ? { status: m.status, signals: m.signals || [], tier: m.tier || null, order: m.order || null, cell3: m.cell3 || '', inOpportunity: Boolean(m.inOpportunity), inWatch: Boolean(m.inWatch), recalled: Boolean(m.recalled), lang: m.lang?.best ? { name: m.lang.best.name, tier: m.lang.best.tier, score: m.lang.best.score, elements: m.lang.best.elements } : null, styleRef: m.styleRef?.best ? { name: m.styleRef.best.name } : null, refBrandId: m.refBrandId || '', refBrand: brandNames.get(m.refBrandId) || '', gmv: m.gmv, gmvBasis: m.gmvBasis, conf: m.conf, low: m.low, gates: m.gates, reason: m.reason } : null;
+      const mx = m ? { status: m.status, quota: m.quota || '', quotaNote: m.quotaNote || '', pick: m.pick || '', pickRank: m.pickRank || null, pickNote: m.pickNote || '', lane: m.lane || '', potential: Boolean(m.potential), langK: m.langK || 0, cell3: m.cell3 || '', element: m.element || '', listedDays: m.listedDays ?? null, lang: m.lang?.best ? { name: m.lang.best.name, tier: m.lang.best.tier, score: m.lang.best.score, elements: m.lang.best.elements } : null, styleRef: m.styleRef?.best ? { name: m.styleRef.best.name } : null, refBrandId: m.refBrandId || '', refBrand: brandNames.get(m.refBrandId) || '', gmv: m.gmv, gmvBasis: m.gmvBasis, conf: m.conf, low: m.low, gate: m.gate, reason: m.reason } : null;
       return { ...r, product: p && compactProduct(p), match: matches.get(r.productId) || null, matrix: mx, selectionId: selections.get(r.productId)?.id || '' };
-    }).sort((a, b) => (order[a.destination] ?? 9) - (order[b.destination] ?? 9) || (isMatrix ? (a.matrix?.order || 1e9) - (b.matrix?.order || 1e9) || (b.matrix?.gmv || 0) - (a.matrix?.gmv || 0) : (b.match?.score || 0) - (a.match?.score || 0)));
+    }).sort((a, b) => (order[a.destination] ?? 9) - (order[b.destination] ?? 9) || (isMatrix ? (QUOTA_ORDER[a.matrix?.quota] ?? 9) - (QUOTA_ORDER[b.matrix?.quota] ?? 9) || (b.matrix?.langK || 0) - (a.matrix?.langK || 0) || (b.matrix?.gmv || 0) - (a.matrix?.gmv || 0) : (b.match?.score || 0) - (a.match?.score || 0)));
     const limit = Math.min(1000, Number(ctx.query.get('limit')) || 300);
     return { brandId, matrix: isMatrix ? { version: repo.getMatrix(project.id)?.version || '', summary: project.stepState?.matrix?.summary || null } : null, summary: funnelSummary(all, isMatrix ? MATRIX_ROUNDS : ROUNDS), total: list.length, rows: list.slice(0, limit), byBrand: project.stepState?.funnel?.summaries || {} };
   }, { write: false });
@@ -649,10 +650,10 @@ export function createApp(config, overrides = {}) {
     }
     const match = brand.language ? scoreProduct(product.tags, brand.language) : {};
     const input = { product, tags: product.tags, grid: product.grid, match, brand: { name: brand.name, medianPrice: brand.medianPrice }, manual, monthly: product.monthly, reviews: product.reviewStats, coreAxes: funnelCoreOf(projectTaxonomy(project)) };
-    // 矩阵：候选、或人工在第 1 轮放行的非候选，才往下走验证前筛选；撤销放行的回到矩阵里的结论
+    // 矩阵：名单里的款、或人工在第 1 轮放行的非名单款，才往下走验证前筛选；撤销放行的回到矩阵里的结论
     const res = !isMatrix ? evaluateProduct(input, project.params.funnel || {})
       : row.status === 'candidate' || manual.candidate?.result === 'pass' ? evaluateProduct({ ...input, matrix: row }, project.params.funnel || {})
-        : { rounds: [{ key: 'candidate', no: 1, name: MATRIX_ROUNDS[0].name, result: row.status === 'pool' ? 'pool' : 'fail', reason: row.reason || row.status }], reached: 1, destination: row.status === 'pool' ? '观察池' : '出局', reason: row.reason || row.status };
+        : { rounds: [{ key: 'candidate', no: 1, name: MATRIX_ROUNDS[0].name, result: ['quota', 'reserve'].includes(row.status) ? 'pool' : 'fail', reason: row.reason || row.status }], reached: 1, destination: ['quota', 'reserve'].includes(row.status) ? '观察池' : '出局', reason: row.reason || row.status };
     const key = isMatrix ? MATRIX_BRAND : brand.id;
     repo.saveFunnel(project.id, key, product.id, res, manual);
     store.event('FUNNEL_MANUAL', `${product.id} ${body.round || ''} → ${res.destination}`, { projectId: project.id, actor: actor(ctx) });

@@ -406,7 +406,7 @@ export function createRepo(store) {
       store.transaction(() => { for (const r of db.prepare('SELECT product_id FROM funnel WHERE project_id=? AND brand_id=?').all(projectId, brandId)) if (!keep.has(r.product_id)) del.run(projectId, brandId, r.product_id); });
     },
 
-    // ---------- 矩阵（v5 N04–N10） ----------
+    // ---------- 矩阵（规则 v1.2：硬门 → 落格 → 语言 → 判格 → 格内择优 → 配额） ----------
     saveMatrix(projectId, { rows = [], data = {}, version = '' }) {
       const t = nowIso();
       store.transaction(() => {

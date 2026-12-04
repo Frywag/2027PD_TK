@@ -37,17 +37,17 @@ export const ROUNDS = [
   { key: 'supply', no: 8, name: '供应链审查', mode: 'manual', checks: ['成本', '工艺难度', '特殊面料', '上身效果'] },
 ];
 export const DESTINATIONS = ['出局', '观察池', '稳妥款', '可做款', '待供应链审查', '保留', '淘汰'];
-// 矩阵式（v5）：前两轮换成“矩阵候选”（N10 出的候选）和“品牌语言”（N06 注入结果，只记录不淘汰）；
-// 第 3 轮只留当季判定（价格带、紧身词、范围外已经在 N08 硬门槛切过）；第 4–8 轮 = N12 平替 / N13 需求 / N14 能拍 / N15 分档 / 供应链，不变。
+// 矩阵版（规则 v1.2）：前两轮换成“矩阵名单”（配额后的正式位 / 探索位）和“品牌语言”（lang_k，只记录不淘汰）；
+// 第 3 轮只留当季判定（价格带、品类、贴身词、尺码已经在硬门砍过）；第 4–8 轮 = 平替 / 需求 / 能拍 / 分档 / 供应链，不变。
 // 结果存在 funnel 表 brand_id = 'matrix' 下。
 export const MATRIX_BRAND = 'matrix';
 export const MATRIX_ROUNDS = [
-  { key: 'candidate', no: 1, name: '矩阵候选', mode: 'auto' },
+  { key: 'candidate', no: 1, name: '矩阵名单', mode: 'auto' },
   { key: 'language', no: 2, name: '品牌语言（只记录）', mode: 'auto' },
   { key: 'veto', no: 3, name: '当季判定', mode: 'auto' },
   ...ROUNDS.slice(3),
 ];
-const SIGNAL_NAMES = { strong: '强信号', trend: '趋势', styleRef: '款式参考', gap: '人群缺口' };
+const LANE_NAMES = { durable: '持久款', momentum: '冲量新品', unknown: '上架时间缺失', stale: '老款·已不卖', faded: '新品·没起量' };
 
 const HOLIDAY = /christmas|xmas|thanksgiving|holiday party|new year|\bnye\b|halloween|valentine/i;
 const strongest = (grades) => (grades.includes('弱') ? '弱' : grades.every((g) => g === '强') ? '强' : '中');
@@ -120,15 +120,16 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
   let r;
 
   if (mx) {
-    // 1 矩阵候选（N10）：信号、梯队、是不是补收的；人工放行的非候选也从这里往下走
+    // 1 矩阵名单：正式位 / 探索位、上架时间那条路、格内排名；人工放行的非名单款也从这里往下走
     const released = mx.status !== 'candidate';
-    r = push(R1, { result: 'pass', reason: released ? `人工放行（矩阵里：${mx.reason || mx.status}）` : `${(mx.signals || []).map((s) => SIGNAL_NAMES[s] || s).join(' + ')}${mx.tier ? ` · 第 ${mx.tier} 梯队` : ''}${mx.inOpportunity ? ' · 在机会格' : ''}${mx.recalled ? ' · 同店配额截掉后补收' : ''}` });
-    // 人工把候选剔掉（第 1 轮改成出局/观察池）
+    r = push(R1, { result: 'pass', reason: released ? `人工放行（矩阵里：${mx.reason || mx.status}）` : `${mx.quota === '探索' ? '探索位' : '正式位'} · ${LANE_NAMES[mx.lane] || mx.lane || ''} · ${String(mx.cell3 || '').replaceAll('|', ' · ')} · ${mx.pickNote || ''}` });
+    // 人工把名单里的款剔掉（第 1 轮改成出局/观察池）
     if (r.result !== 'pass') return finish(rounds, r.result === 'pool' ? '观察池' : '出局', r.reason || '人工剔除');
-    // 2 品牌语言（N06）：只记录，不淘汰——没有语言的趋势款照样往下走
+    // 2 品牌语言：lang_k 只记录，不淘汰——探索位的新品没有语言照样往下走
     const best = mx.lang?.best;
+    const k = mx.langK ?? (mx.lang?.k || 0);
     const ref = mx.styleRef?.best;
-    r = push(R2, { result: 'pass', grade: best ? (best.strength >= 2 ? '强' : '中') : '', reason: best ? `${best.name} ${best.tier}（${best.score}，判别元素 ${best.elements?.length ?? 0} 个）` : ref ? `没有中高价品牌语言；款式像 ${ref.name}（只作款式参考）` : mx.unknown ? '核心轴不到 3 个，没法比对（LANG_UNKNOWN）' : '没有品牌语言' });
+    r = push(R2, { result: 'pass', grade: k >= 2 ? '强' : k === 1 ? '中' : '', reason: best ? `lang_k ${k}：最像 ${best.name} ${best.tier}（${best.score}，判别元素 ${best.elements?.length ?? 0} 个）` : ref ? `lang_k 0；款式像 ${ref.name}（低价品牌，不计 lang_k）` : mx.unknown ? '核心轴不到 3 个，没法比对（LANG_UNKNOWN）' : 'lang_k 0：没有中高价品牌语言' });
   } else {
   // 1 打标可行性
   // 核心轴由品类标签库决定（库里 funnel.core，没写就用库的核心轴）；连衣裙是 裙长/裙型/面料/图案/袖长，至少打出 3 个
