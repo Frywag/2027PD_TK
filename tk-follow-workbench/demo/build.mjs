@@ -3,7 +3,7 @@
    用法：node demo/record/record.mjs   （先录数据，生成 demo/data/fixtures.json）
          node demo/build.mjs            （再打包，输出 demo/dist/）
    demo/dist/tk-demo.html 是发布成 Artifact 时的入口（说明页片段）；本地双击用 demo/dist/打开演示.html。其他文件和它放在同一个文件夹。 */
-import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, copyFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, rmSync, readdirSync, copyFileSync, cpSync, existsSync, statSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execSync } from 'node:child_process';
@@ -66,6 +66,9 @@ writeFileSync(join(OUT, 'shell.js'), shell);
 writeFileSync(join(OUT, 'common.js'), relativize(readFileSync(join(PUB, 'common.js'), 'utf8'), 'common.js'));
 copyFileSync(join(PUB, 'app.css'), join(OUT, 'app.css'));
 copyFileSync(join(PUB, 'favicon.svg'), join(OUT, 'favicon.svg'));
+// 立体视图：viz3d.js 用相对路径引 vendor/ 里的 Three.js，整个目录照搬
+copyFileSync(join(PUB, 'viz3d.js'), join(OUT, 'viz3d.js'));
+cpSync(join(PUB, 'vendor'), join(OUT, 'vendor'), { recursive: true });
 
 // ---- 演示运行时 ----
 copyFileSync(join(DEMO, 'runtime', 'mock.js'), join(OUT, 'demo-mock.js'));

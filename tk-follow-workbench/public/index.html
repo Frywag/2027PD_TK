@@ -10,6 +10,7 @@
 .detail-cov{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:inherit;border-radius:10px;padding:6px 8px;margin:0 -8px;transition:background-color .15s ease}
 .detail-cov:hover{background:var(--fill-soft);text-decoration:none}
 #projectBar>#picker{min-width:0;max-width:100%}
+#flowLegend{margin-top:12px}
 </style>
 </head>
 <body>
@@ -27,6 +28,11 @@
       <button class="btn" id="btnChainB" title="以图搜款补竞品 → 整理素材 → 文案草稿">选品后推进：竞品 → 素材 → 文案</button>
   </section>
   <section id="onboard" class="block hidden"></section>
+  <section id="flowBox" class="block hidden">
+    <header><div><h2>这批款怎么筛到名单</h2><p id="flowSub"></p></div><div class="actions"><a class="btn small" id="flowLink" href="/grid.html">看格子矩阵 →</a></div></header>
+    <div id="flow3d" class="short"></div>
+    <div class="legend" id="flowLegend"></div>
+  </section>
   <section class="steps" id="steps"></section>
   <div class="grid2">
     <section class="block"><header><div><h2>这个项目的后台任务</h2><p>采集、打标、漏斗、生图都在主机上跑；关掉网页不影响。</p></div><a href="/jobs.html" class="btn small">全部任务</a></header><div id="jobs" class="col"></div></section>
@@ -45,14 +51,47 @@ async function load() {
     const data = await api(`/api/projects/${id}`);
     project = data.project;
     renderSteps(data.steps, data.brands);
+    renderFlow(project.stepState?.matrix).catch((e) => console.warn('漏斗图', e));
     renderJobs();
     renderEvents();
   } catch (e) { fail(e); }
 }
 
+// ---- 粒子漏斗（viz3d.js）：最近一次建矩阵的三次砍款。没建过、旧版本建的、浏览器不支持 WebGL2 都不显示 ----
+let flow = null;
+async function renderFlow(mx) {
+  const box = document.getElementById('flowBox');
+  const sm = mx?.summary;
+  if (!sm || sm.candidates == null || sm.oppRows == null || !sm.total) { box.classList.add('hidden'); return; }
+  let mod;
+  try { mod = await import('./viz3d.js'); } catch { box.classList.add('hidden'); return; }
+  if (!mod.supported()) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const d = sm.doorCut || {};
+  const n = (v) => Number(v) || 0;
+  const stages = [
+    { n: n(sm.total), label: '款进来' },
+    { n: n(sm.cleaned), label: '清洁后', cut: { n: n(sm.total) - n(sm.cleaned), label: '重复并掉', tone: 'grey' } },
+    { n: n(sm.pool), label: '过硬门', cut: { n: n(sm.cleaned) - n(sm.pool), label: '硬门', detail: `价格 ${n(d.price)} · 品类 ${n(d.category)} · 贴身 ${n(d.fit)} · 尺码 ${n(d.size)}`, tone: 'red' } },
+    { n: n(sm.placed), label: '落进 264 格', cut: { n: n(sm.pool) - n(sm.placed), label: '未看图', detail: '风格判不出，等看图打标', tone: 'grey' } },
+    { n: n(sm.oppRows), label: '在机会格里', sub: `${n(sm.opportunities)} 个机会格`, cut: { n: n(sm.placed) - n(sm.oppRows), label: '别的格', detail: '格没达标，款留在库里', tone: 'grey' } },
+    { n: n(sm.picked), label: '格内入选', cut: { n: n(sm.oppRows) - n(sm.picked), label: '格内择优', detail: `备选 ${n(sm.reserve)} 款进观察池`, tone: 'orange' } },
+    { n: n(sm.candidates), label: '名单', sub: `正式 ${n(sm.formal)} · 探索 ${n(sm.explore)}`, cut: { n: n(sm.picked) - n(sm.candidates), label: '配额', detail: '方向 / 元素 / 同店上限', tone: 'orange' } },
+  ];
+  document.getElementById('flowSub').textContent = `最近一次建矩阵（${TK.time(mx.builtAt)}）：一个点是一款商品，从左边进来，砍掉的从漏斗上掉出去——红色是硬门出局，橙色是格内择优和配额落选（进观察池），灰色是暂时没进机会格、留在库里的。拖动可以转一转。`;
+  document.getElementById('flowLink').href = `/grid.html?project=${project.id}`;
+  const dot = (c) => h('i', { style: `background:var(${c});border-radius:50%;width:9px;height:9px;margin-top:5px` });
+  document.getElementById('flowLegend').replaceChildren(
+    h('span', dot('--accent'), '筛选中的款'), h('span', dot('--red-solid'), '硬门出局'), h('span', dot('--orange-solid'), '格内择优 / 配额落选'),
+    h('span', dot('--text-3'), '重复、未看图、格没达标'), h('span', dot('--green-solid'), `正式位 ${n(sm.formal)}`), h('span', dot('--purple-solid'), `探索位 ${n(sm.explore)}`));
+  flow ||= mod.funnel3d(document.getElementById('flow3d'));
+  flow.update({ stages, finals: [{ n: n(sm.formal), tone: 'green', label: '正式位' }, { n: n(sm.explore), tone: 'purple', label: '探索位' }] });
+}
+
 function renderEmpty() {
   const box = document.getElementById('onboard');
   box.classList.remove('hidden');
+  document.getElementById('flowBox').classList.add('hidden');
   box.replaceChildren(
     h('h2', '第一次使用'),
     h('ol', h('li', '到「1 品牌语言」页导入 24 个种子品牌（P5 品牌清单 + 官网中位价），确认中位价门槛（默认 $180）。'),

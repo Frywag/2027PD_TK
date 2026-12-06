@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | 1 | 找到中位价 ≥ $180 的品牌，下载类目图片全量打标，抽象设计语言 | 1 品牌语言 | `brand.import` `brand.crawl` `brand.tag` `brand.language` | 24 个种子品牌（P5 brands.csv + 官网中位价），门槛可调（$180 → 13 个目标品牌）；导入 P5 采集结果或在主机上重跑 P5 脚本；打标 = 标题关键词（免费）+ 视觉大模型只看判不出的款（按图缓存、先估花费）；按“签名 DNA / 特色点缀 / 通用基础 / 刻意回避”算画像 |
 | 2 | Echotik 商品榜 top1000，近 90 天动销筛选，图片打标 | 2 榜单 | `products.filter` `products.tag` `echotik.detail`（`echotik.collect` 实验） | **推荐**：导入 Echotik 商品库官方导出的 1000 条（表头前可有说明行，按文件顺序排，ID 被 Excel 存成数字的行拒收并提示；封面图马上存到主机，导出表里的封面链接约 24 小时就失效）；对漏斗走到「需求证据」的款（或前 N 款、打样名单）用 Ego Lite 打开详情页，只读页面看得见的区间概览、逐日销量（日销量趋势提示框）、低星优先的评论首页 50 条，每款当场落库，覆盖状态 complete/partial 可导出 xlsx，采完自动重建矩阵。**实验**：借页面请求头逐页翻私有接口（`echotik.collect`，未在真机验证，有 10008 限频风险）。三种方式的对比见 [docs/流程与代码对照.md](docs/流程与代码对照.md) §2 |
-| 3 | 格子矩阵（矩阵版筛选规则 v1.2） | 3 格子 | `matrix.build`（`grid.assign` 只归格） | 在「格」上选战场、再回格内挑款，整条链只砍三次：硬门（落格之前砍：均价 $25–50、只连衣裙、标题无紧身/束腰/修身/戏服词、尺码读得到）→ 落进「人群 × 场景 × 风格」264 格（没看过图的风格=未看图，不进格）→ lang_k（命中几个中高价品牌的设计语言）→ 六个读数 G/H/I/J/K/N 判机会格（C1–C6，阈值 ±20% 体检）→ 格内择优（潜力款优先 → lang_k → 成交，取 min(8, 15%)，同店 ≤2）→ 配额（约 20 款，方向 ≤3、每方向 ≥4、同元素 ≤4、同店 ≤2；正式位只收上架 ≥90 天还在卖的持久款，90 天内起量的冲量新品只进 25% 探索位）。页面是三次砍款的流水条、六条通过数、格中格落地图、格读数表、格×品牌热力 |
+| 3 | 格子矩阵（矩阵版筛选规则 v1.2） | 3 格子 | `matrix.build`（`grid.assign` 只归格） | 在「格」上选战场、再回格内挑款，整条链只砍三次：硬门（落格之前砍：均价 $25–50、只连衣裙、标题无紧身/束腰/修身/戏服词、尺码读得到）→ 落进「人群 × 场景 × 风格」264 格（没看过图的风格=未看图，不进格）→ lang_k（命中几个中高价品牌的设计语言）→ 六个读数 G/H/I/J/K/N 判机会格（C1–C6，阈值 ±20% 体检）→ 格内择优（潜力款优先 → lang_k → 成交，取 min(8, 15%)，同店 ≤2）→ 配额（约 20 款，方向 ≤3、每方向 ≥4、同元素 ≤4、同店 ≤2；正式位只收上架 ≥90 天还在卖的持久款，90 天内起量的冲量新品只进 25% 探索位）。页面是三次砍款的流水条、六条通过数、格中格落地图（立体 / 平面两种看法）、格读数表、格×品牌热力 |
 | 4 | 名单 + 验证前筛选 | 4 候选 | `matrix.build`（`funnel.run` 是旧算法对照） | 矩阵名单（正式位 / 探索位）再过当季、平替成立度、需求证据、能拍出来、综合分档、供应链审查；没进名单的款（格内备选、配额落选、格不是机会格、硬门出局）可以人工放行。旧的“每个品牌串行 8 轮漏斗”保留成品牌页签做对照 |
 | 5 | 补一轮竞品数据，给定价和成本核算 | 5·6·8 打样名单 →「竞品与定价」 | `competitors.collect` `competitors.python` | Ego 里 Echotik 以图搜款 → 到手价 P25/P50/P75、锚点、低价拥挤度；三套算价口径（P001 / Echotik C_max / TK 旧公式）+ Go/No-Go；也能跑仓库里的 echotik-pricing-workflow |
 | 6 | 整理 TK 详细图片、视频和链接 | 「TK 素材与链接」 | `assets.collect` | 下载主图/规格图/详情图到主机（`{款号}_{TK ID}_ref_{n}`），视频链接、商品页链接；上传补充；一键下载开品资料包 |
@@ -39,6 +39,10 @@
 - 服务端零依赖：`node:http`、`node:sqlite`、`node --test`；主机上不用 `npm install`。
 - 浏览器操作照搬 [Frywag/1688-inquiry-agent](https://github.com/Frywag/1688-inquiry-agent) 已在真机跑通的做法：每个动作起一次 `ego-browser nodejs`、同一窗口排队、窗口只开在账号绑定的浏览器配置里、后台任务不抢人正在用的窗口、只识别滑块不破解、按账号控制节奏。
 - 数据团队共享（开发、图片视频、运营在同一批款上协作），账号用于登录、记录操作人、绑定各自的 Ego 配置。第一个注册的是管理员。
+- 立体视图（`public/viz3d.js`，Three.js r183 放在 `public/vendor/three-0.183.2/`，MIT 许可，不连外网、不用 npm）：
+  - 首页「这批款怎么筛到名单」：粒子漏斗，一个点是一款商品，按最近一次建矩阵的数字从左往右流，硬门出局的红点、格内择优和配额落选的橙点从漏斗上掉出去，剩下的落成名单（绿 = 正式位、紫 = 探索位）。
+  - 3 格子页「格中格落地图」默认是立体看板：11 场景 × 3 人群的大格，每格 3 × 3 根小柱（S1–S8 + 未看图）；柱高可换款数 / 成交 / 带语言款，柱子下段深色 = 带语言的部分，机会格有橙色光柱，鼠标停留看读数，点柱子列出款。「平面」是原来的格中格表格，选择记在浏览器里。
+  - 拖动旋转；⌘/Ctrl + 滚轮缩放（普通滚轮照常滚页面）；Shift 或右键拖动平移；双击复位。手机上竖着排。颜色跟着浅色 / 深色主题走；系统开了「减弱动态效果」就不摆动、不流动；看不见时不渲染。浏览器不支持 WebGL2 时自动退回平面，首页不显示漏斗。
 
 ## 在 Mac 主机上安装
 
@@ -119,7 +123,8 @@ src/
   domain/     brands  tagging  matching  grid  funnel  products  reviews  pricing  fusion  copywriting
   providers/  seedream.mjs  llm.mjs  ego-adapter.mjs  echotik-page.mjs  echotik-detail.mjs  python-runner.mjs  fetch-image.mjs
   lib/        http  xlsx  csv  image-info
-public/       index（流程看板） brands products grid funnel selections studio jobs host login account + shell.js common.js app.css
+public/       index（流程看板） brands products grid funnel selections studio jobs host login account + shell.js common.js app.css viz3d.js（立体视图）
+              vendor/three-0.183.2/（Three.js，目录名带版本号，服务端按一年缓存）
 scripts/      import-existing.mjs  seedream-example.mjs  echotik-probe.mjs
 deploy/       mac/*.command  windows/open-workbench.*
 test/         *.test.mjs  helpers/mock-upstream.mjs

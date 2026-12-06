@@ -42,12 +42,17 @@
 .gcell .foot{display:flex;justify-content:space-between;font-size:11px;color:var(--text-2);gap:6px}
 .legend i.opp{box-shadow:inset 0 0 0 2px var(--orange-solid)}
 .legend i.lang{width:6px;height:6px;border-radius:50%;background:var(--text-2)}
+.legend i.split{background:linear-gradient(to top,rgb(77 124 138) 50%,rgb(77 124 138 / .45) 50%)}
+.legend i.beam{background:linear-gradient(to top,var(--orange-solid),transparent)}
+.legend i.thin{box-shadow:inset 0 0 0 1px var(--orange-solid)}
 .t9 td,.t9 th{text-align:center;min-width:34px;padding:6px 4px;font-variant-numeric:tabular-nums}
 .t9 th.rl,.t9 td.rl{text-align:left;min-width:210px;position:sticky;left:0;background:var(--surface);z-index:1}
 .t9 td.sep,.t9 th.sep{min-width:8px;padding:0;background:transparent}
 .t9 td.v{background:linear-gradient(rgb(var(--heat-rgb) / calc(var(--heat) * .55)),rgb(var(--heat-rgb) / calc(var(--heat) * .55))),var(--fill-soft);border-radius:6px}
 .heat-scroll{overflow-x:auto;padding:4px;margin:-4px;overscroll-behavior-x:contain}
 #t10{min-width:1180px}
+.block>header .tabs{margin:0}
+#legend{margin-top:12px}
 .cks{display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 4px}
 .cks span{background:var(--fill);border-radius:8px;padding:5px 9px;font-size:12px}
 .cks span b{font-variant-numeric:tabular-nums}
@@ -72,9 +77,19 @@ td.ck.yes{color:var(--green-text)}
   <section class="block" id="overview"><div class="empty">加载中…</div></section>
 
   <section class="block">
-    <header><div><h2>格中格落地图</h2><p>横向人群、纵向场景（33 个大格）；大格里 9 个小方块是风格 S1–S8 和「未看图」，8 × 33 = 264 个风格格才是落格、判格的那一层。数字是过了硬门的款数，颜色越深越多；小圆点 = 里面有带语言（lang_k ≥ 1）的款；橙框 = 机会格（细框 = 观察格，只差一条）。点方块列出这些款（被硬门砍掉的也列出来，标「硬门出局」），点大格空白处列出整格</p></div>
-      <div class="actions"><button class="btn small ghost" id="btnAll">显示全部 11 个场景</button></div></header>
-    <div class="ground-wrap"><div class="ground" id="ground"></div></div>
+    <header><div><h2>格中格落地图</h2><p id="groundSub"></p></div>
+      <div class="actions"><div class="tabs" id="viewTabs" role="tablist" aria-label="落地图看法"><button type="button" data-v="3d">立体</button><button type="button" data-v="2d">平面</button></div><button class="btn small ghost" id="btnAll">显示全部 11 个场景</button></div></header>
+    <div id="m3dWrap" class="hidden">
+      <div class="v3d-bar">
+        <label class="inline">柱高<select id="m3dMetric"><option value="count">款数 G</option><option value="gmv">近 30 天成交 I</option><option value="lang">带语言款 H</option></select></label>
+        <label class="inline"><input type="checkbox" id="m3dFocus">只亮机会格和观察格</label>
+        <span class="grow"></span>
+        <span class="small muted" id="m3dHelp"></span>
+        <button class="btn small ghost" id="m3dReset">复位视角</button>
+      </div>
+      <div id="m3d"></div>
+    </div>
+    <div class="ground-wrap" id="groundWrap"><div class="ground" id="ground"></div></div>
     <div class="legend" id="legend"></div>
   </section>
 
@@ -126,12 +141,14 @@ function render() {
   const ov = document.getElementById('overview');
   if (!m || !m.cells) {
     ov.replaceChildren(h('div.notice.blue', h('b', m ? '矩阵是旧版本建的。' : '还没建矩阵。'), ' 商品导入、打标以后会自动建；也可以点右上角「重建矩阵」。没看过图的款风格是「未看图」，进不了 264 格，先在步骤 2 跑看图打标，矩阵才完整。'));
-    ['ground', 't9', 'side', 'heat'].forEach((id) => document.getElementById(id).replaceChildren());
+    ['ground', 't9', 'side', 'heat', 'legend'].forEach((id) => document.getElementById(id).replaceChildren());
+    document.getElementById('m3dWrap').classList.add('hidden');
+    document.getElementById('groundSub').textContent = '建好矩阵以后在这里看 264 个格子。';
     document.querySelector('#t10 tbody').replaceChildren(h('tr', h('td.empty', { colSpan: 19 }, '还没建矩阵')));
     return;
   }
   renderOverview(m);
-  renderGround(m);
+  renderMap(m).catch(fail);
   renderT10(m);
   renderT9(m);
   renderHeat(m);
@@ -217,9 +234,79 @@ function renderGround(m) {
   }
   g.replaceChildren(...nodes);
   document.getElementById('btnAll').textContent = showAll ? '只显示有货的场景' : '显示全部 11 个场景';
+}
+
+// ---- 落地图：立体 / 平面两种看法（立体用 viz3d.js，浏览器不支持 WebGL2 就只有平面） ----
+const MAP_SUB = {
+  '3d': '立体看板：横向 11 个场景、纵深 3 个人群（标准码在最前），每个大格里 3 × 3 根小柱是风格 S1–S8 和「未看图」——8 × 33 = 264 个风格格才是落格、判格的那一层。柱高 = 过了硬门的款数（上面可以换成成交、带语言款），柱子下段深色 = 带语言（lang_k ≥ 1）的那部分；橙色光柱 = 机会格，细橙框 = 观察格（只差一条）。鼠标停在柱子上看这一格的读数，点柱子列出这些款。',
+  '2d': '横向人群、纵向场景（33 个大格）；大格里 9 个小方块是风格 S1–S8 和「未看图」，8 × 33 = 264 个风格格才是落格、判格的那一层。数字是过了硬门的款数，颜色越深越多；小圆点 = 里面有带语言（lang_k ≥ 1）的款；橙框 = 机会格（细框 = 观察格，只差一条）。点方块列出这些款（被硬门砍掉的也列出来，标「硬门出局」），点大格空白处列出整格。',
+};
+let mapView = (() => { try { return localStorage.getItem('tk.grid.view') === '2d' ? '2d' : '3d'; } catch { return '3d'; } })();
+let vizMod = null;
+let vizFailed = false;
+let viz = null;
+
+async function loadViz() {
+  if (vizMod || vizFailed) return vizMod;
+  try {
+    const mod = await import('./viz3d.js');
+    if (mod.supported()) vizMod = mod; else vizFailed = true;
+  } catch (e) { vizFailed = true; console.warn('立体视图加载失败，用平面', e); }
+  return vizMod;
+}
+
+async function renderMap(m) {
+  if (mapView === '3d' && !(await loadViz())) mapView = '2d';
+  const is3d = mapView === '3d';
+  document.querySelectorAll('#viewTabs button').forEach((b) => { b.classList.toggle('on', b.dataset.v === mapView); b.setAttribute('aria-selected', String(b.dataset.v === mapView)); });
+  document.getElementById('viewTabs').classList.toggle('hidden', vizFailed);
+  document.getElementById('m3dWrap').classList.toggle('hidden', !is3d);
+  document.getElementById('groundWrap').classList.toggle('hidden', is3d);
+  document.getElementById('btnAll').classList.toggle('hidden', is3d);
+  document.getElementById('groundSub').textContent = MAP_SUB[mapView];
+  renderLegend(is3d);
+  if (is3d) renderMatrix3d(m); else renderGround(m);
+}
+
+function renderLegend(is3d) {
   document.getElementById('legend').replaceChildren(
-    ...config.grid.styles.map((x) => h('span', h('i', { style: `background:rgb(${STYLE_COLORS[x.code]} / .6)` }), `${x.code} ${x.name}`)),
-    h('span', h('i', { style: 'background:var(--fill)' }), `${config.matrix.unjudged} = 风格判不出，不进 264 格`), h('span', h('i.opp'), '机会格'), h('span', h('i.lang'), '有带语言（lang_k ≥ 1）的款'));
+    ...config.grid.styles.map((x) => h('span', h('i', { style: `background:rgb(${STYLE_COLORS[x.code]} / ${is3d ? 1 : 0.6})` }), `${x.code} ${x.name}`)),
+    h('span', h('i', { style: `background:var(${is3d ? '--text-3' : '--fill'})` }), `${config.matrix.unjudged} = 风格判不出，不进 264 格`),
+    ...(is3d
+      ? [h('span', h('i.split'), '柱子下段深色 = 带语言的部分'), h('span', h('i.beam'), '橙色光柱 = 机会格'), h('span', h('i.thin'), '细橙框 = 观察格')]
+      : [h('span', h('i.opp'), '机会格'), h('span', h('i.lang'), '有带语言（lang_k ≥ 1）的款')]));
+}
+
+function renderMatrix3d(m) {
+  document.getElementById('m3dHelp').textContent = matchMedia('(pointer: coarse)').matches
+    ? '左右拖动旋转 · 双指捏合缩放 · 点柱子列出款'
+    : '拖动旋转 · ⌘/Ctrl + 滚轮缩放 · Shift 或右键拖动平移 · 双击复位 · 点柱子列出款';
+  viz ||= vizMod.matrix3d(document.getElementById('m3d'), { onPick: (cell3) => openRows({ cell3 }, cellName(cell3)).catch(fail), tip: tip3d });
+  const crowdTotal = (c) => m.proj.filter((x) => x.crowd === c).reduce((a, x) => a + x.n, 0);
+  viz.update({
+    cells: m.cells, crowds: displayCrowds(), scenes: config.grid.scenes, codes: styleCodes(), colors: STYLE_COLORS, unjudged: config.matrix.unjudged,
+    metric: document.getElementById('m3dMetric').value, focus: document.getElementById('m3dFocus').checked,
+    crowdLabel: (c) => [c, `${crowdTotal(c)} 款`],
+    flag: (c) => `${c.style} 机会格 · 取 ${s(c.take)}`,
+  });
+}
+
+/** 立体看板上鼠标停在一根柱子上时的提示 */
+function tip3d(key, c) {
+  const [crowd, scene, style] = key.split('|');
+  const name = style === config.matrix.unjudged ? '未看图（风格判不出，不进 264 格）' : `${style} ${config.grid.styles.find((x) => x.code === style)?.name || ''}`;
+  const head = h('b', `${crowd} · ${scene} · ${name}`);
+  if (!c || !c.G) return h('div', head, h('div.muted', '这一格没有过了硬门的款'));
+  const ck = config.matrix.checks;
+  const verdictText = !c.judged ? '风格未看图，不判'
+    : c.opportunity ? `机会格：格内取 ${s(c.take)} 款，进名单 ${s(c.candidates)} 款`
+      : c.watch ? `观察格：差 ${c.failed.map((f) => `${f} ${ck[f].name}`).join('、')}`
+        : `没过 ${(c.failed || []).join(' ')}`;
+  return h('div', head,
+    h('div', `G ${s(c.G)} 款 · 带语言 H ${s(c.H)} · 潜力 N ${s(c.N)}`),
+    h('div', `成交 I ${TK.compact(c.I)} · 格均 L ${TK.money(c.L)} · 最大占比 M ${pct(c.M)}`),
+    h('div', { style: { color: c.opportunity || c.watch ? 'var(--orange-text)' : '' } }, verdictText),
+    h('div.muted', '点一下列出这些款'));
 }
 
 function verdict(c) {
@@ -324,6 +411,16 @@ document.getElementById('view').onchange = () => data?.matrix && renderHeat(data
 document.getElementById('metric').onchange = () => data?.matrix && renderHeat(data.matrix);
 document.getElementById('t10filter').onchange = () => data?.matrix && renderT10(data.matrix);
 document.getElementById('btnAll').onclick = () => { showAll = !showAll; if (data?.matrix) renderGround(data.matrix); };
+document.getElementById('viewTabs').onclick = (e) => {
+  const b = e.target.closest('button[data-v]');
+  if (!b) return;
+  mapView = b.dataset.v;
+  try { localStorage.setItem('tk.grid.view', mapView); } catch { /* 无痕模式存不了，不影响 */ }
+  if (data?.matrix?.cells) renderMap(data.matrix).catch(fail);
+};
+document.getElementById('m3dMetric').onchange = () => data?.matrix?.cells && renderMatrix3d(data.matrix);
+document.getElementById('m3dFocus').onchange = () => data?.matrix?.cells && renderMatrix3d(data.matrix);
+document.getElementById('m3dReset').onclick = () => viz?.reset();
 document.getElementById('btnBuild').onclick = act(document.getElementById('btnBuild'), () => TK.runJob('matrix.build'));
 window.addEventListener('tk:project', () => load().catch(fail));
 TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && e.status === 'done' && ['matrix.build', 'grid.assign'].includes(e.type), () => load().catch(fail));

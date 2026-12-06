@@ -565,6 +565,58 @@ details[open]>summary{margin-bottom:8px}
 .signin-card .btn{margin-top:8px}
 .signin-foot{margin-top:20px;text-align:center;max-width:400px}
 
+/* ---------- 立体视图（viz3d.js：格子页 264 格看板、首页粒子漏斗） ----------
+   <div class="v3d"> 里放画布、标签层、提示框；舞台底色是自己的一对颜色，深色主题下重定义。 */
+.v3d{--st-a:#ffffff;--st-b:#eceef3;position:relative;height:460px;border-radius:14px;overflow:hidden;
+  background:radial-gradient(ellipse 85% 75% at 50% 28%,var(--st-a),var(--st-b));box-shadow:var(--card-ring);
+  touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.v3d.short{height:330px}
+.v3d canvas{display:block;width:100%;height:100%;cursor:grab;outline:none}
+.v3d canvas.drag{cursor:grabbing}
+.v3d-labels{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+.v3d-labels>span{position:absolute;left:0;top:0;white-space:nowrap;font-size:12px;line-height:1.3;color:var(--text-2);will-change:transform}
+.v3d-labels b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.v3d-scene{font-size:12px}
+.v3d-crowd{display:flex;flex-direction:column;align-items:flex-end;text-align:right}
+.v3d-crowd small{font-size:11px;color:var(--text-3)}
+.v3d-flag{padding:2px 8px;border-radius:var(--r-pill);background:var(--elevated);color:var(--orange-text) !important;font-size:11px !important;font-weight:600;
+  box-shadow:0 0 0 1px var(--orange-solid),0 4px 12px rgba(0,0,0,.12)}
+.v3d-stat{display:flex;flex-direction:column;align-items:center;text-align:center}
+.v3d-stat b{font-size:17px;letter-spacing:-.01em}
+.v3d-stat small{font-size:12px;color:var(--text-2)}
+.v3d-stat em{font-style:normal;font-size:11px;color:var(--text-3)}
+.v3d-stat.last b{color:var(--green-text)}
+.v3d-cut{display:flex;flex-direction:column;align-items:center;text-align:center;font-size:12px}
+.v3d-cut>span{display:contents}
+.v3d-cut small{font-size:11px;color:var(--text-3);max-width:180px;white-space:normal}
+.v3d-cut.t-red,.v3d-cut.t-red b{color:var(--red-text)}
+.v3d-cut.t-orange,.v3d-cut.t-orange b{color:var(--orange-text)}
+.v3d-cut.t-grey,.v3d-cut.t-grey b{color:var(--text-3)}
+.v3d-cut.t-grey small{display:none}
+.v3d-tip{position:absolute;left:0;top:0;z-index:2;pointer-events:none;max-width:290px;padding:9px 12px;border-radius:12px;
+  background:var(--elevated);box-shadow:var(--shadow-overlay);font-size:12px;line-height:1.55;color:var(--text)}
+.v3d-tip b{font-weight:600}
+.v3d-tip .muted{color:var(--text-2)}
+.v3d-hint{position:absolute;left:50%;bottom:12px;transform:translateX(-50%);padding:6px 12px;border-radius:var(--r-pill);
+  background:var(--scrim);color:#fff;font-size:12px;pointer-events:none;white-space:nowrap}
+.v3d-bar{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:0 0 10px}
+.v3d.vertical{height:580px}.v3d.short.vertical{height:560px}
+.v3d.vertical .v3d-stat{align-items:flex-start;text-align:left}
+.v3d.vertical .v3d-cut{align-items:flex-end;text-align:right}
+.v3d.vertical .v3d-crowd{align-items:center;text-align:center}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]) .v3d{--st-a:#2b2b30;--st-b:#131315}}
+:root[data-theme="dark"] .v3d{--st-a:#2b2b30;--st-b:#131315}
+@media(max-width:680px){
+  .v3d{height:360px}.v3d.short{height:300px}
+  .v3d-stat b{font-size:14px}.v3d-stat small{font-size:10px}.v3d-stat em{display:none}
+  .v3d-cut{font-size:10px}.v3d-cut small,.v3d-cut.t-grey{display:none}
+  .v3d-scene{font-size:10px}
+  .v3d.vertical .v3d-stat em{display:block}
+  .v3d.vertical .v3d-cut small{display:block;max-width:118px}
+  .v3d.vertical .v3d-cut.t-grey{display:flex}.v3d.vertical .v3d-cut.t-grey small{display:none}
+  .v3d.vertical .v3d-scene{font-size:11px}
+}
+
 /* ---------- 动效 ---------- */
 @keyframes tk-shimmer{from{background-position:150% 0}to{background-position:-50% 0}}
 @keyframes tk-pulse{0%,100%{opacity:1}50%{opacity:.35}}

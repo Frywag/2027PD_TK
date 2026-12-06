@@ -940,7 +940,8 @@ export function createApp(config, overrides = {}) {
       res.writeHead(404); return res.end('Not found');
     }
     const relative = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-    if (serveStatic(req, res, paths.public, relative)) return undefined;
+    // vendor/ 下的第三方库目录名带版本号，内容不会变，浏览器缓存一年
+    if (serveStatic(req, res, paths.public, relative, relative.startsWith('vendor/') ? { cache: 'public, max-age=31536000, immutable' } : undefined)) return undefined;
     res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
     return res.end('Not found');
   }

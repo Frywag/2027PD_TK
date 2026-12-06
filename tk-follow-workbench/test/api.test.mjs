@@ -64,6 +64,19 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   const admin = client(base);
   const member = client(base);
   const anon = client(base);
+
+  // 立体视图：viz3d.js 正常缓存；它引的 Three.js 在 vendor/ 里（目录名带版本号，缓存一年）
+  const viz = await fetch(`${base}/viz3d.js`);
+  assert.equal(viz.status, 200);
+  assert.match(viz.headers.get('content-type'), /javascript/);
+  assert.equal(viz.headers.get('cache-control'), 'no-cache');
+  const vendorPath = (await viz.text()).match(/from '\.\/(vendor\/[^']+)'/)?.[1];
+  assert.ok(vendorPath, 'viz3d.js 应该用相对路径引 vendor/ 里的 three');
+  const three = await fetch(`${base}/${vendorPath}`);
+  assert.equal(three.status, 200);
+  assert.match(three.headers.get('cache-control'), /immutable/);
+  assert.match(await three.text(), /from"\.\/three\.core\.min\.js"/);
+  assert.equal((await fetch(`${base}/${vendorPath.replace('three.module.min.js', 'three.core.min.js')}`)).status, 200);
   const settle = async (projectId, ms = 15000) => {
     const start = Date.now();
     await wait(100);
