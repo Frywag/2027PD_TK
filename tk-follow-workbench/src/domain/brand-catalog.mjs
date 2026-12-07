@@ -20,6 +20,9 @@ export function isDress(p = {}) {
   return DRESS_WORDS.test(tags) && !NOT_DRESS.test(`${title} ${type}`);
 }
 
+/** 只有款名时（浏览器读类目页）：不是礼品卡 / 配饰 / 上衣等就算连衣裙（类目页本来就是连衣裙类目）。 */
+export const looksLikeDress = (title = '') => !NOT_PRODUCT.test(title) && (DRESS_WORDS.test(title) || !NOT_DRESS.test(title));
+
 // ---------------------------------------------------------------- 识别类目
 const GOOD_HANDLES = ['dresses', 'all-dresses', 'womens-dresses', 'women-dresses', 'all-women-dresses', 'shop-dresses', 'dresses-all', 'clothing-dresses', 'dress', 'shop-all-dresses', 'the-dress-shop', 'dresses-1', 'all-dresses-1'];
 const BAD_COLLECTION = /sale|off\b|% ?off|under|clearance|outlet|archive|final|black-?friday|cyber|flash|gift|swatch|facebook|google|feed|okendo|grouping|baby|kid|girl|toddler|mini-me|mommy|matching|(?:^|[-\s])mens?(?:[-\s]|$)|bundle|preorder|pre-order|restock|back-in-stock|wholesale|sample|(?:^|-)test|hidden|do-not|klaviyo|rebuy|upsell|nap-dress-shop|edit\b|edit-|-edit|with-|inspired|swatches|\d{2,}/i;

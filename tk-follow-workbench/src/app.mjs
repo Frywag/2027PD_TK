@@ -371,8 +371,16 @@ export function createApp(config, overrides = {}) {
     const brand = need(repo.getBrand(ctx.params.id), '品牌不存在');
     const body = await jsonBody(ctx.req);
     const site = { ...(brand.meta?.site || {}) };
-    if (body.clear) { delete site.manual; }
-    else {
+    if (body.clear) { delete site.manual; delete site.listingManual; }
+    else if (body.listUrl != null) {
+      // 浏览器路线：连衣裙类目页地址（翻页参数可选：page / p / 留空 = 只滚动加载）
+      let url;
+      try { url = new URL(String(body.listUrl).trim()); } catch { throw badRequest('类目页地址要是完整链接，例如 https://www.example.com/dresses'); }
+      if (!/^https?:$/.test(url.protocol)) throw badRequest('类目页地址要是 http(s) 链接');
+      const pageParam = String(body.pageParam ?? '').trim();
+      if (pageParam && !/^[A-Za-z_][\w-]{0,20}$/.test(pageParam)) throw badRequest('翻页参数只填参数名，例如 page');
+      Object.assign(site, { listing: { listUrl: url.toString(), pageParam, pages: Math.max(1, Math.min(60, Number(body.pages) || (pageParam ? 10 : 1))), scrolls: 8 }, listingManual: true, route: site.route === 'http' ? 'http' : 'browser' });
+    } else {
       const handle = String(body.handle || '').trim().replace(/^.*\/collections\//, '').replace(/[/?#].*$/, '');
       if (!/^[a-z0-9][a-z0-9-]*$/i.test(handle)) throw badRequest('类目要填 Shopify 类目 handle，例如 dresses（官网类目页地址 /collections/ 后面那段）');
       Object.assign(site, { collection: { handle, title: body.title || handle, count: null }, manual: true });

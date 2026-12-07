@@ -100,13 +100,16 @@ function siteCell(b) {
   const cat = b.meta?.catalog;
   const run = b.lastRun;
   if (!site) return h('span.muted', b.url ? '还没识别（点「采集」会先识别）' : '没填官网地址');
-  const ok = site.platform === 'shopify' && site.collection && !site.blocked;
-  const label = site.blocked ? `被拦 · ${site.blocked}` : site.platform === 'shopify' ? (site.collection ? 'Shopify' : 'Shopify · 没找到类目') : `${site.platform || '未知平台'} · 要走浏览器`;
+  const http = site.route === 'http' || (!site.route && site.platform === 'shopify' && site.collection && !site.blocked);
+  const browser = !http && site.listing?.listUrl;
+  const ok = http || browser;
+  const label = http ? 'Shopify 直连' : browser ? `浏览器路线${site.blocked ? ` · 直连被拦 ${site.blocked}` : ''}` : site.blocked ? `被拦 · ${site.blocked}` : `${site.platform || '未知平台'} · 缺类目页`;
+  const link = http && site.collection ? h('a.small', { href: `${site.origin}/collections/${site.collection.handle}`, target: '_blank', rel: 'noreferrer', title: `${site.collection.title}${site.manual ? '（人工指定）' : ''}` }, site.collection.handle)
+    : browser ? h('a.small', { href: site.listing.listUrl, target: '_blank', rel: 'noreferrer', title: site.listingManual ? '人工填的类目页' : '已知的类目页' }, new URL(site.listing.listUrl).pathname.replace(/\/$/, '') || '/') : null;
   return [
-    h('div.site-line', h(`span.tag.${site.blocked ? 'red' : ok ? 'green' : 'orange'}`, { title: site.note || '' }, label),
-      site.collection ? h('a.small', { href: `${site.origin}/collections/${site.collection.handle}`, target: '_blank', rel: 'noreferrer', title: `${site.collection.title}${site.manual ? '（人工指定）' : ''}` }, site.collection.handle) : null,
-      site.platform === 'shopify' ? h('button.btn.small.ghost', { title: '改连衣裙类目', onclick: () => editCollection(b) }, '改') : null),
-    cat ? h('div', `${cat.products} 款 · 有货 ${cat.available}${cat.ranked ? ` · 畅销序 ${cat.ranked}` : ''}${cat.currency && cat.currency !== 'USD' ? ` · ${cat.currency}` : ''}`) : null,
+    h('div.site-line', h(`span.tag.${http ? 'green' : browser ? 'blue' : site.blocked ? 'red' : 'orange'}`, { title: site.note || '' }, label), link,
+      h('button.btn.small.ghost', { title: http ? '改连衣裙类目' : '填连衣裙类目页地址', onclick: () => (http || (site.platform === 'shopify' && !site.blocked) ? editCollection(b) : editListing(b)) }, '改')),
+    cat ? h('div', `${cat.products} 款${cat.sizes === false ? '' : ` · 有货 ${cat.available}`}${cat.ranked ? ` · 畅销序 ${cat.ranked}` : ''}${cat.currency && cat.currency !== 'USD' ? ` · ${cat.currency} 价` : ''}`) : null,
     run ? h('div.muted', `${TK.ago(run.finishedAt || run.startedAt)}${RUN[run.status] || run.status}${Object.keys(run.counts || {}).length ? ` · ${countsText(run.counts)}` : run.note === 'first' ? ' · 第一次，建底' : run.status === 'done' ? ' · 没有变化' : ''}`) : null,
     site.note && !ok ? h('div.muted', site.note) : null,
   ];
@@ -122,6 +125,21 @@ function editCollection(b) {
     h('div.row', h('button.btn.primary', '保存'), site.manual ? h('button.btn.ghost', { type: 'button', onclick: act(null, async () => { await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { clear: true } }); m.close(); toast('改回自动识别，下次「识别官网」生效'); load(); }) }, '改回自动识别') : null));
   const m = TK.modal(`${b.name} · 连衣裙类目`, form);
   form.onsubmit = act(null, async (e) => { e.preventDefault(); await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { handle: input.value } }); m.close(); toast('已保存，下次采集用这个类目'); load(); });
+}
+
+function editListing(b) {
+  const site = b.meta?.site || {};
+  const l = site.listing || {};
+  const url = h('input', { name: 'listUrl', value: l.listUrl || '', placeholder: 'https://www.example.com/dresses', required: true });
+  const param = h('input', { name: 'pageParam', value: l.pageParam || '', placeholder: '例如 page；留空 = 只滚动加载' });
+  const pages = h('input', { name: 'pages', type: 'number', min: 1, max: 60, value: l.pages || 10 });
+  const form = h('form.col',
+    h('p.small.muted', '这个品牌服务器直连读不了（被拦或不是 Shopify），由主机上的 Ego Lite 打开下面这个连衣裙类目页，在页面里读款名、价格、主图。浏览器里第一次打开如果要过验证，先在 Ego Lite 里手动过一次。'),
+    h('label.field', h('span', '连衣裙类目页地址'), url),
+    h('div.row', h('label.field.grow', h('span', '翻页参数'), param), h('label.field', h('span', '最多几页'), pages)),
+    h('div.row', h('button.btn.primary', '保存'), site.listingManual ? h('button.btn.ghost', { type: 'button', onclick: act(null, async () => { await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { clear: true } }); m.close(); toast('改回自动，下次「识别官网」生效'); load(); }) }, '改回自动') : null));
+  const m = TK.modal(`${b.name} · 浏览器路线`, form);
+  form.onsubmit = act(null, async (e) => { e.preventDefault(); await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { listUrl: url.value, pageParam: param.value, pages: Number(pages.value) } }); m.close(); toast('已保存，下次采集用这个类目页'); load(); });
 }
 
 function renderMonitor(cfg = {}) {

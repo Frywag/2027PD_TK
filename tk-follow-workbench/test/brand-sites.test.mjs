@@ -7,6 +7,9 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { isDress, pickDressCollection, sizesOf, normalizeShopify, diffSnapshots, heatOf, snapshotOf, blockedBy, medianOf } from '../src/domain/brand-catalog.mjs';
 import { createBrandSites, siteBase } from '../src/providers/brand-sites.mjs';
+import { catalogExtractor, normalizeBrowserItem, pageUrl } from '../src/providers/brand-browser.mjs';
+import { createEgoAdapter, buildActionScript } from '../src/providers/ego-adapter.mjs';
+import { createRequire } from 'node:module';
 import { loadConfig } from '../src/config.mjs';
 import { createApp } from '../src/app.mjs';
 
@@ -186,4 +189,137 @@ test('官网采集与监控：识别类目 → 采集建底 → 再采比出变�
   assert.deepEqual([...job.params.brandIds].sort(), [brand.id, other.id].sort());
   assert.equal(app.tickBrandMonitor(new Date(2026, 11, 8, 18, 0)), null);
   await settle();
+});
+
+test('浏览器路线：Ego 读类目页（翻页、只认连衣裙）、Shopify 直连中途被拦自动改走浏览器、人工填类目页', async (t) => {
+  let shopBlocked = false;
+  const catalog = new Map(['maren-midi', 'iris-maxi', 'olive-mini'].map((h) => [h, product(h)]));
+  const shop = fakeShop(catalog);
+  const fetchImpl = (url, init) => {
+    const u = new URL(url);
+    if (u.host === 'walled.example.com') return Promise.resolve(new Response('<title>Just a moment...</title>', { status: 403 }));
+    if (shopBlocked && /products\.json/.test(u.pathname) && u.pathname !== '/products.json') return Promise.resolve(new Response('<title>Just a moment...</title>', { status: 403 }));
+    return shop.fetchImpl(url, init);
+  };
+  const egoCalls = [];
+  const ego = createEgoAdapter({
+    execute: async (action, payload) => {
+      egoCalls.push({ action, payload });
+      assert.equal(action, 'brand-catalog');
+      if (payload.shopifyHandle) return { ok: true, pages: [{ n: 1, via: 'dom', items: [] }], shopify: { products: [...catalog.values(), product('gift', { title: 'Digital Gift Card', type: 'Gift Card' })] } };
+      const tile = (n) => ({ id: `s${n}`, title: n === 3 ? 'Linen Top' : `Walled Dress ${n}`, url: `https://walled.example.com/shop/walled-dress-${n}?color=01`, price: 100 + n * 50, compareAt: n === 2 ? 400 : null, currency: 'USD', image: `https://img.example.com/${n}.jpg` });
+      return { ok: true, pages: [{ n: 1, via: 'urbn', items: [tile(1), tile(2)] }, { n: 2, via: 'urbn', items: [tile(3)] }] };
+    },
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-brand2-'));
+  const app = createApp(loadConfig({ DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), PORT: '0', TRUST_LOOPBACK: '1' }), { notify: () => {}, ego, brandSites: createBrandSites({ fetchImpl, paceMs: 0, retries: 0 }) });
+  app.start();
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  t.after(async () => { app.stop(); await new Promise((r) => app.server.close(r)); app.store.close(); });
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const api = async (path, body, method = body ? 'POST' : 'GET') => {
+    const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const j = await r.json();
+    if (!r.ok) { const e = new Error(`${path} ${r.status} ${j.error}`); e.status = r.status; throw e; }
+    return j;
+  };
+  const settle = async () => { for (let i = 0; i < 200; i++) { const { jobs } = await api('/api/jobs?status=queued,running'); if (!jobs.length) return; await new Promise((r) => setTimeout(r, 50)); } };
+  const { brand: walled } = await api('/api/brands', { name: 'Walled Garden', url: 'https://walled.example.com', medianPrice: 300, status: 'target' });
+  const { brand: shopBrand } = await api('/api/brands', { name: 'Demo Atelier', url: 'https://shop.example.com', medianPrice: 260, status: 'target' });
+
+  // 被拦、没有已知类目页：跳过并说明；填了类目页地址后走浏览器路线
+  await api('/api/brands/collect', { brandIds: [walled.id] });
+  await settle();
+  let b = (await api('/api/brands')).brands.find((x) => x.id === walled.id);
+  assert.equal(b.lastRun.status, 'blocked');
+  assert.match(b.meta.site.note, /填连衣裙类目页地址/);
+  await assert.rejects(api(`/api/brands/${walled.id}/site`, { listUrl: 'not a url' }, 'PUT'), (e) => e.status === 400);
+  const saved = await api(`/api/brands/${walled.id}/site`, { listUrl: 'https://walled.example.com/dresses/', pageParam: 'page', pages: 5 }, 'PUT');
+  assert.equal(saved.brand.meta.site.route, 'browser');
+  const job = (await api('/api/brands/collect', { brandIds: [walled.id] })).job;
+  await settle();
+  const j = (await api(`/api/jobs/${job.id}`)).job;
+  assert.equal(j.status, 'done', j.error);
+  assert.match(j.message, /Walled Garden 2 款/);
+  const call = egoCalls.at(-1).payload;
+  assert.equal(call.url, 'https://walled.example.com/dresses/');
+  assert.equal(call.pageParam, 'page');
+  assert.match(call.taskSpace, /-brands$/);
+  b = (await api('/api/brands')).brands.find((x) => x.id === walled.id);
+  assert.equal(b.meta.catalog.method, 'browser-urbn');
+  assert.equal(b.meta.catalog.sizes, false);
+  assert.equal(b.medianPrice, 275);
+  const cat = await api(`/api/brands/${walled.id}/catalog`);
+  assert.deepEqual(cat.products.map((x) => x.externalId).sort(), ['https://walled.example.com/shop/walled-dress-1', 'https://walled.example.com/shop/walled-dress-2']);
+
+  // Shopify 站：第一次直连；之后直连被拦 → 自动改走浏览器、在页面里调 products.json（仍有尺码）
+  await api('/api/brands/collect', { brandIds: [shopBrand.id] });
+  await settle();
+  shopBlocked = true;
+  catalog.get('maren-midi').variants.forEach((v) => { v.price = '150.00'; });
+  const j2 = (await api('/api/brands/collect', { brandIds: [shopBrand.id] })).job;
+  await settle();
+  assert.equal((await api(`/api/jobs/${j2.id}`)).job.status, 'done');
+  assert.equal(egoCalls.at(-1).payload.shopifyHandle, 'dresses');
+  b = (await api('/api/brands')).brands.find((x) => x.id === shopBrand.id);
+  assert.equal(b.meta.site.route, 'browser');
+  assert.equal(b.meta.catalog.method, 'browser-shopify');
+  assert.equal(b.meta.catalog.products, 3);
+  const mon = await api(`/api/brands/monitor?brandId=${shopBrand.id}`);
+  assert.deepEqual(mon.events.map((e) => e.kind), ['price_down']);
+});
+
+test('浏览器动作脚本能拼出来；翻页地址、去掉参数的链接', () => {
+  const script = buildActionScript('brand-catalog', { taskSpace: 'tkf-brands', url: 'https://www.example.com/dresses', pages: 3, pageParam: 'p', cookies: [{ name: 'a', value: 'b' }] });
+  assert.doesNotThrow(() => new Function(`return (async () => {${script}})`));
+  assert.equal(pageUrl('https://x.example.com/dresses?sort=new', 'p', 3), 'https://x.example.com/dresses?sort=new&p=3');
+  assert.equal(pageUrl('https://x.example.com/dresses', 'p', 1), 'https://x.example.com/dresses');
+  const it = normalizeBrowserItem({ title: ' Ava Dress ', url: 'https://x.example.com/shop/ava-dress/?color=01#top', price: 150, compareAt: 200, currency: 'CNY', image: 'https://i/1.jpg' }, { via: 'dom' });
+  assert.equal(it.externalId, 'https://x.example.com/shop/ava-dress');
+  assert.equal(it.regularPrice, 200);
+  assert.equal(it.currency, 'CNY');
+});
+
+// 页面提取器在真浏览器里跑（这台机器有 Playwright 的 Chromium 才跑，没有就跳过）
+let chromium = null;
+try { chromium = createRequire(import.meta.url)('playwright').chromium; } catch { chromium = null; }
+test('页面提取器：URBN 状态、JSON-LD 列表、通用商品格子（导航、礼品卡不算；懒加载图片、划线价、人民币价）', { skip: !chromium && '没有 Playwright' }, async (t) => {
+  let browser;
+  try { browser = await chromium.launch(); } catch (error) { t.skip(`Chromium 起不来：${error.message}`); return; }
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const run = async (html, url = 'https://shop.example.com/dresses') => {
+    await page.route('**/*', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: html }));
+    await page.goto(url);
+    return page.evaluate(`(${catalogExtractor})({})`);
+  };
+  const urbn = await run(`<html><body><script>window.urbnInitialPiniaState = ${JSON.stringify({ category: { pages: { 1: { wrapper: { tiles: [
+    { product: { styleNumber: '901', displayName: 'Ana Midi Dress', productSlug: 'ana-midi-dress', defaultColorCode: '010' }, skuInfo: { listPriceLow: 168, salePriceLow: 119.95, markdownState: 'MARKDOWN', hasAvailableSku: true }, faceOutImage: 'https://img.example.com/901_010_b' },
+    { product: { styleNumber: '902', displayName: 'Bea Slip Dress', productSlug: 'bea-slip-dress', defaultColorCode: '020' }, skuInfo: { listPriceLow: 128, hasAvailableSku: false } },
+  ] } } } } })};</script></body></html>`, 'https://www.anthropologie.com/dresses');
+  assert.equal(urbn.via, 'urbn');
+  assert.deepEqual(urbn.items.map((x) => [x.title, x.price, x.compareAt, x.available]), [['Ana Midi Dress', 119.95, 168, true], ['Bea Slip Dress', 128, null, false]]);
+  assert.equal(urbn.items[0].url, 'https://www.anthropologie.com/shop/ana-midi-dress');
+
+  const ld = await run(`<script type="application/ld+json">${JSON.stringify({ '@type': 'ItemList', itemListElement: Array.from({ length: 6 }, (_, i) => ({ '@type': 'ListItem', item: { '@type': 'Product', name: `Dress ${i}`, url: `/p/dress-${i}`, image: `/i/${i}.jpg`, offers: { price: String(200 + i), priceCurrency: 'USD', availability: 'https://schema.org/InStock' } } })) })}</script>`);
+  assert.equal(ld.via, 'jsonld');
+  assert.equal(ld.items.length, 6);
+  assert.equal(ld.items[0].url, 'https://shop.example.com/p/dress-0');
+
+  const tiles = Array.from({ length: 3 }, (_, i) => `<li class="product-card"><a href="/products/ella-dress-${i}?variant=1"><img src="data:image/gif;base64,R0lGOD" data-src="//cdn.example.com/ella-${i}.jpg" alt="model wearing a dress"></a>
+    <a href="/products/ella-dress-${i}"><h3 class="card__heading">Ella Dress ${i}</h3></a><span class="price"><s>$${300 + i}.00</s> $${200 + i}.00</span></li>`).join('');
+  const grid = await run(`<nav><a href="/pages/featured-edits.html"><img src="/nav.jpg"> Shop $100 gift ideas</a></nav><ul class="grid">${tiles}
+    <li><a href="/products/gift-card"><img src="/g.jpg"></a><a href="/products/gift-card">Gift Card</a> $50.00</li>
+    <li><a href="/products/rosa-dress"><img src="/rosa.jpg"></a><a href="/products/rosa-dress">Rosa Dress</a> <span>¥1,299.00</span></li></ul>`);
+  assert.equal(grid.via, 'dom');
+  const ella = grid.items.find((x) => x.title === 'Ella Dress 0');
+  assert.deepEqual([ella.url, ella.price, ella.compareAt, ella.image], ['https://shop.example.com/products/ella-dress-0', 200, 300, 'https://cdn.example.com/ella-0.jpg']);
+  assert.ok(!grid.items.some((x) => /featured/.test(x.url)));
+  const rosa = grid.items.find((x) => x.title === 'Rosa Dress');
+  assert.deepEqual([rosa.price, rosa.currency], [1299, 'CNY']);
+  // 礼品卡由服务端按款名筛掉（looksLikeDress）
+  assert.ok(grid.items.some((x) => x.title === 'Gift Card'));
+
+  const blocked = await run('<html><head><title>Just a moment...</title></head><body></body></html>');
+  assert.equal(blocked.blocked, 'Cloudflare');
 });

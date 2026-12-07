@@ -2,6 +2,7 @@
 // 每个浏览器动作起一次 `ego-browser nodejs`，脚本从 stdin 进，最后一行带固定前缀的 JSON 回传；
 // 同一个任务空间（窗口）的动作排队，不同窗口并行；窗口只开在账号绑定的浏览器配置里；
 // 后台任务不抢人正在用的窗口。动作本身换成了 Echotik 的榜单、以图搜款、素材、销量趋势。
+import { catalogExtractor, shopifyInPage } from './brand-browser.mjs';
 import { spawn } from 'node:child_process';
 import { echotikKitFactory, echotikGate, compactEchotikProduct, echotikApiState, readEchotikTable, monthlyFromDaily, triggerPageRequest, fetchProductPage } from './echotik-page.mjs';
 import { buildDetailScript, ITEM_MARKER, LOG_MARKER } from './echotik-detail.mjs';
@@ -309,6 +310,64 @@ for (const pid of payload.productIds || []) {
 }
 result.items = items;
 `,
+  // 品牌官网（服务器直连被拦 / 不是 Shopify）：真实浏览器打开连衣裙类目页，在页面里读商品；按翻页参数翻页、滚动加载，
+  // 某一页没有新款就停。Shopify 站（直连被拦）再在页面里调 products.json 拿完整数据（尺码有货）。用完关掉这个站的标签。
+  'brand-catalog': () => `
+const extractorSource = ${JSON.stringify(String(catalogExtractor))};
+const shopSource = ${JSON.stringify(String(shopifyInPage))};
+const origin = new URL(payload.url).origin;
+const pageUrlOf = (n) => { if (!payload.pageParam || n <= 1) return payload.url; const u = new URL(payload.url); u.searchParams.set(payload.pageParam, String(n)); return u.toString(); };
+const pages = [];
+const seen = new Set();
+// Cloudflare 的“Just a moment”是脚本挑战，真实浏览器里几秒后自己过：等一会儿再看（最多约 20 秒）
+async function passChallenge() {
+  for (let k = 0; k < 8; k++) {
+    const t = String((await js('document.title')) || '');
+    if (!/^Just a moment|Checking your browser|Please wait/i.test(t)) return;
+    await wait(2.5);
+  }
+}
+async function readPage() {
+  await passChallenge();
+  for (let s = 0; s < (payload.scrolls == null ? 8 : payload.scrolls); s++) { await js('window.scrollBy(0, Math.max(900, innerHeight))'); await wait(0.7); }
+  return (await js('(' + extractorSource + ')(' + JSON.stringify({ productPattern: payload.productPattern || '' }) + ')')) || {};
+}
+for (let n = 1; n <= (payload.pages || 1); n++) {
+  const url = pageUrlOf(n);
+  let r;
+  if (n === 1) {
+    await openOrReuseTab(url, { wait: true, timeout: 45 });
+    await wait(2.5);
+    r = await readPage();
+    // 价格不是美元（站点按出口 IP 换了币种）且有锁币种的 Cookie：写上再刷新一次（美元就不刷新，免得触发人机验证）
+    if ((payload.cookies || []).length && (r.items || []).some((it) => it.currency && it.currency !== 'USD')) {
+      await js('(' + ((list) => { for (const c of list) document.cookie = c.name + '=' + c.value + '; path=/; max-age=31536000'; return true; }) + ')(' + JSON.stringify(payload.cookies) + ')');
+      await gotoAndWait(url, { timeout: 45, settle: 2 });
+      const again = await readPage();
+      if ((again.items || []).length) r = again;
+    }
+  } else {
+    await gotoAndWait(url, { timeout: 45, settle: 2 });
+    r = await readPage();
+  }
+  const fresh = (r.items || []).filter((it) => it && it.url && !seen.has(it.url));
+  for (const it of fresh) seen.add(it.url);
+  pages.push({ n, url: r.url || url, title: r.title || '', blocked: r.blocked || '', via: r.via || '', items: fresh });
+  if (r.blocked || !fresh.length) break;
+}
+result.pages = pages;
+if (payload.shopifyHandle && !(pages[0] && pages[0].blocked)) {
+  await js('(' + shopSource + ')(' + JSON.stringify(payload.shopifyHandle) + ')');
+  let st = null;
+  for (let i = 0; i < 360; i++) {
+    st = await js('window.__tkfShop ? { state: window.__tkfShop.state, n: window.__tkfShop.n, error: window.__tkfShop.error } : null');
+    if (st && st.state !== 'running') break;
+    await wait(0.5);
+  }
+  result.shopify = st && st.state === 'done' ? { products: await js('window.__tkfShop.value') } : { error: (st && (st.error || st.state)) || 'timeout' };
+}
+try { for (const t of await safeTabs()) if (tabUrlOf(t).startsWith(origin) && typeof closeTab === 'function') await closeTab(tabIdOf(t)); } catch (_) {}
+`,
 };
 
 export function buildActionScript(action, payload = {}) {
@@ -442,6 +501,8 @@ export function createEgoAdapter({
     echotikRanking: (o) => run('echotik-ranking', o, { timeoutMs: 60_000 + (o.pages || 1) * 45_000 }),
     echotikImageSearch: (o) => run('echotik-image-search', o, { timeoutMs: 240_000 }),
     echotikProductMedia: (o) => run('echotik-product-media', o, { timeoutMs: 60_000 + (o.productIds || []).length * 90_000 }),
+    // 品牌官网类目页：每页约 30 秒，Shopify 页内接口再给 3 分钟
+    brandCatalog: (o) => run('brand-catalog', o, { timeoutMs: 90_000 + (o.pages || 1) * 40_000 + (o.shopifyHandle ? 180_000 : 0) }),
     // 详情页 UI 采集一批：每款约 90 秒 + 60 秒余量；onItem(item) 每采完一款回调一次（服务端当场落库）
     echotikDetail: (o, { onItem = null, onLog = null, itemTimeoutMs = 90_000 } = {}) => run('echotik-detail', o, { timeoutMs: 60_000 + (o.targets || []).length * itemTimeoutMs, onItem, onLog }),
   };

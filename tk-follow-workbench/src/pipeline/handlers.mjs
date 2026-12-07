@@ -15,7 +15,8 @@ import { evaluateProduct, funnelSummary, funnelCoreOf, MATRIX_BRAND, MATRIX_ROUN
 import { buildMatrix, matrixParams } from '../domain/matrix.mjs';
 import { normalizeProduct, rankAndFilter } from '../domain/products.mjs';
 import { parseBrandProducts, median } from '../domain/brands.mjs';
-import { snapshotOf, diffSnapshots, medianOf, EVENT_KINDS } from '../domain/brand-catalog.mjs';
+import { snapshotOf, diffSnapshots, medianOf, EVENT_KINDS, isDress, looksLikeDress, normalizeShopify } from '../domain/brand-catalog.mjs';
+import { KNOWN_LISTINGS, normalizeBrowserItem } from '../providers/brand-browser.mjs';
 import { createBrandSites, SiteBlocked } from '../providers/brand-sites.mjs';
 import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
 import { buildDossier, copyPrompt, templateCopy, complianceCheck } from '../domain/copywriting.mjs';
@@ -318,6 +319,15 @@ export function registerHandlers(runner, deps) {
     const found = await sites.probe(brand.url, { signal: ctx.signal });
     const old = brand.meta?.site || {};
     const site = { ...found, publicBase: found.origin, ...(old.manual && old.collection ? { collection: old.collection, manual: true } : {}) };
+    // 直连读不了（被拦 / 不是 Shopify）：走浏览器路线，类目页地址用已知的或人工填的
+    const http = site.platform === 'shopify' && site.collection && !site.blocked;
+    const listing = old.listingManual ? old.listing : KNOWN_LISTINGS[new URL(site.origin).host] || null;
+    site.listing = listing;
+    site.listingManual = Boolean(old.listingManual);
+    site.route = http ? 'http' : listing?.listUrl ? 'browser' : '';
+    if (!http) site.note = listing?.listUrl
+      ? `${site.blocked ? `服务器直连被拦（${site.blocked}）` : `不是 Shopify 站（${site.platform || '未知平台'}）`}，用主机上的 Ego Lite 浏览器读类目页`
+      : `${site.note}；在「改」里填连衣裙类目页地址后走浏览器路线`;
     repo.upsertBrand({ id: brand.id, meta: { ...(repo.getBrand(brand.id).meta || {}), site } });
     ctx.log(`${brand.name}：${site.platform || '未知平台'}${site.collection ? `，连衣裙类目 ${site.collection.handle}（${site.collection.title}）` : ''}${site.currency ? `，币种 ${site.currency}` : ''}${site.note ? `；${site.note}` : ''}`, site.blocked || !site.collection ? 'WARN' : 'INFO');
     return site;
@@ -349,37 +359,82 @@ export function registerHandlers(runner, deps) {
    * 采集一个品牌的官网连衣裙目录（也是一次监控快照）。返回 { status, products, available, counts, note }。
    * 第一次采集只建底；之后每次和上一次快照比，记下上新 / 下架 / 降价 / 涨价 / 尺码售罄 / 补货。
    */
+  const brandSpaceFor = (job) => {
+    const user = job.createdBy ? store.getUserByUsername(job.createdBy) : null;
+    return user ? `${config.ego.spacePrefix}u-${user.slug}-brands` : `${config.ego.spacePrefix}-brands`;
+  };
+  /** 浏览器路线：Ego Lite 打开类目页读商品（Shopify 站再在页面里调 products.json 拿尺码有货）。返回 { items, skipped, method } 或 { error, blocked }。 */
+  async function collectViaBrowser(ctx, brand, site, listing) {
+    ctx.log(`${brand.name}：用主机上的 Ego Lite 打开 ${listing.listUrl}${listing.pages > 1 ? `（最多 ${listing.pages} 页）` : ''}`);
+    let out;
+    try {
+      out = await ego.brandCatalog({ taskSpace: brandSpaceFor(ctx.job), background: true, url: listing.listUrl, pages: listing.pages || 1, pageParam: listing.pageParam || '', scrolls: listing.scrolls ?? 8, shopifyHandle: listing.shopifyHandle || '', cookies: listing.cookies || [] });
+    } catch (error) {
+      return { error: `浏览器路线没跑通：${error.message}` };
+    }
+    const pages = out?.pages || [];
+    const blocked = pages.find((x) => x.blocked)?.blocked || '';
+    ctx.log(`${brand.name} 浏览器读到：${pages.map((x) => `第 ${x.n} 页 ${x.items.length} 款${x.via ? `（${x.via}）` : ''}${x.blocked ? `，被拦 ${x.blocked}` : ''}`).join('；') || '没有页面'}`);
+    if (listing.shopifyHandle && out?.shopify?.products?.length) {
+      const products = out.shopify.products;
+      const items = products.filter(isDress).map((x) => normalizeShopify(x, { base: site.origin, currency: 'USD', collection: listing.shopifyHandle }));
+      return { items, skipped: products.length - items.length, method: 'browser-shopify' };
+    }
+    if (listing.shopifyHandle && out?.shopify?.error) ctx.log(`${brand.name} 页面里调 products.json 没成：${out.shopify.error}，改用页面上的商品格子`, 'WARN');
+    const raw = pages.flatMap((x) => x.items.map((it) => normalizeBrowserItem(it, { via: x.via })));
+    const items = raw.filter((i) => looksLikeDress(i.title));
+    if (!items.length) return { error: blocked ? `浏览器打开也被拦（${blocked}）：在主机的 Ego Lite 里手动打开一次官网、过了验证再采` : '类目页上没读到商品：核对类目页地址，或者页面改版了', blocked };
+    return { items, skipped: raw.length - items.length, method: `browser-${pages[0]?.via || 'page'}` };
+  }
+
   async function collectBrand(ctx, brand, { bestSellers = true, maxPages = 40 } = {}) {
     let site = brand.meta?.site;
     if (!site?.platform || ctx.params.reprobe) site = await probeBrand(ctx, brand);
-    const runId = repo.startBrandRun(brand.id, { jobId: ctx.job.id, method: site.platform === 'shopify' ? 'shopify-json' : 'none' });
+    const viaBrowser = site.route === 'browser' || (site.route !== 'http' && !(site.platform === 'shopify' && site.collection && !site.blocked));
+    const runId = repo.startBrandRun(brand.id, { jobId: ctx.job.id, method: viaBrowser ? 'browser' : 'shopify-json' });
     const done = (status, extra = {}) => { repo.finishBrandRun(runId, { status, ...extra }); return { status, ...extra }; };
-    if (site.platform !== 'shopify' || !site.collection) {
-      const note = site.note || '还没认出连衣裙类目';
-      ctx.log(`${brand.name}：${note}`, 'WARN');
-      return done(site.blocked ? 'blocked' : 'skipped', { note });
-    }
-    let fetched;
-    try {
-      fetched = await sites.fetchShopify(site, { maxPages, signal: ctx.signal, onPage: (page, n) => ctx.log(`${brand.name} 第 ${page} 页，累计 ${n} 款`) });
-    } catch (error) {
-      if (error instanceof SiteBlocked) {
-        ctx.log(`${brand.name} 被拦：${error.message}`, 'WARN');
-        repo.upsertBrand({ id: brand.id, meta: { ...(repo.getBrand(brand.id).meta || {}), site: { ...site, blocked: error.by || `HTTP ${error.status}`, note: `服务器直连被拦（${error.by || error.status}），要走浏览器路线` } } });
-        return done('blocked', { note: error.message });
-      }
-      throw error;
-    }
-    const items = fetched.items;
-    if (!items.length) return done('empty', { note: `类目 ${site.collection.handle} 里没有连衣裙（跳过 ${fetched.skipped} 款非连衣裙）` });
+    let items;
+    let skipped = 0;
+    let method = 'shopify-json';
     let rankOf = new Map();
-    if (bestSellers) {
+    const browser = async (listing) => {
+      const r = await collectViaBrowser(ctx, brand, site, listing);
+      if (r.error) { ctx.log(`${brand.name}：${r.error}`, 'WARN'); return done(r.blocked ? 'blocked' : 'failed', { note: r.error }); }
+      ({ items, skipped, method } = r);
+      return null;
+    };
+    if (viaBrowser) {
+      if (!site.listing?.listUrl) {
+        const note = site.note || '还没有类目页地址';
+        ctx.log(`${brand.name}：${note}`, 'WARN');
+        return done(site.blocked ? 'blocked' : 'skipped', { note });
+      }
+      const stop = await browser(site.listing);
+      if (stop) return stop;
+    } else {
+      try {
+        const fetched = await sites.fetchShopify(site, { maxPages, signal: ctx.signal, onPage: (page, n) => ctx.log(`${brand.name} 第 ${page} 页，累计 ${n} 款`) });
+        ({ items, skipped } = fetched);
+      } catch (error) {
+        if (!(error instanceof SiteBlocked)) throw error;
+        // Shopify 站直连中途被拦（Cloudflare / 限流）：换浏览器路线，在页面里调同一个接口
+        ctx.log(`${brand.name} 直连被拦：${error.message}，改用浏览器路线`, 'WARN');
+        const listing = { listUrl: `${site.origin}/collections/${site.collection.handle}`, shopifyHandle: site.collection.handle, pages: 1, scrolls: 2 };
+        repo.upsertBrand({ id: brand.id, meta: { ...(repo.getBrand(brand.id).meta || {}), site: { ...site, blocked: error.by || `HTTP ${error.status}`, route: 'browser', listing: site.listingManual ? site.listing : listing } } });
+        const stop = await browser(site.listingManual ? site.listing : listing);
+        if (stop) return stop;
+      }
+    }
+    if (!items.length) return done('empty', { note: `类目里没有连衣裙（跳过 ${skipped} 款非连衣裙）` });
+    if (bestSellers && method === 'shopify-json') {
       try {
         const order = await sites.bestSellers(site, { known: new Set(items.map((i) => i.raw.handle)), signal: ctx.signal });
         rankOf = new Map(order.map((h, i) => [h, i + 1]));
         if (order.length) ctx.log(`${brand.name} 畅销排序读到 ${order.length}/${items.length} 款`);
       } catch (error) { ctx.log(`${brand.name} 畅销排序没读到：${error.message}`, 'WARN'); }
     }
+    const currency = (() => { const c = {}; for (const i of items) c[i.currency || 'USD'] = (c[i.currency || 'USD'] || 0) + 1; return Object.entries(c).sort((a, b) => b[1] - a[1])[0][0]; })();
+    const fetched = { skipped };
     const at = new Date().toISOString();
     const prev = repo.lastBrandSnapshot(brand.id);
     const snaps = items.map((it) => snapshotOf(it, rankOf.get(it.raw.handle) ?? null));
@@ -394,16 +449,17 @@ export function registerHandlers(runner, deps) {
       repo.saveBrandSnapshot(brand.id, runId, snaps, at);
       repo.addBrandEvents(brand.id, runId, events, at);
       const b = repo.getBrand(brand.id);
-      const meta = { ...(b.meta || {}), site: { ...(b.meta?.site || site), blocked: '' }, catalog: { at, products: items.length, available: items.filter((i) => i.available).length, onSale: items.filter((i) => i.onSale).length, median, currency: site.currency || 'USD', ranked: rankOf.size } };
+      const meta = { ...(b.meta || {}), site: { ...(b.meta?.site || site), ...(method === 'shopify-json' ? { blocked: '' } : {}) }, catalog: { at, method, products: items.length, available: items.filter((i) => i.available).length, onSale: items.filter((i) => i.onSale).length, median, currency, ranked: rankOf.size, sizes: method === 'shopify-json' || method === 'browser-shopify' } };
       // 中位价用官网实测的正价中位数（种子清单里的报告值留在 meta.seedMedian；人工改过的不覆盖）
-      const auto = b.meta?.medianSource !== 'manual' && median != null && (site.currency || 'USD') === 'USD';
+      const auto = b.meta?.medianSource !== 'manual' && median != null && currency === 'USD' && (method !== 'shopify-json' || (site.currency || 'USD') === 'USD');
       if (auto && b.meta?.seedMedian == null && b.medianPrice != null) meta.seedMedian = b.medianPrice;
       if (auto) { meta.medianSource = 'site'; meta.productMedian = median; }
       repo.upsertBrand({ id: brand.id, priceMin: Math.min(...regular), priceMax: Math.max(...regular), ...(auto ? { medianPrice: median } : {}), meta });
     });
     const counts = countEvents(events);
     const available = items.filter((i) => i.available).length;
-    ctx.log(`${brand.name}：${items.length} 款（有货 ${available}，跳过非连衣裙 ${fetched.skipped}），正价中位 $${median}${prev.size ? `；比上次：${eventLine(counts) || '没有变化'}` : '；第一次采集，建好底，下次开始记变化'}${gone.length && !prev.size ? `；${gone.length} 款之前在、这次没看到` : ''}`);
+    if (currency !== 'USD') ctx.log(`${brand.name} 价格是 ${currency}（官网按主机出口 IP 换了币种），中位价不更新`, 'WARN');
+    ctx.log(`${brand.name}：${items.length} 款（${method === 'shopify-json' ? '' : '浏览器路线，'}有货 ${available}，跳过非连衣裙 ${fetched.skipped}），正价中位 ${currency === 'USD' ? '$' : `${currency} `}${median}${prev.size ? `；比上次：${eventLine(counts) || '没有变化'}` : '；第一次采集，建好底，下次开始记变化'}${gone.length && !prev.size ? `；${gone.length} 款之前在、这次没看到` : ''}`);
     return done('done', { products: items.length, available, counts, note: prev.size ? '' : 'first' });
   }
 
@@ -422,7 +478,7 @@ export function registerHandlers(runner, deps) {
           const r = await collectBrand(ctx, brand, { bestSellers: ctx.params.bestSellers !== false, maxPages: Number(ctx.params.maxPages) || 40 });
           const added = (repo.brandStats()[brand.id]?.products || 0) - before;
           if (added > 0) fresh.push(brand.id);
-          parts.push(r.status === 'done' ? `${brand.name} ${r.products} 款${r.counts && Object.keys(r.counts).length ? `（${eventLine(r.counts)}）` : ''}` : `${brand.name} ${r.status === 'blocked' ? '被拦' : '跳过'}`);
+          parts.push(r.status === 'done' ? `${brand.name} ${r.products} 款${r.counts && Object.keys(r.counts).length ? `（${eventLine(r.counts)}）` : ''}` : `${brand.name} ${{ blocked: '被拦', failed: '没采到', empty: '没有连衣裙' }[r.status] || '跳过'}`);
         } catch (error) {
           if (ctx.signal?.aborted) throw error;
           ctx.log(`${brand.name} 采集失败：${error.message}`, 'ERROR');
