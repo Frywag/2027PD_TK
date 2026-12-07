@@ -83,8 +83,13 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
       // 矩阵建过、且之后没有新导入/新打标（版本由任务完成时间判断：最近一次 matrix.build 成功之后没有 products.tag 再成功）
       const lastBuild = stepJobs.find((j) => j.type === 'matrix.build' && j.status === 'done');
       const lastTag = jobs.find((j) => ['products.tag', 'products.import', 'products.filter'].includes(j.type) && j.status === 'done');
-      state = !s ? (counts.gridded ? 'partial' : 'todo') : lastTag && lastBuild && lastTag.finishedAt > lastBuild.finishedAt ? 'partial' : 'done';
-      if (state === 'partial' && s) hints.push('商品或标签有更新，重建一次矩阵');
+      // 品牌设计语言在矩阵建好之后又算过（lang_k 会变）也算过期
+      const builtAt = mx?.builtAt || lastBuild?.finishedAt || '';
+      const langNewer = s && builtAt ? brands.filter((b) => b.languageUpdatedAt && b.languageUpdatedAt > builtAt) : [];
+      const tagNewer = Boolean(lastTag && lastBuild && lastTag.finishedAt > lastBuild.finishedAt);
+      state = !s ? (counts.gridded ? 'partial' : 'todo') : tagNewer || langNewer.length ? 'partial' : 'done';
+      if (s && tagNewer) hints.push('商品或标签有更新，重建一次矩阵');
+      if (langNewer.length) hints.push(`${langNewer.slice(0, 3).map((b) => b.name).join('、')}${langNewer.length > 3 ? ` 等 ${langNewer.length} 个品牌` : ''}的设计语言在建矩阵之后更新过，重建一次矩阵`);
       for (const w of (mx?.warnings || []).slice(0, 2)) hints.push(w);
     } else if (step.key === 'funnel') {
       const dest = {};

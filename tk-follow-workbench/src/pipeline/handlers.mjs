@@ -343,30 +343,53 @@ export function registerHandlers(runner, deps) {
         getTaxonomy: (p) => taxonomies.resolve({ id: ctx.params.taxonomy, title: p.title }),
       });
       const parts = brands.map((b) => { const g = r.perGroup[b.name]; return `${b.name}：看图 ${g?.vision || 0}${g?.converged ? '（分布已稳定）' : ''}`; });
-      return { summary: `${parts.join('；')}${r.cached ? `；缓存 ${r.cached}` : ''}${r.rechecked ? `；复核 ${r.rechecked}` : ''}${r.timedOut ? `；到时间上限，剩 ${r.timedOut} 款` : ''}`, ...r };
+      // 打完标接着算设计语言（本地计算、不花钱），再重建当前项目的矩阵：lang_k、机会格、名单都靠它
+      let lang = null;
+      if (ctx.params.language !== false) {
+        const project = ctx.job.projectId ? repo.getProject(ctx.job.projectId) : null;
+        lang = updateBrandLanguages(ctx, brands.map((b) => b.id), { project, taxonomyId: ctx.params.taxonomy });
+        if (lang.done.length) rebuildMatrixFor(ctx, project);
+      }
+      const langNote = lang ? (lang.done.length ? `；设计语言已更新 ${lang.done.length} 个品牌` : '；设计语言没更新（样本不够 10 款或是导入画像）') : '';
+      return { summary: `${parts.join('；')}${r.cached ? `；缓存 ${r.cached}` : ''}${r.rechecked ? `；复核 ${r.rechecked}` : ''}${r.timedOut ? `；到时间上限，剩 ${r.timedOut} 款` : ''}${langNote}`, ...r, languageUpdated: lang?.done || [] };
     },
   });
+
+  /**
+   * 用打过标的品牌商品算设计语言。基线（“市场上普遍什么样”）用项目里的 TK 款，没有项目用全部商品；
+   * 只拿同一个品类库打出来的标签比（旧数据没记库，当默认库）。导入的画像（例如 BuddyLove匹配结果.csv）不覆盖，除非 overwriteImported。
+   */
+  function updateBrandLanguages(ctx, brandIds, { project = null, taxonomyId, overwriteImported = false } = {}) {
+    const tx = project ? projectTaxonomy(project) : taxonomies.resolve({ id: taxonomyId });
+    const sameLib = (t) => t?.axes && (t.taxonomy || taxonomies.getDefault().id) === tx.id;
+    const baseline = (project ? repo.listProjectProducts(project.id) : repo.listAllProducts({ limit: 3000 })).map((p) => p.tags).filter(sameLib);
+    const done = [];
+    for (const id of brandIds) {
+      const brand = repo.getBrand(id);
+      if (!brand) continue;
+      if (brand.language?.source === 'imported-scored-rows' && !overwriteImported) { ctx.log(`${brand.name} 用的是导入的画像，没自动重算（要改用打标结果：点这个品牌的「算语言」，确认覆盖）`); continue; }
+      const tags = repo.listBrandProducts(id).map((p) => p.tags).filter((t) => sameLib(t) && Object.keys(t.axes).length);
+      if (tags.length < 10) { ctx.log(`${brand.name} 用「${tx.name}」库打过标的商品只有 ${tags.length} 款，不到 10 款，设计语言先不算`, 'WARN'); continue; }
+      const language = computeLanguage(tags, { brand: brand.name, baselineTags: baseline, tx });
+      repo.setBrandLanguage(id, language);
+      done.push(`${brand.name}（${tags.length} 款）`);
+      ctx.log(`${brand.name} 设计语言：签名 DNA ${language.classes.dna.map((i) => i.value).join('、') || '无'}`);
+    }
+    return { done };
+  }
+  /** 设计语言变了，项目的矩阵跟着重建（项目里有商品才排；同样的重建已经在排队就不重复排）。 */
+  function rebuildMatrixFor(ctx, project) {
+    if (!project || !repo.countProjectProducts(project.id).kept) return null;
+    ctx.log('设计语言有更新，排队重建这个项目的矩阵（lang_k、机会格、名单）');
+    return runner.enqueue('matrix.build', { projectId: project.id, params: { after: 'brand.language' }, createdBy: ctx.job.createdBy, dedupe: true });
+  }
 
   runner.register('brand.language', {
     title: '计算品牌设计语言', lane: 'local',
     async run(ctx) {
       const project = ctx.job.projectId ? repo.getProject(ctx.job.projectId) : null;
-      const tx = project ? projectTaxonomy(project) : taxonomies.resolve({ id: ctx.params.taxonomy });
-      // 只拿同一个品类库打出来的标签比（旧数据没记库，当默认库）
-      const sameLib = (t) => t?.axes && (t.taxonomy || taxonomies.getDefault().id) === tx.id;
-      const baseline = (project ? repo.listProjectProducts(project.id) : repo.listAllProducts({ limit: 3000 })).map((p) => p.tags).filter(sameLib);
-      const done = [];
-      for (const id of ctx.params.brandIds || []) {
-        const brand = repo.getBrand(id);
-        if (!brand) continue;
-        if (brand.language?.source === 'imported-scored-rows' && !ctx.params.overwriteImported) { ctx.log(`${brand.name} 用的是导入的画像，跳过（勾选“覆盖导入画像”可重算）`); continue; }
-        const tags = repo.listBrandProducts(id).map((p) => p.tags).filter((t) => sameLib(t) && Object.keys(t.axes).length);
-        if (tags.length < 10) { ctx.log(`${brand.name} 用「${tx.name}」库打过标的商品只有 ${tags.length} 款，样本太少，先打标`, 'WARN'); continue; }
-        const language = computeLanguage(tags, { brand: brand.name, baselineTags: baseline, tx });
-        repo.setBrandLanguage(id, language);
-        done.push(`${brand.name}（${tags.length} 款）`);
-        ctx.log(`${brand.name}：签名 DNA ${language.classes.dna.map((i) => i.value).join('、') || '无'}`);
-      }
+      const { done } = updateBrandLanguages(ctx, ctx.params.brandIds || [], { project, taxonomyId: ctx.params.taxonomy, overwriteImported: ctx.params.overwriteImported });
+      if (done.length && ctx.params.rebuild !== false) rebuildMatrixFor(ctx, project);
       return { summary: done.length ? `已更新 ${done.join('、')}` : '没有可计算的品牌' };
     },
   });

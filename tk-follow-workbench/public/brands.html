@@ -34,7 +34,7 @@
         <label class="inline">中位价门槛 $<input type="number" id="threshold" min="0"></label>
         <button class="btn" id="btnSeed">导入种子品牌</button>
         <button class="btn" id="btnAdd">新增品牌</button>
-        <button class="btn" id="btnTagAll" title="目标品牌轮流看图，每个品牌分布稳定就停（自适应抽样）">目标品牌一起打标</button>
+        <button class="btn" id="btnTagAll" title="目标品牌轮流看图，每个品牌分布稳定就停（自适应抽样）；打完自动算设计语言、重建当前项目的矩阵">目标品牌一起打标</button>
       </div></header>
     <div class="table-wrap"><table class="data" id="brandTable"><thead><tr><th>品牌</th><th class="num">中位价</th><th>目标</th><th>定位（人群×场合）</th><th class="num">商品</th><th class="num">已打标</th><th>设计语言</th><th></th></tr></thead><tbody></tbody></table></div>
   </section>
@@ -78,8 +78,12 @@ async function load() {
     h('td.num', {}, b.stats?.tagged ? String(b.stats.tagged) : h('span.muted', '0')),
     h('td.small.lang', b.languageSummary ? [h(`span.tag.${b.languageSummary.source === 'computed' ? 'green' : 'blue'}`, b.languageSummary.source === 'computed' ? `已计算 · ${b.languageSummary.sampleCount} 款` : '导入画像'), h('div', b.languageSummary.text)] : h('span.muted', '还没有')),
     h('td', h('div.row-acts', h('button.btn.small.ghost', { onclick: () => openBrand(b.id).catch(fail) }, '详情'),
-      h('button.btn.small', { title: '标题关键词 + 视觉大模型', onclick: act(null, async () => { const limit = prompt('这次最多看图多少款？（其余只做关键词打标）', '80'); if (limit == null) return; await TK.runJob('brand.tag', { projectId: '', params: { brandIds: [b.id], limit: Number(limit) || 0 } }); }) }, '打标'),
-      h('button.btn.small', { onclick: act(null, async () => { await TK.runJob('brand.language', { projectId: TK.projectId(), params: { brandIds: [b.id] } }); }) }, '算语言'))))));
+      h('button.btn.small', { title: '标题关键词 + 视觉大模型', onclick: act(null, async () => { const limit = prompt('这次最多看图多少款？（其余只做关键词打标）', '80'); if (limit == null) return; await TK.runJob('brand.tag', { projectId: TK.projectId(), params: { brandIds: [b.id], limit: Number(limit) || 0 } }); toast('打完标会自动算设计语言、重建当前项目的矩阵'); }) }, '打标'),
+      h('button.btn.small', { title: '打标后会自动算；这里是手动重算', onclick: act(null, async () => {
+        const imported = b.languageSummary && b.languageSummary.source !== 'computed';
+        if (imported && !confirm(`${b.name} 现在用的是导入的画像。用打过标的商品重算会覆盖它，继续？`)) return;
+        await TK.runJob('brand.language', { projectId: TK.projectId(), params: { brandIds: [b.id], ...(imported ? { overwriteImported: true } : {}) } });
+      }) }, '算语言'))))));
 }
 
 async function openBrand(id) {
@@ -117,7 +121,8 @@ document.getElementById('btnTagAll').onclick = act(document.getElementById('btnT
   if (limit == null) return;
   const minutes = prompt('这次最多跑几分钟？（0 = 不限；到点停，下次接着跑）', '0');
   if (minutes == null) return;
-  await TK.runJob('brand.tag', { projectId: '', params: { brandIds: ids, limit: Number(limit) || 0, minutes: Number(minutes) || 0 } });
+  await TK.runJob('brand.tag', { projectId: TK.projectId(), params: { brandIds: ids, limit: Number(limit) || 0, minutes: Number(minutes) || 0 } });
+  toast('打完标会自动算设计语言、重建当前项目的矩阵');
 });
 document.getElementById('btnSeed').onclick = act(document.getElementById('btnSeed'), async () => { const r = await api('/api/brands/seed', { method: 'POST' }); toast(`新增 ${r.added} 个，共 ${r.total} 个`); load(); });
 document.getElementById('btnAdd').onclick = () => {

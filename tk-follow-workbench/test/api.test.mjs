@@ -118,10 +118,10 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   const badJob = (await admin(`/api/jobs/${badImport.job.id}`)).job;
   assert.equal(badJob.status, 'failed');
   assert.match(badJob.error, /没读到品牌商品行/);
-  await admin('/api/jobs', { method: 'POST', body: { type: 'brand.tag', params: { brandIds: [bl.id], limit: 20 } } });
+  // 打完标自动算设计语言（不用再点「算语言」）
+  const tagJob = await admin('/api/jobs', { method: 'POST', body: { type: 'brand.tag', params: { brandIds: [bl.id], limit: 20 } } });
   await settle('');
-  await admin('/api/jobs', { method: 'POST', body: { type: 'brand.language', params: { brandIds: [bl.id] } } });
-  await settle('');
+  assert.match((await admin(`/api/jobs/${tagJob.job.id}`)).job.message || '', /设计语言已更新 1 个品牌/);
   const brand = (await admin(`/api/brands/${bl.id}`)).brand;
   assert.equal(brand.language.sampleCount, 12);
   assert.ok(brand.language.signatureWords.includes('lace'));
@@ -189,6 +189,23 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   await admin('/api/jobs', { method: 'POST', body: { type: 'matrix.build', projectId: project.id } });
   await settle(project.id);
   assert.equal((await admin(`/api/projects/${project.id}/funnel?destination=${encodeURIComponent('保留')}`)).rows[0].productId, pid);
+  // 设计语言重算后，当前项目的矩阵自动重建（人工结论照样保留）
+  const builds = async () => (await admin(`/api/jobs?projectId=${project.id}&type=matrix.build`)).jobs.filter((j) => j.status === 'done').length;
+  const before = await builds();
+  await admin('/api/jobs', { method: 'POST', body: { type: 'brand.language', projectId: project.id, params: { brandIds: [bl.id] } } });
+  await settle(project.id);
+  assert.equal(await builds(), before + 1);
+  assert.equal((await admin(`/api/projects/${project.id}`)).steps.find((x) => x.key === 'grid').state, 'done');
+  // 语言变了名单可能变，但已经加进打样名单的款不受影响
+  assert.ok((await admin(`/api/projects/${project.id}/selections`)).selections.some((x) => x.productId === pid));
+  // 只算语言、不重建：第 3 步提示过期
+  await admin('/api/jobs', { method: 'POST', body: { type: 'brand.language', projectId: project.id, params: { brandIds: [bl.id], rebuild: false } } });
+  await settle(project.id);
+  const stale = (await admin(`/api/projects/${project.id}`)).steps.find((x) => x.key === 'grid');
+  assert.equal(stale.state, 'partial');
+  assert.ok(stale.hints.some((t) => /Buddy Love.*设计语言在建矩阵之后更新过/.test(t)), stale.hints.join(' | '));
+  await admin('/api/jobs', { method: 'POST', body: { type: 'matrix.build', projectId: project.id } });
+  await settle(project.id);
 
   // 旧算法（每个品牌 8 轮漏斗）留作对照
   await admin('/api/jobs', { method: 'POST', body: { type: 'funnel.run', projectId: project.id } });
