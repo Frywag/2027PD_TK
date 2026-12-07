@@ -18,6 +18,8 @@ export const parseBrand = (r) => r && ({
 export const parseBrandProduct = (r) => r && ({
   id: r.id, brandId: r.brand_id, externalId: r.external_id, title: r.title, url: r.url, price: r.price, currency: r.currency, category: r.category,
   imageUrl: r.image_url, images: parseJson(r.images_json, []), description: r.description, tags: parseJson(r.tags_json, {}), tagSource: r.tag_source, taggedAt: r.tagged_at,
+  firstSeenAt: r.first_seen_at || '', lastSeenAt: r.last_seen_at || '', goneAt: r.gone_at || '', available: r.available == null ? null : Boolean(r.available),
+  regularPrice: r.regular_price ?? null, compareAt: r.compare_at ?? null, rank: r.rank ?? null, sizes: parseJson(r.sizes_json, []),
 });
 export const parseProduct = (r) => r && ({
   id: r.id, title: r.title, cn_name: r.cn_name, shop: r.shop, shop_id: r.shop_id, category: r.category, categories: r.categories,
@@ -111,11 +113,11 @@ export function createRepo(store) {
       return repo.getBrand(id);
     },
     deleteBrand(id) {
-      db.prepare('DELETE FROM brand_products WHERE brand_id=?').run(id);
+      for (const t of ['brand_products', 'brand_runs', 'brand_snapshots', 'brand_events']) db.prepare(`DELETE FROM ${t} WHERE brand_id=?`).run(id);
       db.prepare('DELETE FROM brands WHERE id=?').run(id);
     },
-    brandStats: () => Object.fromEntries(db.prepare("SELECT brand_id, COUNT(*) n, SUM(CASE WHEN tagged_at<>'' THEN 1 ELSE 0 END) tagged, SUM(CASE WHEN image_url<>'' THEN 1 ELSE 0 END) withImage FROM brand_products GROUP BY brand_id").all()
-      .map((r) => [r.brand_id, { products: r.n, tagged: r.tagged, withImage: r.withImage }])),
+    brandStats: () => Object.fromEntries(db.prepare("SELECT brand_id, COUNT(*) n, SUM(CASE WHEN tagged_at<>'' THEN 1 ELSE 0 END) tagged, SUM(CASE WHEN image_url<>'' THEN 1 ELSE 0 END) withImage, SUM(CASE WHEN last_seen_at<>'' AND gone_at='' THEN 1 ELSE 0 END) live, SUM(CASE WHEN last_seen_at<>'' AND gone_at='' AND available=1 THEN 1 ELSE 0 END) inStock FROM brand_products GROUP BY brand_id").all()
+      .map((r) => [r.brand_id, { products: r.n, tagged: r.tagged, withImage: r.withImage, live: r.live || 0, inStock: r.inStock || 0 }])),
 
     // ---------- 品牌商品 ----------
     upsertBrandProduct(brandId, p) {
@@ -137,6 +139,68 @@ export function createRepo(store) {
       db.prepare('UPDATE brand_products SET tags_json=?, tag_source=?, tagged_at=? WHERE id=?').run(toJson(tags), source, nowIso(), id);
     },
     brandPrices: (brandId) => db.prepare('SELECT price FROM brand_products WHERE brand_id=? AND price IS NOT NULL').all(brandId).map((r) => r.price),
+
+    // ---------- 品牌官网采集与监控 ----------
+    /** 官网采到的一款：有就更新（打过的标签不动），没有就新建；记下最近一次看到、有货、正价、尺码、名次。 */
+    saveCatalogItem(brandId, item, { at, rank = null } = {}) {
+      const id = repo.upsertBrandProduct(brandId, item);
+      db.prepare(`UPDATE brand_products SET first_seen_at=CASE WHEN first_seen_at='' THEN ? ELSE first_seen_at END, last_seen_at=?, gone_at='',
+        available=?, regular_price=?, compare_at=?, rank=?, sizes_json=? WHERE id=?`)
+        .run(at, at, item.available ? 1 : 0, num(item.regularPrice), num(item.compareAt), rank, toJson(item.sizes || []), id);
+      return id;
+    },
+    /** 这次没看到、之前采集器看到过的款记为下架（P5 导入、从没被采集器看到过的不动）。返回下架的 externalId。 */
+    markCatalogGone(brandId, seenIds, at) {
+      const seen = new Set(seenIds);
+      const rows = db.prepare("SELECT id, external_id FROM brand_products WHERE brand_id=? AND last_seen_at<>'' AND gone_at=''").all(brandId).filter((r) => !seen.has(r.external_id));
+      const stmt = db.prepare('UPDATE brand_products SET gone_at=?, available=0 WHERE id=?');
+      for (const r of rows) stmt.run(at, r.id);
+      return rows.map((r) => r.external_id);
+    },
+    startBrandRun(brandId, { jobId = '', method = '' } = {}) {
+      const id = newId('br_');
+      db.prepare('INSERT INTO brand_runs(id,brand_id,job_id,method,status,started_at) VALUES(?,?,?,?,?,?)').run(id, brandId, jobId, method, 'running', nowIso());
+      return id;
+    },
+    finishBrandRun(id, { status, products = 0, available = 0, counts = {}, note = '' }) {
+      db.prepare('UPDATE brand_runs SET status=?, products=?, available=?, counts_json=?, note=?, finished_at=? WHERE id=?').run(status, products, available, toJson(counts), note, nowIso(), id);
+    },
+    listBrandRuns({ brandId = '', limit = 50 } = {}) {
+      return db.prepare(`SELECT * FROM brand_runs ${brandId ? 'WHERE brand_id=?' : ''} ORDER BY started_at DESC LIMIT ?`).all(...(brandId ? [brandId, limit] : [limit]))
+        .map((r) => ({ id: r.id, brandId: r.brand_id, jobId: r.job_id, method: r.method, status: r.status, products: r.products, available: r.available, counts: parseJson(r.counts_json, {}), note: r.note, startedAt: r.started_at, finishedAt: r.finished_at }));
+    },
+    /** 最近一次成功采集的快照：Map(externalId → { price, compareAt, available, sizes, rank })。 */
+    lastBrandSnapshot(brandId) {
+      const run = db.prepare("SELECT run_id FROM brand_snapshots WHERE brand_id=? ORDER BY taken_at DESC LIMIT 1").get(brandId);
+      if (!run) return new Map();
+      return new Map(db.prepare('SELECT * FROM brand_snapshots WHERE run_id=?').all(run.run_id)
+        .map((r) => [r.external_id, { externalId: r.external_id, price: r.price, compareAt: r.compare_at, available: Boolean(r.available), sizes: parseJson(r.sizes_json, {}), rank: r.rank }]));
+    },
+    saveBrandSnapshot(brandId, runId, snaps, at) {
+      const stmt = db.prepare('INSERT OR REPLACE INTO brand_snapshots(brand_id,run_id,external_id,price,compare_at,available,sizes_json,rank,taken_at) VALUES(?,?,?,?,?,?,?,?,?)');
+      for (const s of snaps) stmt.run(brandId, runId, s.externalId, num(s.price), num(s.compareAt), s.available ? 1 : 0, toJson(s.sizes || {}), s.rank ?? null, at);
+    },
+    /** 快照只留最近 keepDays 天（每天一次、几百款一个品牌，一年也就百万行；默认留半年）。 */
+    pruneBrandSnapshots(keepDays = 180) {
+      const cut = new Date(Date.now() - keepDays * 86_400_000).toISOString();
+      db.prepare('DELETE FROM brand_snapshots WHERE taken_at < ?').run(cut);
+    },
+    addBrandEvents(brandId, runId, events, at) {
+      const stmt = db.prepare('INSERT INTO brand_events(brand_id,run_id,external_id,kind,detail_json,at) VALUES(?,?,?,?,?,?)');
+      for (const e of events) stmt.run(brandId, runId, e.externalId, e.kind, toJson(e.detail || {}), at);
+    },
+    /** 变化动态（带款名、链接、主图）：since = ISO 时间，kinds = 只看哪几种。 */
+    listBrandEvents({ brandId = '', since = '', kinds = [], limit = 300 } = {}) {
+      const where = ['1=1'];
+      const args = [];
+      if (brandId) { where.push('e.brand_id=?'); args.push(brandId); }
+      if (since) { where.push('e.at>=?'); args.push(since); }
+      if (kinds.length) { where.push(`e.kind IN (${kinds.map(() => '?').join(',')})`); args.push(...kinds); }
+      return db.prepare(`SELECT e.*, p.title, p.url, p.image_url, p.price AS cur_price, p.rank, b.name AS brand_name FROM brand_events e
+        LEFT JOIN brand_products p ON p.brand_id=e.brand_id AND p.external_id=e.external_id LEFT JOIN brands b ON b.id=e.brand_id
+        WHERE ${where.join(' AND ')} ORDER BY e.at DESC, e.id DESC LIMIT ?`).all(...args, limit)
+        .map((r) => ({ id: r.id, brandId: r.brand_id, brandName: r.brand_name || '', externalId: r.external_id, kind: r.kind, detail: parseJson(r.detail_json, {}), at: r.at, title: r.title || '', url: r.url || '', imageUrl: r.image_url || '', price: r.cur_price, rank: r.rank }));
+    },
 
     // ---------- TK 商品 ----------
     upsertProduct(p, { keepTags = true } = {}) {

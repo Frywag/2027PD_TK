@@ -21,6 +21,7 @@ import { buildXlsx, zipFiles } from './lib/xlsx.mjs';
 import { toCsv } from './lib/csv.mjs';
 import { isLfsPointer, lfsHint, LFS_PULL } from './lib/lfs.mjs';
 import { csvObjects } from './lib/csv.mjs';
+import { heatOf, EVENT_KINDS as BRAND_EVENT_KINDS } from './domain/brand-catalog.mjs';
 import { SEED_BRANDS, isTarget, DEFAULT_MEDIAN_THRESHOLD } from './domain/brands.mjs';
 import { AXES, RULERS, EXTRA, flatAxes, tagFromText, planFields, visionUserText, textSettled } from './domain/tagging.mjs';
 import { createTaxonomyRegistry, editorView, templateTaxonomy, validateTaxonomy, parseTaxonomyInput, compileTaxonomy, summarize, TaxonomyError, GROUPS, ASK } from './domain/taxonomy.mjs';
@@ -32,6 +33,15 @@ import { parseProductFile, normalizeProduct, EXCEL_ID_REASON } from './domain/pr
 import { PRICING_DEFAULTS, TAIL_TIERS, pricingDecision, competitorStats } from './domain/pricing.mjs';
 import { PROMPT_TEMPLATES, fusionDefaults, fusionReadiness, fusionFileName } from './domain/fusion.mjs';
 import { buildDossier, complianceCheck, dossierXlsx, FORBIDDEN_RULES } from './domain/copywriting.mjs';
+
+/** 变化 → 每款热度，键是「品牌 id|externalId」。 */
+function brandHeatOf(events) {
+  const out = new Map();
+  const by = new Map();
+  for (const e of events) { const k = `${e.brandId}|${e.externalId}`; if (!by.has(k)) by.set(k, []); by.get(k).push({ ...e, externalId: k }); }
+  for (const [k, list] of by) out.set(k, heatOf(list).get(k));
+  return out;
+}
 
 /** 读仓库里的数据文件：没有、或者还是 Git LFS 指针（主机没 git lfs pull），都报 400 说清楚该做什么。 */
 function readRepoData(path) {
@@ -78,7 +88,7 @@ export function createApp(config, overrides = {}) {
 
   const jobs = createJobRunner({
     store,
-    lanes: { llm: 2, seedream: config.seedream.concurrency, browser: 1, python: 1, local: 2 },
+    lanes: { llm: 2, seedream: config.seedream.concurrency, browser: 1, python: 1, local: 2, web: 1 },
     onFinished(job) {
       if (!job) return;
       diag.log('job', { id: job.id, type: job.type, status: job.status, message: job.message, error: job.error }, job.status === 'failed' ? 'WARN' : 'INFO');
@@ -92,7 +102,7 @@ export function createApp(config, overrides = {}) {
   monitor = createMonitor({ ego, store, config, llm, seedream, jobs, imageHost });
   const taxonomies = overrides.taxonomies || createTaxonomyRegistry({ userDir: join(config.dataDir, 'taxonomies') });
   const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
-  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies, downloadImage: overrides.downloadImage });
+  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies, downloadImage: overrides.downloadImage, brandSites: overrides.brandSites });
 
   // ---------- SSE ----------
   const liveClients = new Set();
@@ -300,7 +310,91 @@ export function createApp(config, overrides = {}) {
   function brandSummary(b, stats = brandStats()) {
     return { ...b, language: undefined, languageSummary: b.language?.affinity ? { source: b.language.source, sampleCount: b.language.sampleCount, text: describeLanguage(b.language), signatureValues: b.language.signatureValues, signatureWords: (b.language.signatureWords || []).slice(0, 10), dna: (b.language.classes?.dna || []).slice(0, 8) } : null, stats: stats[b.id] || { products: 0, tagged: 0, withImage: 0 }, target: isTarget(b, threshold()) };
   }
-  route('GET', '/api/brands', () => { const stats = brandStats(); return { brands: repo.listBrands().map((b) => brandSummary(b, stats)), threshold: threshold() }; }, { write: false });
+  route('GET', '/api/brands', () => {
+    const stats = brandStats();
+    const lastRun = {};
+    for (const r of repo.listBrandRuns({ limit: 500 })) if (!lastRun[r.brandId]) lastRun[r.brandId] = r;
+    return { brands: repo.listBrands().map((b) => ({ ...brandSummary(b, stats), lastRun: lastRun[b.id] || null })), threshold: threshold(), monitor: monitorSettings() };
+  }, { write: false });
+
+  // ----- 品牌官网：识别、采集、监控（步骤 1 前置） -----
+  const MONITOR_DEFAULTS = { enabled: false, time: '09:30', scope: 'targets', tag: true, lastDate: '' };
+  const monitorSettings = () => ({ ...MONITOR_DEFAULTS, ...store.getSetting('brands:monitor', {}) });
+  /** 监控范围：目标品牌（按门槛或强制纳入）或全部没排除的品牌；都要有官网地址。 */
+  function monitorBrandIds(cfg = monitorSettings()) {
+    return repo.listBrands().filter((b) => b.url && b.status !== 'excluded' && (cfg.scope === 'all' || isTarget(b, threshold()))).map((b) => b.id);
+  }
+  const brandIdsFrom = (body) => {
+    const ids = Array.isArray(body.brandIds) && body.brandIds.length ? body.brandIds : monitorBrandIds({ scope: body.scope || 'targets' });
+    const valid = ids.filter((id) => repo.getBrand(id));
+    if (!valid.length) throw badRequest('没有可采集的品牌：先导入种子品牌，或给品牌填官网地址');
+    return valid;
+  };
+  route('POST', '/api/brands/probe', async (ctx) => {
+    const body = await jsonBody(ctx.req);
+    const job = jobs.enqueue('brand.probe', { params: { brandIds: brandIdsFrom(body) }, createdBy: actor(ctx), dedupe: true });
+    return { job };
+  });
+  route('POST', '/api/brands/collect', async (ctx) => {
+    const body = await jsonBody(ctx.req);
+    const params = { brandIds: brandIdsFrom(body), tag: Boolean(body.tag), bestSellers: body.bestSellers !== false, reprobe: Boolean(body.reprobe), ...(body.tagLimit ? { tagLimit: Number(body.tagLimit) } : {}) };
+    const job = jobs.enqueue('brand.collect', { projectId: body.projectId || '', params, createdBy: actor(ctx), dedupe: true, title: `采集品牌官网：${params.brandIds.length === 1 ? repo.getBrand(params.brandIds[0]).name : `${params.brandIds.length} 个品牌`}` });
+    return { job };
+  });
+  route('GET', '/api/brands/monitor', (ctx) => {
+    const days = Math.max(1, Math.min(180, Number(ctx.query.get('days')) || 14));
+    const since = new Date(Date.now() - days * 86_400_000).toISOString();
+    const kinds = String(ctx.query.get('kinds') || '').split(',').filter((k) => BRAND_EVENT_KINDS[k]);
+    const brandId = ctx.query.get('brandId') || '';
+    const events = repo.listBrandEvents({ brandId, since, kinds, limit: Number(ctx.query.get('limit')) || 300 });
+    // 卖得动的款：这段时间里售罄 / 补货最多的（同一时间窗的全部变化算热度）
+    const all = repo.listBrandEvents({ brandId, since, limit: 20000 });
+    const heat = brandHeatOf(all);
+    const byId = new Map(all.map((e) => [`${e.brandId}|${e.externalId}`, e]));
+    const hot = [...heat].map(([key, h]) => ({ ...byId.get(key), heat: h })).filter((x) => x.heat.score > 0).sort((a, b) => b.heat.score - a.heat.score).slice(0, 30)
+      .map(({ id, kind, detail, at, ...rest }) => rest);
+    return { since, days, kinds: BRAND_EVENT_KINDS, events, hot, runs: repo.listBrandRuns({ brandId, limit: 40 }).map((r) => ({ ...r, brandName: repo.getBrand(r.brandId)?.name || '' })), settings: monitorSettings(), targets: monitorBrandIds().length };
+  }, { write: false });
+  route('PUT', '/api/brands/monitor', async (ctx) => {
+    const body = await jsonBody(ctx.req);
+    const cur = monitorSettings();
+    const time = body.time != null ? String(body.time) : cur.time;
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw badRequest('时间要写成 HH:MM，例如 09:30');
+    const next = { ...cur, enabled: body.enabled != null ? Boolean(body.enabled) : cur.enabled, time, scope: ['targets', 'all'].includes(body.scope) ? body.scope : cur.scope, tag: body.tag != null ? Boolean(body.tag) : cur.tag };
+    // 改了时间、今天还没到点的，今天照样会跑
+    if (body.time != null && body.time !== cur.time) next.lastDate = '';
+    store.setSetting('brands:monitor', next);
+    store.event('BRAND_MONITOR', `品牌官网监控${next.enabled ? `：每天 ${next.time}（${next.scope === 'all' ? '全部品牌' : '目标品牌'}）` : '已关闭'}`, { actor: actor(ctx) });
+    return { settings: monitorSettings() };
+  });
+  route('PUT', '/api/brands/:id/site', async (ctx) => {
+    const brand = need(repo.getBrand(ctx.params.id), '品牌不存在');
+    const body = await jsonBody(ctx.req);
+    const site = { ...(brand.meta?.site || {}) };
+    if (body.clear) { delete site.manual; }
+    else {
+      const handle = String(body.handle || '').trim().replace(/^.*\/collections\//, '').replace(/[/?#].*$/, '');
+      if (!/^[a-z0-9][a-z0-9-]*$/i.test(handle)) throw badRequest('类目要填 Shopify 类目 handle，例如 dresses（官网类目页地址 /collections/ 后面那段）');
+      Object.assign(site, { collection: { handle, title: body.title || handle, count: null }, manual: true });
+    }
+    repo.upsertBrand({ id: brand.id, meta: { ...(brand.meta || {}), site } });
+    return { brand: brandSummary(repo.getBrand(brand.id)) };
+  });
+  route('GET', '/api/brands/:id/catalog', (ctx) => {
+    const brand = need(repo.getBrand(ctx.params.id), '品牌不存在');
+    const sort = ctx.query.get('sort') || 'rank';
+    const list = repo.listBrandProducts(brand.id, { limit: 5000 }).filter((p) => ctx.query.get('all') === '1' || p.lastSeenAt);
+    const heat = brandHeatOf(repo.listBrandEvents({ brandId: brand.id, since: new Date(Date.now() - 30 * 86_400_000).toISOString(), limit: 20000 }));
+    const rows = list.map((p) => ({ ...p, tags: undefined, raw: undefined, heat: heat.get(`${brand.id}|${p.externalId}`) || null }));
+    const by = {
+      rank: (a, b) => (a.goneAt ? 1 : 0) - (b.goneAt ? 1 : 0) || (a.rank ?? 1e9) - (b.rank ?? 1e9) || (b.heat?.score || 0) - (a.heat?.score || 0),
+      new: (a, b) => String(b.firstSeenAt).localeCompare(String(a.firstSeenAt)),
+      hot: (a, b) => (b.heat?.score || 0) - (a.heat?.score || 0),
+      price: (a, b) => (b.regularPrice ?? b.price ?? 0) - (a.regularPrice ?? a.price ?? 0),
+    }[sort] || (() => 0);
+    rows.sort(by);
+    return { brand: brandSummary(brand), products: rows.slice(0, Number(ctx.query.get('limit')) || 120), total: rows.length };
+  }, { write: false });
   route('PUT', '/api/brands/threshold', async (ctx) => { const { threshold: t } = await jsonBody(ctx.req); store.setSetting('brands:medianThreshold', Number(t) || DEFAULT_MEDIAN_THRESHOLD); return { threshold: threshold() }; });
   route('POST', '/api/brands/seed', (ctx) => {
     let added = 0;
@@ -959,13 +1053,31 @@ export function createApp(config, overrides = {}) {
     return res.end('Not found');
   }
 
+  // 品牌官网监控：每天到点（主机本地时间）自动采集一次；当天跑过就不再跑
+  function tickBrandMonitor(now = new Date()) {
+    const cfg = monitorSettings();
+    if (!cfg.enabled) return null;
+    const [hh, mm] = cfg.time.split(':').map(Number);
+    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    if (cfg.lastDate === today || now.getHours() * 60 + now.getMinutes() < hh * 60 + mm) return null;
+    store.setSetting('brands:monitor', { ...cfg, lastDate: today });
+    const ids = monitorBrandIds(cfg);
+    if (!ids.length) return null;
+    store.event('BRAND_MONITOR', `每日品牌官网监控：${ids.length} 个品牌`, { actor: 'scheduler' });
+    return jobs.enqueue('brand.collect', { params: { brandIds: ids, scheduled: true, tag: Boolean(cfg.tag) }, createdBy: 'scheduler', dedupe: true, title: `每日品牌官网监控：${ids.length} 个品牌` });
+  }
+  let monitorTimer = null;
+
   const server = http.createServer((req, res) => { handle(req, res).catch((error) => { diag.log('server-error', { error: error.message, stack: error.stack }, 'ERROR'); if (!res.headersSent) json(res, 500, { error: '服务内部出错' }); }); });
 
   return {
-    server, store, repo, jobs, monitor, ego, seedream, llm, diag, paths, helpers,
-    start() { jobs.start(); monitor.start(); diag.prune(); },
+    server, store, repo, jobs, monitor, ego, seedream, llm, diag, paths, helpers, tickBrandMonitor,
+    start() {
+      jobs.start(); monitor.start(); diag.prune();
+      monitorTimer = setInterval(() => { try { tickBrandMonitor(); } catch (error) { diag.log('brand-monitor', { error: error.message }, 'WARN'); } }, 60_000);
+    },
     stop() {
-      jobs.stop(); monitor.stop(); clearInterval(ping);
+      jobs.stop(); monitor.stop(); clearInterval(ping); clearInterval(monitorTimer);
       for (const res of liveClients) { try { res.end(); } catch { /* ignore */ } }
       liveClients.clear();
     },

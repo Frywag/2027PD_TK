@@ -15,6 +15,8 @@ import { evaluateProduct, funnelSummary, funnelCoreOf, MATRIX_BRAND, MATRIX_ROUN
 import { buildMatrix, matrixParams } from '../domain/matrix.mjs';
 import { normalizeProduct, rankAndFilter } from '../domain/products.mjs';
 import { parseBrandProducts, median } from '../domain/brands.mjs';
+import { snapshotOf, diffSnapshots, medianOf, EVENT_KINDS } from '../domain/brand-catalog.mjs';
+import { createBrandSites, SiteBlocked } from '../providers/brand-sites.mjs';
 import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
 import { buildDossier, copyPrompt, templateCopy, complianceCheck } from '../domain/copywriting.mjs';
 import { unzip } from '../lib/xlsx.mjs';
@@ -305,6 +307,136 @@ export function registerHandlers(runner, deps) {
         repo.upsertBrand({ id, priceMin: prices.length ? Math.min(...prices) : null, priceMax: prices.length ? Math.max(...prices) : null, meta: { ...b.meta, productMedian: median(prices), productCount: prices.length }, ...(b.medianPrice == null ? { medianPrice: median(prices) } : {}) });
       }
       return { summary: `导入 ${rows.length} 款，涉及 ${byBrand.size} 个品牌`, products: rows.length, brands: byBrand.size };
+    },
+  });
+
+  // ---------- 步骤 1 品牌官网：识别站点 → 采集连衣裙目录 → 每次和上次比（站点监控） ----------
+  const sites = deps.brandSites || createBrandSites();
+  /** 识别官网：平台、连衣裙类目、币种、是不是被拦。人工指定过的类目保留。 */
+  async function probeBrand(ctx, brand) {
+    if (!brand.url) throw new Error(`${brand.name} 没填官网地址`);
+    const found = await sites.probe(brand.url, { signal: ctx.signal });
+    const old = brand.meta?.site || {};
+    const site = { ...found, publicBase: found.origin, ...(old.manual && old.collection ? { collection: old.collection, manual: true } : {}) };
+    repo.upsertBrand({ id: brand.id, meta: { ...(repo.getBrand(brand.id).meta || {}), site } });
+    ctx.log(`${brand.name}：${site.platform || '未知平台'}${site.collection ? `，连衣裙类目 ${site.collection.handle}（${site.collection.title}）` : ''}${site.currency ? `，币种 ${site.currency}` : ''}${site.note ? `；${site.note}` : ''}`, site.blocked || !site.collection ? 'WARN' : 'INFO');
+    return site;
+  }
+  const countEvents = (events) => Object.fromEntries(Object.keys(EVENT_KINDS).map((k) => [k, events.filter((e) => e.kind === k).length]).filter(([, n]) => n));
+  const eventLine = (counts) => Object.entries(counts).map(([k, n]) => `${EVENT_KINDS[k]} ${n}`).join('、');
+
+  runner.register('brand.probe', {
+    title: '识别品牌官网（平台、连衣裙类目）', lane: 'web',
+    async run(ctx) {
+      const brands = (ctx.params.brandIds || []).map((id) => repo.getBrand(id)).filter(Boolean);
+      const lines = [];
+      for (const [i, brand] of brands.entries()) {
+        ctx.checkCancel();
+        try {
+          const site = await probeBrand(ctx, brand);
+          lines.push(`${brand.name}：${site.collection ? site.collection.handle : site.blocked ? `被拦（${site.blocked}）` : site.platform || '没认出'}`);
+        } catch (error) {
+          ctx.log(`${brand.name} 识别失败：${error.message}`, 'WARN');
+          lines.push(`${brand.name}：失败`);
+        }
+        ctx.progress(i + 1, brands.length, brand.name);
+      }
+      return { summary: lines.join('；') || '没有品牌' };
+    },
+  });
+
+  /**
+   * 采集一个品牌的官网连衣裙目录（也是一次监控快照）。返回 { status, products, available, counts, note }。
+   * 第一次采集只建底；之后每次和上一次快照比，记下上新 / 下架 / 降价 / 涨价 / 尺码售罄 / 补货。
+   */
+  async function collectBrand(ctx, brand, { bestSellers = true, maxPages = 40 } = {}) {
+    let site = brand.meta?.site;
+    if (!site?.platform || ctx.params.reprobe) site = await probeBrand(ctx, brand);
+    const runId = repo.startBrandRun(brand.id, { jobId: ctx.job.id, method: site.platform === 'shopify' ? 'shopify-json' : 'none' });
+    const done = (status, extra = {}) => { repo.finishBrandRun(runId, { status, ...extra }); return { status, ...extra }; };
+    if (site.platform !== 'shopify' || !site.collection) {
+      const note = site.note || '还没认出连衣裙类目';
+      ctx.log(`${brand.name}：${note}`, 'WARN');
+      return done(site.blocked ? 'blocked' : 'skipped', { note });
+    }
+    let fetched;
+    try {
+      fetched = await sites.fetchShopify(site, { maxPages, signal: ctx.signal, onPage: (page, n) => ctx.log(`${brand.name} 第 ${page} 页，累计 ${n} 款`) });
+    } catch (error) {
+      if (error instanceof SiteBlocked) {
+        ctx.log(`${brand.name} 被拦：${error.message}`, 'WARN');
+        repo.upsertBrand({ id: brand.id, meta: { ...(repo.getBrand(brand.id).meta || {}), site: { ...site, blocked: error.by || `HTTP ${error.status}`, note: `服务器直连被拦（${error.by || error.status}），要走浏览器路线` } } });
+        return done('blocked', { note: error.message });
+      }
+      throw error;
+    }
+    const items = fetched.items;
+    if (!items.length) return done('empty', { note: `类目 ${site.collection.handle} 里没有连衣裙（跳过 ${fetched.skipped} 款非连衣裙）` });
+    let rankOf = new Map();
+    if (bestSellers) {
+      try {
+        const order = await sites.bestSellers(site, { known: new Set(items.map((i) => i.raw.handle)), signal: ctx.signal });
+        rankOf = new Map(order.map((h, i) => [h, i + 1]));
+        if (order.length) ctx.log(`${brand.name} 畅销排序读到 ${order.length}/${items.length} 款`);
+      } catch (error) { ctx.log(`${brand.name} 畅销排序没读到：${error.message}`, 'WARN'); }
+    }
+    const at = new Date().toISOString();
+    const prev = repo.lastBrandSnapshot(brand.id);
+    const snaps = items.map((it) => snapshotOf(it, rankOf.get(it.raw.handle) ?? null));
+    const cur = new Map(snaps.map((x) => [x.externalId, x]));
+    const events = diffSnapshots(prev, cur);
+    const regular = items.map((i) => i.regularPrice).filter((x) => x != null);
+    const median = medianOf(regular);
+    let gone = [];
+    store.transaction(() => {
+      for (const it of items) repo.saveCatalogItem(brand.id, it, { at, rank: rankOf.get(it.raw.handle) ?? null });
+      gone = repo.markCatalogGone(brand.id, items.map((i) => i.externalId), at);
+      repo.saveBrandSnapshot(brand.id, runId, snaps, at);
+      repo.addBrandEvents(brand.id, runId, events, at);
+      const b = repo.getBrand(brand.id);
+      const meta = { ...(b.meta || {}), site: { ...(b.meta?.site || site), blocked: '' }, catalog: { at, products: items.length, available: items.filter((i) => i.available).length, onSale: items.filter((i) => i.onSale).length, median, currency: site.currency || 'USD', ranked: rankOf.size } };
+      // 中位价用官网实测的正价中位数（种子清单里的报告值留在 meta.seedMedian；人工改过的不覆盖）
+      const auto = b.meta?.medianSource !== 'manual' && median != null && (site.currency || 'USD') === 'USD';
+      if (auto && b.meta?.seedMedian == null && b.medianPrice != null) meta.seedMedian = b.medianPrice;
+      if (auto) { meta.medianSource = 'site'; meta.productMedian = median; }
+      repo.upsertBrand({ id: brand.id, priceMin: Math.min(...regular), priceMax: Math.max(...regular), ...(auto ? { medianPrice: median } : {}), meta });
+    });
+    const counts = countEvents(events);
+    const available = items.filter((i) => i.available).length;
+    ctx.log(`${brand.name}：${items.length} 款（有货 ${available}，跳过非连衣裙 ${fetched.skipped}），正价中位 $${median}${prev.size ? `；比上次：${eventLine(counts) || '没有变化'}` : '；第一次采集，建好底，下次开始记变化'}${gone.length && !prev.size ? `；${gone.length} 款之前在、这次没看到` : ''}`);
+    return done('done', { products: items.length, available, counts, note: prev.size ? '' : 'first' });
+  }
+
+  runner.register('brand.collect', {
+    title: '采集品牌官网（连衣裙目录 + 变化监控）', lane: 'web',
+    async run(ctx) {
+      const brands = (ctx.params.brandIds || []).map((id) => repo.getBrand(id)).filter(Boolean);
+      if (!brands.length) return { summary: '没有品牌' };
+      const parts = [];
+      const fresh = [];
+      for (const [i, brand] of brands.entries()) {
+        ctx.checkCancel();
+        ctx.progress(i, brands.length, brand.name);
+        try {
+          const before = repo.brandStats()[brand.id]?.products || 0;
+          const r = await collectBrand(ctx, brand, { bestSellers: ctx.params.bestSellers !== false, maxPages: Number(ctx.params.maxPages) || 40 });
+          const added = (repo.brandStats()[brand.id]?.products || 0) - before;
+          if (added > 0) fresh.push(brand.id);
+          parts.push(r.status === 'done' ? `${brand.name} ${r.products} 款${r.counts && Object.keys(r.counts).length ? `（${eventLine(r.counts)}）` : ''}` : `${brand.name} ${r.status === 'blocked' ? '被拦' : '跳过'}`);
+        } catch (error) {
+          if (ctx.signal?.aborted) throw error;
+          ctx.log(`${brand.name} 采集失败：${error.message}`, 'ERROR');
+          parts.push(`${brand.name} 失败`);
+        }
+      }
+      ctx.progress(brands.length, brands.length, '完成');
+      repo.pruneBrandSnapshots();
+      // 采到新款的品牌接着打标（打完自动算设计语言、重建矩阵）
+      if (ctx.params.tag && fresh.length) {
+        runner.enqueue('brand.tag', { projectId: ctx.job.projectId || '', params: { brandIds: fresh, limit: Number(ctx.params.tagLimit) || 80 }, createdBy: ctx.job.createdBy, dedupe: true });
+        ctx.log(`${fresh.length} 个品牌有新款，已排队打标`);
+      }
+      return { summary: parts.join('；'), freshBrands: fresh };
     },
   });
 

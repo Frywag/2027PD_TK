@@ -59,7 +59,7 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
     const hints = [];
     if (step.key === 'brands') {
       const withLang = projectBrands.filter((b) => (b.language?.sampleCount || 0) > 0);
-      metrics = { 目标品牌: targets.length, 本项目品牌: projectBrands.length, 有设计语言: withLang.length, 品牌商品: projectBrands.reduce((a, b) => a + (stats[b.id]?.products || 0), 0), 已打标: projectBrands.reduce((a, b) => a + (stats[b.id]?.tagged || 0), 0) };
+      metrics = { 目标品牌: targets.length, 官网已采: `${targets.filter((b) => b.meta?.catalog).length}/${targets.length}`, 本项目品牌: projectBrands.length, 有设计语言: withLang.length, 品牌商品: projectBrands.reduce((a, b) => a + (stats[b.id]?.products || 0), 0), 已打标: projectBrands.reduce((a, b) => a + (stats[b.id]?.tagged || 0), 0) };
       if (!projectBrands.length) hints.push('先给项目选目标品牌');
       state = status(withLang.length, projectBrands.length);
     } else if (step.key === 'echotik') {

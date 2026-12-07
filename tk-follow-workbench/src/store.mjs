@@ -113,6 +113,21 @@ CREATE TABLE IF NOT EXISTS matrix_rows(
   row_json TEXT NOT NULL DEFAULT '{}', updated_at TEXT NOT NULL, PRIMARY KEY(project_id, product_id));
 CREATE TABLE IF NOT EXISTS matrix_builds(
   project_id TEXT PRIMARY KEY, version TEXT NOT NULL DEFAULT '', data_json TEXT NOT NULL DEFAULT '{}', built_at TEXT NOT NULL);
+-- 品牌官网采集与监控：每次采集一行 brand_runs；每款一张快照（价格、各尺码有没有货、畅销名次）；和上一次比出的变化记 brand_events
+CREATE TABLE IF NOT EXISTS brand_runs(
+  id TEXT PRIMARY KEY, brand_id TEXT NOT NULL, job_id TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+  products INTEGER NOT NULL DEFAULT 0, available INTEGER NOT NULL DEFAULT 0, counts_json TEXT NOT NULL DEFAULT '{}', note TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL, finished_at TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS idx_brand_runs_brand ON brand_runs(brand_id, started_at);
+CREATE TABLE IF NOT EXISTS brand_snapshots(
+  brand_id TEXT NOT NULL, run_id TEXT NOT NULL, external_id TEXT NOT NULL, price REAL, compare_at REAL, available INTEGER NOT NULL DEFAULT 0,
+  sizes_json TEXT NOT NULL DEFAULT '{}', rank INTEGER, taken_at TEXT NOT NULL, PRIMARY KEY(run_id, external_id));
+CREATE INDEX IF NOT EXISTS idx_brand_snapshots_brand ON brand_snapshots(brand_id, taken_at);
+CREATE TABLE IF NOT EXISTS brand_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, brand_id TEXT NOT NULL, run_id TEXT NOT NULL DEFAULT '', external_id TEXT NOT NULL, kind TEXT NOT NULL,
+  detail_json TEXT NOT NULL DEFAULT '{}', at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_brand_events_at ON brand_events(at);
+CREATE INDEX IF NOT EXISTS idx_brand_events_brand ON brand_events(brand_id, at);
 `;
 
 const USER_COLUMNS = 'id, username, display_name, slug, role, ego_profile_id, ego_profile_name, disabled, created_at';
@@ -145,6 +160,9 @@ export function createStore(file = ':memory:') {
   ensureColumn('project_products', 'list_rank', 'INTEGER');
   // 存在主机上的封面图（data/ 下的相对路径）：Echotik 导出表里的封面链接带签名，24 小时后就打不开了
   ensureColumn('tk_products', 'cover_file', "TEXT NOT NULL DEFAULT ''");
+  // 品牌官网采集：第一次 / 最近一次在官网看到、下架时间、有没有货、正价 / 划线价、畅销名次、各尺码有货
+  for (const [col, ddl] of [['first_seen_at', "TEXT NOT NULL DEFAULT ''"], ['last_seen_at', "TEXT NOT NULL DEFAULT ''"], ['gone_at', "TEXT NOT NULL DEFAULT ''"],
+    ['available', 'INTEGER'], ['regular_price', 'REAL'], ['compare_at', 'REAL'], ['rank', 'INTEGER'], ['sizes_json', "TEXT NOT NULL DEFAULT '[]'"]]) ensureColumn('brand_products', col, ddl);
 
   function transaction(fn) {
     db.exec('BEGIN');
