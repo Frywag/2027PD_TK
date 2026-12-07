@@ -219,3 +219,22 @@ test('文案与溶图：档案自动字段、合规检查不误报禁区、交�
   assert.equal(fusionReadiness({ generations: [{ isFinal: true, status: 'done', kind: 'fusion' }, { kind: 'compare', status: 'done' }], brandRefs: [{ url: 'https://x' }] }).ready, true);
   assert.match(PROMPT_TEMPLATES.fusion.build({ brand: 'Buddy Love', refRoles: ['版型参考', '设计语言参考'] }), /^图1是版型参考，图2是设计语言参考/);
 });
+
+test('下载图片：不向图床要 AVIF；链接指定了 AVIF 在 Mac 上转 JPEG，转不了报清楚', async () => {
+  const { downloadImage, IMAGE_ACCEPT } = await import('../src/providers/fetch-image.mjs');
+  const { writeFileSync } = await import('node:fs');
+  assert.ok(!/avif|webp/.test(IMAGE_ACCEPT));
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x20, 0x00, 0x10, 0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9]);
+  const avif = Buffer.concat([Buffer.from([0, 0, 0, 0x1c]), Buffer.from('ftypavif'), Buffer.alloc(40)]);
+  const seen = [];
+  const reply = (body, type) => async (url, init) => { seen.push(init.headers.accept); return new Response(body, { status: 200, headers: { 'content-type': type } }); };
+  const ok = await downloadImage('https://cdn.shopify.com/s/files/x.jpg', { fetchImpl: reply(jpeg, 'image/jpeg') });
+  assert.equal(ok.info.format, 'jpeg');
+  assert.equal(seen[0], IMAGE_ACCEPT);
+  await assert.rejects(downloadImage('https://cdn.example.com/x.avif', { fetchImpl: reply(avif, 'image/avif'), platform: 'linux' }), /AVIF 格式，本机转不成 JPEG/);
+  // Mac：sips 把 AVIF 转成 JPEG（这里用假的 sips 写出一张 JPEG）
+  const run = (bin, args, opts, cb) => { assert.equal(bin, 'sips'); writeFileSync(args[args.length - 1], jpeg); cb(null); };
+  const mac = await downloadImage('https://cdn.example.com/x.avif', { fetchImpl: reply(avif, 'image/avif'), platform: 'darwin', run });
+  assert.equal(mac.info.format, 'jpeg');
+  assert.equal(mac.convertedFrom, 'avif');
+});

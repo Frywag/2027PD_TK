@@ -7,6 +7,28 @@ import { tmpdir } from 'node:os';
 import { imageInfo } from '../lib/image-info.mjs';
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+// 不照抄 Chrome 的 Accept（image/avif,image/webp,…）：Shopify 等图床按 Accept 挑格式，写了 avif 就回 AVIF，
+// 而本地视觉模型、Seedream、图片识别都不认 AVIF。只要 JPEG/PNG，图床就回原格式。
+export const IMAGE_ACCEPT = 'image/jpeg,image/png,image/gif;q=0.9,*/*;q=0.5';
+const isAvif = (b) => b.length >= 12 && b.toString('ascii', 4, 8) === 'ftyp' && /^(avif|avis)$/.test(b.toString('ascii', 8, 12));
+
+/** AVIF → JPEG：macOS 13 以上自带的 sips 能读 AVIF；别的系统、或者转不了时返回 null。 */
+export async function avifToJpeg(buffer, { platform = process.platform, run = execFile } = {}) {
+  if (platform !== 'darwin') return null;
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-avif-'));
+  try {
+    const src = join(dir, 'in.avif');
+    const out = join(dir, 'out.jpg');
+    writeFileSync(src, buffer);
+    await new Promise((resolve, reject) => run('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '90', src, '--out', out], { timeout: 30_000 }, (e) => (e ? reject(e) : resolve())));
+    const next = readFileSync(out);
+    return imageInfo(next) ? next : null;
+  } catch {
+    return null;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 function refererFor(url) {
   try {
@@ -17,10 +39,10 @@ function refererFor(url) {
   } catch { return ''; }
 }
 
-export async function downloadImage(url, { maxBytes = 30 * 1024 * 1024, timeoutMs = 30_000, fetchImpl = fetch } = {}) {
+export async function downloadImage(url, { maxBytes = 30 * 1024 * 1024, timeoutMs = 30_000, fetchImpl = fetch, platform = process.platform, run = execFile } = {}) {
   if (!/^https?:\/\//i.test(String(url || ''))) throw new Error(`不是图片链接：${String(url).slice(0, 80)}`);
   const response = await fetchImpl(url, {
-    headers: { 'user-agent': UA, accept: 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8', referer: refererFor(url) },
+    headers: { 'user-agent': UA, accept: IMAGE_ACCEPT, referer: refererFor(url) },
     redirect: 'follow',
     signal: AbortSignal.timeout(timeoutMs),
   });
@@ -30,12 +52,18 @@ export async function downloadImage(url, { maxBytes = 30 * 1024 * 1024, timeoutM
   const buffer = Buffer.from(await response.arrayBuffer());
   if (buffer.length > maxBytes) throw new Error('图片太大');
   const info = imageInfo(buffer);
+  if (!info && isAvif(buffer)) {
+    // 链接本身指定了 AVIF（不看 Accept）：在 Mac 上转成 JPEG 再用
+    const jpg = await avifToJpeg(buffer, { platform, run });
+    if (jpg) return { buffer: jpg, info: imageInfo(jpg), convertedFrom: 'avif' };
+    throw new Error('图片是 AVIF 格式，本机转不成 JPEG（要 macOS 13 以上自带的 sips）');
+  }
   if (!info) {
     const type = response.headers.get('content-type') || '';
     // 链接是商品页：取 og:image 再下一次
     if (/text\/html/.test(type)) {
       const og = buffer.toString('utf8').match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)/i);
-      if (og) return downloadImage(new URL(og[1], url).toString(), { maxBytes, timeoutMs, fetchImpl });
+      if (og) return downloadImage(new URL(og[1], url).toString(), { maxBytes, timeoutMs, fetchImpl, platform, run });
     }
     throw new Error(`下载回来的不是图片（${type || '未知类型'}）`);
   }
