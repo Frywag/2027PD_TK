@@ -8,6 +8,7 @@ import { blockedBy, platformFromHtml, pickDressCollection, isDress, normalizeSho
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const US_COOKIES = 'localization=US; cart_currency=USD';
+const COMMON_HANDLES = ['dresses', 'all-dresses', 'womens-dresses', 'shop-dresses', 'dress'];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 官网地址 → origin（https://www.example.com）和路径前缀（Zimmermann 的 /us）。 */
@@ -72,8 +73,11 @@ export function createBrandSites({ fetchImpl = fetch, paceMs = 700, timeoutMs = 
       }
       const picked = pickDressCollection(collections);
       out.collections = picked.candidates;
-      // 用候选里第一个真的能翻到连衣裙的
-      for (const c of [...picked.candidates.slice(0, 4), { handle: 'all', title: '全店（按款名筛连衣裙）' }]) {
+      // 用候选里第一个真的能翻到连衣裙的；类目清单关掉了 / 没认出来的，再试几个常见的类目名
+      const tries = [...picked.candidates.slice(0, 4)];
+      for (const handle of COMMON_HANDLES) if (!tries.some((c) => c.handle === handle)) tries.push({ handle, title: handle });
+      tries.push({ handle: 'all', title: '全店（按款名筛连衣裙）' });
+      for (const c of tries) {
         const r = await get(productsUrl(origin, c.handle, 1), { signal });
         const products = asJson(r)?.products || [];
         const dresses = products.filter(isDress).length;

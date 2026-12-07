@@ -23,6 +23,7 @@ import { isLfsPointer, lfsHint, LFS_PULL } from './lib/lfs.mjs';
 import { csvObjects } from './lib/csv.mjs';
 import { heatOf, EVENT_KINDS as BRAND_EVENT_KINDS } from './domain/brand-catalog.mjs';
 import { SEED_BRANDS, isTarget, DEFAULT_MEDIAN_THRESHOLD } from './domain/brands.mjs';
+import { LEAD_POOL, DEFAULT_DISCOVER, judgeLead, sortLeads, ageFit, rankLabel, libraryIndex } from './domain/brand-discovery.mjs';
 import { AXES, RULERS, EXTRA, flatAxes, tagFromText, planFields, visionUserText, textSettled } from './domain/tagging.mjs';
 import { createTaxonomyRegistry, editorView, templateTaxonomy, validateTaxonomy, parseTaxonomyInput, compileTaxonomy, summarize, TaxonomyError, GROUPS, ASK } from './domain/taxonomy.mjs';
 import { profileFromScoredRows, describeLanguage, scoreProduct, TIER } from './domain/matching.mjs';
@@ -102,7 +103,7 @@ export function createApp(config, overrides = {}) {
   monitor = createMonitor({ ego, store, config, llm, seedream, jobs, imageHost });
   const taxonomies = overrides.taxonomies || createTaxonomyRegistry({ userDir: join(config.dataDir, 'taxonomies') });
   const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
-  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies, downloadImage: overrides.downloadImage, brandSites: overrides.brandSites });
+  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies, downloadImage: overrides.downloadImage, brandSites: overrides.brandSites, siteRank: overrides.siteRank });
 
   // ---------- SSE ----------
   const liveClients = new Set();
@@ -340,6 +341,65 @@ export function createApp(config, overrides = {}) {
     const params = { brandIds: brandIdsFrom(body), tag: Boolean(body.tag), bestSellers: body.bestSellers !== false, reprobe: Boolean(body.reprobe), ...(body.tagLimit ? { tagLimit: Number(body.tagLimit) } : {}) };
     const job = jobs.enqueue('brand.collect', { projectId: body.projectId || '', params, createdBy: actor(ctx), dedupe: true, title: `采集品牌官网：${params.brandIds.length === 1 ? repo.getBrand(params.brandIds[0]).name : `${params.brandIds.length} 个品牌`}` });
     return { job };
+  });
+  // ---------- 找新品牌 ----------
+  const SOURCES = ['pool', 'model', 'paste'];
+  const discoverSettings = () => ({ ...DEFAULT_DISCOVER, ...store.getSetting('brands:discover', {}) });
+  const leadView = (l, cfg = discoverSettings(), t = threshold()) => ({ ...l, ...judgeLead(l.info, { threshold: t, minDresses: cfg.minDresses }), ageFit: ageFit(l.info.age, cfg), rankLabel: rankLabel(l.info.rank) });
+  route('GET', '/api/brands/leads', () => {
+    const cfg = discoverSettings();
+    const t = threshold();
+    return { leads: sortLeads(repo.listLeads().map((l) => leadView(l, cfg, t))), threshold: t, settings: cfg, poolSize: LEAD_POOL.length, llm: { configured: llm.configured, model: config.llm.model } };
+  });
+  route('POST', '/api/brands/discover', async (ctx) => {
+    const body = await jsonBody(ctx.req);
+    const text = String(body.text || '').slice(0, 20_000);
+    const sources = (Array.isArray(body.sources) ? body.sources : DEFAULT_DISCOVER.sources).filter((x) => SOURCES.includes(x) && (x !== 'paste' || text.trim()));
+    if (!sources.length) throw badRequest('至少选一个候选来源（候选池 / 大模型推荐 / 粘贴名单）');
+    const ageMin = Math.max(14, Math.min(80, Number(body.ageMin) || DEFAULT_DISCOVER.ageMin));
+    const ageMax = Math.max(ageMin + 1, Math.min(90, Number(body.ageMax) || DEFAULT_DISCOVER.ageMax));
+    const cfg = { ...discoverSettings(), sources, ageMin, ageMax, count: Math.max(5, Math.min(60, Number(body.count) || DEFAULT_DISCOVER.count)), browser: body.browser !== false };
+    store.setSetting('brands:discover', cfg);
+    const job = jobs.enqueue('brand.discover', { params: { ...cfg, text, recheck: Boolean(body.recheck), threshold: threshold() }, createdBy: actor(ctx), dedupe: true });
+    return { job, settings: cfg };
+  });
+  route('PUT', '/api/brands/leads/:id', async (ctx) => {
+    const lead = need(repo.getLead(ctx.params.id), '候选不存在');
+    const { status } = await jsonBody(ctx.req);
+    if (!['new', 'ignored'].includes(status)) throw badRequest('status 只能是 new 或 ignored');
+    return { lead: leadView(repo.setLeadStatus(lead.id, status)) };
+  });
+  /** 候选加进品牌库：中位价用实测值（非美元按约数汇率折，没核到用大模型估计），被拦的带上类目页走浏览器路线；collect = 加完马上采集。 */
+  route('POST', '/api/brands/leads/add', async (ctx) => {
+    const body = await jsonBody(ctx.req);
+    const cfg = discoverSettings();
+    const added = [];
+    const skipped = [];
+    for (const id of Array.isArray(body.ids) ? body.ids : []) {
+      const lead = repo.getLead(id);
+      if (!lead || lead.status === 'added') continue;
+      const lib = libraryIndex(repo.listBrands());
+      if (lib.has({ key: lead.key, name: lead.name })) { repo.setLeadStatus(lead.id, 'added', { brandId: lib.byName(lead.name)?.id || '' }); skipped.push(lead.name); continue; }
+      const i = lead.info || {};
+      const j = judgeLead(i, { threshold: threshold(), minDresses: cfg.minDresses });
+      const usd = (i.currency || 'USD') === 'USD';
+      const median = j.medianUsd ?? i.priceGuess ?? null;
+      const listing = i.route === 'browser' && i.listUrl ? { listUrl: i.listUrl, pageParam: '', pages: 1, scrolls: 12, ...(i.platform === 'shopify' ? { shopifyHandle: i.collection || 'dresses' } : {}) } : null;
+      const brand = repo.upsertBrand({
+        name: lead.name, url: lead.url, medianPrice: median, audience: i.audience || '', tier: i.family || '', status: 'candidate',
+        source: `找新品牌（${(i.sources || [lead.source]).map((x) => ({ pool: '候选池', model: '大模型推荐', paste: '粘贴名单' }[x] || x)).join(' + ')}）`, notes: i.note || '',
+        meta: {
+          family: i.family || '', medianSource: j.medianUsd != null ? (usd ? 'site' : 'estimate') : median != null ? 'guess' : '',
+          discover: { leadId: lead.id, age: i.age || null, rank: i.rank || null, dresses: i.dresses || 0, median: i.median ?? null, currency: i.currency || '', method: i.method || '', checkedAt: lead.checkedAt },
+          ...(listing ? { site: { listing, listingManual: true } } : {}),
+        },
+      });
+      repo.setLeadStatus(lead.id, 'added', { brandId: brand.id });
+      added.push(brand);
+    }
+    if (added.length) store.event('BRANDS_DISCOVERED', `找新品牌：加入 ${added.length} 个（${added.map((b) => b.name).join('、')}）`, { actor: actor(ctx) });
+    const job = body.collect && added.length ? jobs.enqueue('brand.collect', { projectId: body.projectId || '', params: { brandIds: added.map((b) => b.id), tag: monitorSettings().tag, bestSellers: true }, createdBy: actor(ctx), dedupe: true, title: `采集新加入的品牌官网：${added.length} 个` }) : null;
+    return { added: added.map((b) => ({ id: b.id, name: b.name })), skipped, job };
   });
   route('GET', '/api/brands/monitor', (ctx) => {
     const days = Math.max(1, Math.min(180, Number(ctx.query.get('days')) || 14));

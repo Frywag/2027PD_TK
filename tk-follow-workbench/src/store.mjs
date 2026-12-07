@@ -128,6 +128,11 @@ CREATE TABLE IF NOT EXISTS brand_events(
   detail_json TEXT NOT NULL DEFAULT '{}', at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_brand_events_at ON brand_events(at);
 CREATE INDEX IF NOT EXISTS idx_brand_events_brand ON brand_events(brand_id, at);
+-- 找新品牌：候选（内置候选池 / 大模型推荐 / 粘贴的名单），实测官网后的结果放 info_json；status = new / added / ignored
+CREATE TABLE IF NOT EXISTS brand_leads(
+  id TEXT PRIMARY KEY, domain_key TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'new', brand_id TEXT NOT NULL DEFAULT '', info_json TEXT NOT NULL DEFAULT '{}', checked_at TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(domain_key));
 `;
 
 const USER_COLUMNS = 'id, username, display_name, slug, role, ego_profile_id, ego_profile_name, disabled, created_at';

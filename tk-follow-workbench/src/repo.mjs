@@ -30,6 +30,10 @@ export const parseProduct = (r) => r && ({
   grid: parseJson(r.grid_json, {}), monthly: parseJson(r.monthly_json, {}), reviewStats: parseJson(r.reviews_json, {}), media: parseJson(r.media_json, {}),
   detail: parseJson(r.detail_json, {}), source: r.source, collectedAt: r.collected_at, updatedAt: r.updated_at,
 });
+export const parseLead = (r) => r && ({
+  id: r.id, key: r.domain_key, name: r.name, url: r.url, source: r.source, status: r.status, brandId: r.brand_id, info: parseJson(r.info_json, {}),
+  checkedAt: r.checked_at, createdAt: r.created_at, updatedAt: r.updated_at,
+});
 const parseCoverage = (r) => r && ({
   productId: r.product_id, dataset: r.dataset, dateStart: r.date_start, dateEnd: r.date_end, status: r.status, expected: r.expected,
   collected: r.collected, lastError: r.last_error || '', sortEvidence: r.sort_evidence || '', checkedAt: r.checked_at,
@@ -157,6 +161,14 @@ export function createRepo(store) {
       for (const r of rows) stmt.run(at, r.id);
       return rows.map((r) => r.external_id);
     },
+    /** 第一次采到官网后：导入（P5 / CSV）而官网上已经没有的款记为下架，满一年后不再算进设计语言。返回款数。 */
+    retireImported(brandId, seenIds, at) {
+      const seen = new Set(seenIds);
+      const rows = db.prepare("SELECT id, external_id FROM brand_products WHERE brand_id=? AND last_seen_at='' AND gone_at=''").all(brandId).filter((r) => !seen.has(r.external_id));
+      const stmt = db.prepare('UPDATE brand_products SET gone_at=?, available=0 WHERE id=?');
+      for (const r of rows) stmt.run(at, r.id);
+      return rows.length;
+    },
     startBrandRun(brandId, { jobId = '', method = '' } = {}) {
       const id = newId('br_');
       db.prepare('INSERT INTO brand_runs(id,brand_id,job_id,method,status,started_at) VALUES(?,?,?,?,?,?)').run(id, brandId, jobId, method, 'running', nowIso());
@@ -201,6 +213,31 @@ export function createRepo(store) {
         WHERE ${where.join(' AND ')} ORDER BY e.at DESC, e.id DESC LIMIT ?`).all(...args, limit)
         .map((r) => ({ id: r.id, brandId: r.brand_id, brandName: r.brand_name || '', externalId: r.external_id, kind: r.kind, detail: parseJson(r.detail_json, {}), at: r.at, title: r.title || '', url: r.url || '', imageUrl: r.image_url || '', price: r.cur_price, rank: r.rank }));
     },
+
+    // ---------- 找新品牌（候选） ----------
+    listLeads: () => db.prepare('SELECT * FROM brand_leads ORDER BY updated_at DESC').all().map(parseLead),
+    getLead: (id) => parseLead(db.prepare('SELECT * FROM brand_leads WHERE id=?').get(id)),
+    getLeadByKey: (key) => parseLead(db.prepare('SELECT * FROM brand_leads WHERE domain_key=?').get(key)),
+    /** 按域名合并：info 浅合并（新的盖旧的），来源记最早的（候选池 > 大模型 > 粘贴都行，只是说明）。 */
+    upsertLead({ key, name, url, source = '', info = {}, checkedAt } = {}) {
+      const t = nowIso();
+      const existing = repo.getLeadByKey(key);
+      if (existing) {
+        const merged = { ...existing.info, ...Object.fromEntries(Object.entries(info).filter(([, v]) => v !== undefined)) };
+        db.prepare('UPDATE brand_leads SET name=?, url=?, source=?, info_json=?, checked_at=?, updated_at=? WHERE id=?')
+          .run(name || existing.name, url || existing.url, existing.source || source, toJson(merged), checkedAt ?? existing.checkedAt, t, existing.id);
+        return repo.getLead(existing.id);
+      }
+      const id = newId('bl_');
+      db.prepare('INSERT INTO brand_leads(id,domain_key,name,url,source,info_json,checked_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)')
+        .run(id, key, name || key, url || `https://${key}`, source, toJson(info), checkedAt || '', t, t);
+      return repo.getLead(id);
+    },
+    setLeadStatus(id, status, { brandId } = {}) {
+      db.prepare('UPDATE brand_leads SET status=?, brand_id=COALESCE(?, brand_id), updated_at=? WHERE id=?').run(status, brandId ?? null, nowIso(), id);
+      return repo.getLead(id);
+    },
+    deleteLead: (id) => db.prepare('DELETE FROM brand_leads WHERE id=?').run(id),
 
     // ---------- TK 商品 ----------
     upsertProduct(p, { keepTags = true } = {}) {

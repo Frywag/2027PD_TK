@@ -6,6 +6,10 @@
 
 const DRESS_WORDS = /\b(dress|dresses|gown|gowns|slip\s?dress|sundress|minidress|maxidress|frock|kaftan|caftan)\b/i;
 const NOT_PRODUCT = /gift\s?card|e-?gift|swatch|fabric sample|sample sale bundle|mystery box|shipping insurance|shipping protection|package protection|donation/i;
+// 法语 / 西语 / 德语 / 意语 / 荷兰语的款名把“连衣裙”放最前（Rouje 的 “Robe ALEXINE”），英文的 robe 是浴袍
+const FOREIGN_DRESS = /^(robe|vestido|kleid|abito|jurk)\s+\S/i;
+const FOREIGN_TYPE = /^(robes?|vestidos?|kleider|abiti|jurken)$/i;
+const SLEEPWEAR_TYPE = /sleep|lounge|bath|pajama|pyjama|nightwear/i;
 const NOT_DRESS = /\b(top|blouse|shirt|skirt|pant|trouser|short|jumpsuit|romper|set|cardigan|sweater|jacket|coat|blazer|bag|belt|scarf|earring|necklace|hat|shoe|sandal|robe|pajama|swim|bikini|kids?|girls?|baby|toddler)\b/i;
 
 /** 这款是不是连衣裙（类目里常混进礼品卡、配饰、色卡）。 */
@@ -15,13 +19,24 @@ export function isDress(p = {}) {
   const tags = Array.isArray(p.tags) ? p.tags.join(' ') : String(p.tags || '');
   if (NOT_PRODUCT.test(`${title} ${type}`)) return false;
   if (DRESS_WORDS.test(title)) return true;
-  if (DRESS_WORDS.test(type)) return !NOT_DRESS.test(title);
+  if (FOREIGN_DRESS.test(title.trim()) && !SLEEPWEAR_TYPE.test(type)) return true;
+  if (DRESS_WORDS.test(type) || FOREIGN_TYPE.test(type.trim())) return !NOT_DRESS.test(title);
   // 款名不带 dress、类型写的是季节（Doen 的 “WINTER 26”）：看标签
   return DRESS_WORDS.test(tags) && !NOT_DRESS.test(`${title} ${type}`);
 }
 
 /** 只有款名时（浏览器读类目页）：不是礼品卡 / 配饰 / 上衣等就算连衣裙（类目页本来就是连衣裙类目）。 */
-export const looksLikeDress = (title = '') => !NOT_PRODUCT.test(title) && (DRESS_WORDS.test(title) || !NOT_DRESS.test(title));
+export const looksLikeDress = (title = '') => !NOT_PRODUCT.test(title) && (DRESS_WORDS.test(title) || FOREIGN_DRESS.test(String(title).trim()) || !NOT_DRESS.test(title));
+
+/** 设计语言、打标只看“现在的品牌”：官网在售的款 + 近一年下架的款（还没采过官网的品牌：导入的款全算）。 */
+export const LANGUAGE_WINDOW_DAYS = 365;
+export function inLanguageWindow(p = {}, { now = Date.now(), days = LANGUAGE_WINDOW_DAYS } = {}) {
+  if (!p.goneAt) return true;
+  const t = Date.parse(p.goneAt);
+  return !Number.isFinite(t) || t >= now - days * 86_400_000;
+}
+/** 打标排队：官网在售的先打，导入还没核过的其次，已下架的最后。 */
+export const catalogOrder = (p = {}) => (p.lastSeenAt && !p.goneAt ? 0 : !p.goneAt ? 1 : 2);
 
 // ---------------------------------------------------------------- 识别类目
 const GOOD_HANDLES = ['dresses', 'all-dresses', 'womens-dresses', 'women-dresses', 'all-women-dresses', 'shop-dresses', 'dresses-all', 'clothing-dresses', 'dress', 'shop-all-dresses', 'the-dress-shop', 'dresses-1', 'all-dresses-1'];

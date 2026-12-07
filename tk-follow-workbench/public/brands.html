@@ -32,6 +32,14 @@
 .cards.compact{grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:12px}
 details.legacy{margin-top:14px}
 details.legacy summary{cursor:pointer;color:var(--text-2)}
+#leadTable{min-width:1060px}
+#leadTable td.brand{min-width:200px;max-width:300px}
+#leadTable td.note{max-width:260px}
+.thumbs{display:flex;gap:3px;margin-top:4px}
+.thumbs img{width:28px;height:38px;object-fit:cover;border-radius:4px;flex:none}
+.lead-set input[type=number]{width:64px}
+.lead-bulk{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+#dText{width:100%;margin-top:8px}
 </style>
 </head>
 <body>
@@ -52,6 +60,23 @@ details.legacy summary{cursor:pointer;color:var(--text-2)}
         <button class="btn" id="btnTagAll" title="目标品牌轮流看图，每个品牌分布稳定就停（自适应抽样）；打完自动算设计语言、重建当前项目的矩阵">目标品牌一起打标</button>
       </div></header>
     <div class="table-wrap"><table class="data" id="brandTable"><thead><tr><th>品牌</th><th class="num">中位价</th><th>目标</th><th>定位（人群×场合）</th><th>官网（采集 · 监控）</th><th class="num">商品</th><th class="num">已打标</th><th>设计语言</th><th></th></tr></thead><tbody></tbody></table></div>
+  </section>
+  <section class="block" id="discoverBox">
+    <header><div><h2>找新品牌</h2><p id="discoverSub">候选来自内置候选池、大模型推荐和你粘贴的名单。每个都实际打开官网核：连衣裙款数、正价中位数（美元）对门槛；网站热度用 Tranco 全球网站排名（越小越火，只代表流量）。年龄段是候选池 / 大模型的判断，没有公开数据能核，加入前人工看一眼。</p></div>
+      <div class="actions"><button class="btn" id="btnDiscover">一键找品牌</button></div></header>
+    <div class="mon-set lead-set">
+      <label class="inline">人群年龄 <input type="number" id="dAgeMin" min="14" max="80" aria-label="年龄下限"> – <input type="number" id="dAgeMax" min="15" max="90" aria-label="年龄上限"> 岁</label>
+      <label class="inline"><input type="checkbox" id="dPool"> 内置候选池 <span class="muted" id="dPoolN"></span></label>
+      <label class="inline"><input type="checkbox" id="dModel"> 大模型推荐 <input type="number" id="dCount" min="5" max="60" aria-label="推荐几个"> 个</label>
+      <label class="inline" title="服务器直连读不了的（被拦 / 不是 Shopify），有类目页地址就用主机的 Ego Lite 读一页抽样"><input type="checkbox" id="dBrowser"> 被拦的用浏览器抽样核价</label>
+      <label class="inline"><input type="checkbox" id="dRecheck"> 两周内核过的也重核</label>
+      <span class="small muted" id="dNote"></span>
+    </div>
+    <details class="legacy"><summary>粘贴自己的名单（一行一个：品牌名 | 官网）</summary>
+      <textarea id="dText" rows="5" placeholder="Doen | shopdoen.com&#10;Sezane | https://www.sezane.com&#10;只写品牌名也行（要配了文字模型，由模型补官网）"></textarea></details>
+    <div class="feed-filters" id="leadFilters" style="margin-top:16px"></div>
+    <div class="table-wrap"><table class="data" id="leadTable"><thead><tr><th><input type="checkbox" id="leadAll" aria-label="全选"></th><th>品牌</th><th>人群（年龄）</th><th>官网实测</th><th class="num">连衣裙</th><th class="num">正价中位</th><th>网站热度</th><th>结论</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="lead-bulk"><button class="btn" id="btnLeadAdd" disabled>加入品牌库并采集</button><span class="small muted" id="leadSel">勾选候选后加入：达标的会自动成为目标品牌，加完马上采集官网。</span></div>
   </section>
   <div class="grid2">
     <section class="block"><header><div><h2>导入品牌商品</h2><p>P5 脚本的 p5_brand_products.csv，或 WorkBuddy 采集器的 products.csv（30 字段）。</p></div></header>
@@ -188,12 +213,94 @@ async function loadFeed() {
     : [h('tr', h('td.empty', { colSpan: 5 }, withCatalog.length ? '这段时间没有变化（第一次采集只建底，从第二次开始记变化）。' : '还没有官网数据。'))]));
 }
 
+// ---------- 找新品牌 ----------
+const VERDICT = { pass: ['达标', 'green'], fx: ['外币价·按汇率估', 'blue'], check: ['待核价', 'orange'], low: ['价低于门槛', ''], few: ['连衣裙太少', ''], dead: ['官网打不开', 'red'], unchecked: ['还没核', ''] };
+const LEAD_TABS = [['pass', '达标', (l) => l.status === 'new' && ['pass', 'fx'].includes(l.verdict)], ['check', '待核价', (l) => l.status === 'new' && l.verdict === 'check'],
+  ['low', '价低 / 款少', (l) => l.status === 'new' && ['low', 'few'].includes(l.verdict)], ['dead', '打不开', (l) => l.status === 'new' && ['dead', 'unchecked'].includes(l.verdict)],
+  ['added', '已加入', (l) => l.status === 'added'], ['ignored', '已忽略', (l) => l.status === 'ignored'], ['all', '全部', () => true]];
+const SRC = { pool: '候选池', model: '大模型', paste: '粘贴' };
+const leadState = { tab: 'pass', picked: new Set(), data: null };
+const leadFail = (e) => { $('dNote').textContent = `候选读不到：${e.message}`; };
+const money = (n) => (n == null ? '' : `$${Math.round(n).toLocaleString('en-US')}`);
+
+function renderLeadSettings(data) {
+  const cfg = data.settings || {};
+  $('dAgeMin').value = cfg.ageMin ?? 25;
+  $('dAgeMax').value = cfg.ageMax ?? 45;
+  $('dPool').checked = (cfg.sources || []).includes('pool');
+  $('dModel').checked = data.llm?.configured && (cfg.sources || []).includes('model');
+  $('dModel').disabled = !data.llm?.configured;
+  $('dCount').value = cfg.count ?? 30;
+  $('dBrowser').checked = cfg.browser !== false;
+  $('dPoolN').textContent = `${data.poolSize} 个`;
+  $('dNote').textContent = data.llm?.configured ? `大模型：${data.llm.model}` : '没配文字模型（.env 的 LLM_MODEL），只能用候选池和粘贴的名单';
+}
+
+function leadRow(l) {
+  const i = l.info || {};
+  const [vText, vTone] = VERDICT[l.verdict] || [l.verdict, ''];
+  const pickable = l.status === 'new' && l.verdict !== 'dead';
+  const trend = i.rank && i.rank30 ? (i.rank30 > i.rank * 1.1 ? h('span.small', { style: { color: 'var(--green-text)' }, title: `30 天前 #${i.rank30.toLocaleString('en-US')}` }, ' ↑升') : i.rank30 < i.rank * 0.9 ? h('span.small.muted', { title: `30 天前 #${i.rank30.toLocaleString('en-US')}` }, ' ↓降') : null) : null;
+  const route = i.method === 'shopify-json' ? 'Shopify 直连' : /^browser/.test(i.method || '') ? '浏览器抽样' : i.blocked ? `被拦 · ${i.blocked}` : i.platform ? `${i.platform === 'shopify' ? 'Shopify' : i.platform} · 没读到价` : '';
+  const median = l.medianUsd != null
+    ? [h('b', money(l.medianUsd)), i.currency && i.currency !== 'USD' ? h('div.small.muted', `${i.currency} ${i.median}`) : i.priceMin != null ? h('div.small.muted', `${money(i.priceMin)}–${money(i.priceMax)}`) : null]
+    : i.priceGuess ? h('span.muted', { title: '大模型的估计，官网没核到' }, `模型估 ${money(i.priceGuess)}`) : h('span.muted', '–');
+  return h('tr',
+    h('td', pickable ? h('input', { type: 'checkbox', 'aria-label': `选 ${l.name}`, checked: leadState.picked.has(l.id), onchange: (e) => { e.target.checked ? leadState.picked.add(l.id) : leadState.picked.delete(l.id); updateLeadBulk(); } }) : null),
+    h('td.brand', h('b', l.name), h('div.small', h('a', { href: l.url, target: '_blank', rel: 'noreferrer' }, l.url.replace(/^https?:\/\//, ''))),
+      h('div.small.muted', [(i.sources || [l.source]).map((x) => SRC[x] || x).join(' + '), i.note && l.verdict !== 'check' && l.verdict !== 'dead' ? ` · ${i.note}` : ''].join(''))),
+    h('td.small', i.audience || '', i.age ? h('div', `${i.age[0]}–${i.age[1]} 岁 `, l.ageFit === 'young' ? h('span.tag.orange', '偏年轻') : l.ageFit === 'mature' ? h('span.tag.orange', '偏成熟') : null) : null),
+    h('td.small', route, i.sample?.length ? h('div.thumbs', i.sample.map((x) => h('a', { href: x.url, target: '_blank', rel: 'noreferrer', title: `${x.title} $${x.price}` }, TK.img(x.imageUrl, 'x')))) : null),
+    h('td.num', i.dresses ? `${i.dresses}${i.sampled ? ' 抽样' : ''}` : h('span.muted', '–')),
+    h('td.num', median),
+    h('td.small', i.rank ? [h('span', `#${i.rank.toLocaleString('en-US')}`), trend, h('div', h(`span.tag${l.rankLabel === '很火' || l.rankLabel === '火' ? '.green' : ''}`, l.rankLabel))] : h('span.muted', i.checkedAt ? '没上榜' : '–')),
+    h('td.small.note', h(`span.tag${vTone ? `.${vTone}` : ''}`, vText), (l.verdict === 'check' || l.verdict === 'dead') && i.note ? h('div.muted', i.note.slice(0, 120)) : null),
+    h('td', h('div.row-acts',
+      l.status === 'added' ? h('span.tag.green', '已加入') : l.status === 'ignored'
+        ? h('button.btn.small.ghost', { onclick: act(null, async () => { await api(`/api/brands/leads/${l.id}`, { method: 'PUT', body: { status: 'new' } }); loadLeads(); }) }, '恢复')
+        : [l.verdict !== 'dead' ? h('button.btn.small', { title: '加入品牌库并马上采集官网', onclick: act(null, async () => { await addLeads([l.id]); }) }, '加入') : null,
+          h('button.btn.small.ghost', { onclick: act(null, async () => { leadState.picked.delete(l.id); await api(`/api/brands/leads/${l.id}`, { method: 'PUT', body: { status: 'ignored' } }); loadLeads(); }) }, '忽略')])));
+}
+
+function updateLeadBulk() {
+  const n = leadState.picked.size;
+  $('btnLeadAdd').disabled = !n;
+  $('btnLeadAdd').classList.toggle('primary', n > 0);
+  $('btnLeadAdd').textContent = n ? `把勾选的 ${n} 个加入品牌库并采集` : '加入品牌库并采集';
+}
+
+async function addLeads(ids) {
+  const r = await api('/api/brands/leads/add', { method: 'POST', body: { ids, collect: true, projectId: TK.projectId() } });
+  ids.forEach((id) => leadState.picked.delete(id));
+  toast(`加入 ${r.added.length} 个${r.skipped.length ? `（${r.skipped.join('、')} 已在品牌库）` : ''}${r.job ? '，已排队采集官网' : ''}`);
+  load();
+}
+
+async function loadLeads() {
+  const data = await api('/api/brands/leads');
+  if (!leadState.data) renderLeadSettings(data);
+  leadState.data = data;
+  const leads = data.leads;
+  const counts = Object.fromEntries(LEAD_TABS.map(([k, , f]) => [k, leads.filter(f).length]));
+  if (leads.length && !counts[leadState.tab] && leadState.tab === 'pass') leadState.tab = 'all';
+  $('btnDiscover').classList.toggle('primary', !leads.length);
+  $('leadFilters').replaceChildren(...LEAD_TABS.map(([k, label]) => h(`button.tag${leadState.tab === k ? '.blue' : ''}`, { type: 'button', 'aria-pressed': String(leadState.tab === k), onclick: () => { leadState.tab = k; loadLeads().catch(leadFail); } }, `${label} ${counts[k]}`)));
+  const shown = leads.filter(LEAD_TABS.find(([k]) => k === leadState.tab)[2]);
+  for (const id of [...leadState.picked]) if (!leads.some((l) => l.id === id && l.status === 'new')) leadState.picked.delete(id);
+  $('leadAll').checked = shown.length > 0 && shown.filter((l) => l.status === 'new' && l.verdict !== 'dead').every((l) => leadState.picked.has(l.id));
+  $('leadAll').onchange = (e) => { for (const l of shown) if (l.status === 'new' && l.verdict !== 'dead') e.target.checked ? leadState.picked.add(l.id) : leadState.picked.delete(l.id); loadLeads().catch(leadFail); };
+  $('leadTable').querySelector('tbody').replaceChildren(...(shown.length ? shown.map(leadRow)
+    : [h('tr', h('td.empty', { colSpan: 9 }, leads.length ? '这一栏没有候选。' : `还没找过：点「一键找品牌」。会实测内置候选池里的 ${data.poolSize} 个品牌${data.llm?.configured ? '和大模型推荐的' : ''}，每个打开官网核连衣裙款数和正价中位数，大约几分钟。`))]));
+  updateLeadBulk();
+}
+
 async function load() {
   const data = await api('/api/brands');
   lastBrands = data.brands;
   threshold = data.threshold;
   document.getElementById('threshold').value = threshold;
   renderMonitor(data.monitor);
+  loadLeads().catch(leadFail);
   $('btnCollect').classList.toggle('primary', data.brands.length > 0 && !data.brands.some((b) => b.meta?.catalog));
   // 主按钮只给“下一步”：没有品牌时导入种子品牌，有品牌但还没有商品时导入商品
   const noProducts = data.brands.every((b) => !b.stats?.products);
@@ -204,7 +311,7 @@ async function load() {
   loadFeed().catch(feedFail);
   tbody.replaceChildren(...data.brands.map((b) => h('tr',
     h('td', h('b', b.name), h('div.small.muted', b.url ? h('a', { href: b.url, target: '_blank', rel: 'noreferrer' }, b.url.replace(/^https?:\/\//, '')) : '')),
-    h('td.num', b.medianPrice != null ? `$${b.medianPrice}` : '–', b.meta?.medianSource === 'site' ? h('div.small.muted', { title: '官网连衣裙正价中位数（最近一次采集）' }, b.meta.seedMedian != null ? `官网实测 · 报告 $${b.meta.seedMedian}` : '官网实测') : b.meta?.productMedian ? h('div.small.muted', `商品中位 $${b.meta.productMedian}`) : null),
+    h('td.num', b.medianPrice != null ? `$${b.medianPrice}` : '–', b.meta?.medianSource === 'site' ? h('div.small.muted', { title: '官网连衣裙正价中位数（最近一次采集）' }, b.meta.seedMedian != null ? `官网实测 · 报告 $${b.meta.seedMedian}` : '官网实测') : b.meta?.medianSource === 'estimate' ? h('div.small.muted', { title: '官网是外币价，按约数汇率折成美元；采到美元价后自动更新' }, '外币按汇率估') : b.meta?.medianSource === 'guess' ? h('div.small.muted', { title: '找新品牌时官网没核到价，用的是大模型的估计；采集后自动更新' }, '大模型估计') : b.meta?.productMedian ? h('div.small.muted', `商品中位 $${b.meta.productMedian}`) : null),
     h('td', h('select', { 'aria-label': `${b.name} 是否纳入目标`, onchange: act(null, async (e) => { await api(`/api/brands/${b.id}`, { method: 'PUT', body: { status: e.target.value } }); load(); }) },
       [['candidate', b.target ? '按门槛：是' : '按门槛：否'], ['target', '强制纳入'], ['excluded', '排除']].map(([v, l]) => h('option', { value: v, selected: b.status === v }, l)))),
     h('td.small', b.audience || '', b.tier ? h('div.muted', b.tier) : null),
@@ -293,6 +400,13 @@ $('btnCollect').onclick = act($('btnCollect'), async () => {
   toast(`已排队采集 ${targets.length} 个目标品牌的官网${$('monTag').checked ? '，有新款会接着打标' : ''}`);
 });
 for (const id of ['monOn', 'monTime', 'monScope', 'monTag']) $(id).onchange = act(null, saveMonitor);
+$('btnDiscover').onclick = act($('btnDiscover'), async () => {
+  const sources = [$('dPool').checked && 'pool', $('dModel').checked && 'model', $('dText').value.trim() && 'paste'].filter(Boolean);
+  if (!sources.length) { toast('至少选一个来源：内置候选池、大模型推荐，或者粘贴名单', { error: true }); return; }
+  await api('/api/brands/discover', { method: 'POST', body: { sources, text: $('dText').value, count: Number($('dCount').value) || 30, ageMin: Number($('dAgeMin').value) || 25, ageMax: Number($('dAgeMax').value) || 45, browser: $('dBrowser').checked, recheck: $('dRecheck').checked } });
+  toast('已排队：逐个打开官网核价，进度在右上角任务里；核完这里自动刷新');
+});
+$('btnLeadAdd').onclick = act($('btnLeadAdd'), async () => { if (leadState.picked.size) await addLeads([...leadState.picked]); });
 document.getElementById('btnCrawl').onclick = act(document.getElementById('btnCrawl'), async () => {
   const codes = document.getElementById('crawlCodes').value.split(',').map((s) => s.trim()).filter(Boolean);
   await TK.runJob('brand.crawl', { projectId: '', params: { codes, limit: Number(document.getElementById('crawlLimit').value) || 0 } });
