@@ -23,7 +23,7 @@ import { isLfsPointer, lfsHint, LFS_PULL } from './lib/lfs.mjs';
 import { csvObjects } from './lib/csv.mjs';
 import { heatOf, EVENT_KINDS as BRAND_EVENT_KINDS } from './domain/brand-catalog.mjs';
 import { SEED_BRANDS, isTarget, DEFAULT_MEDIAN_THRESHOLD } from './domain/brands.mjs';
-import { LEAD_POOL, DEFAULT_DISCOVER, judgeLead, sortLeads, ageFit, rankLabel, libraryIndex } from './domain/brand-discovery.mjs';
+import { LEAD_POOL, DEFAULT_DISCOVER, CATEGORIES, categoryOf, thresholdFor, judgeLead, sortLeads, ageFit, rankLabel, libraryIndex } from './domain/brand-discovery.mjs';
 import { AXES, RULERS, EXTRA, flatAxes, tagFromText, planFields, visionUserText, textSettled } from './domain/tagging.mjs';
 import { createTaxonomyRegistry, editorView, templateTaxonomy, validateTaxonomy, parseTaxonomyInput, compileTaxonomy, summarize, TaxonomyError, GROUPS, ASK } from './domain/taxonomy.mjs';
 import { profileFromScoredRows, describeLanguage, scoreProduct, TIER } from './domain/matching.mjs';
@@ -345,11 +345,33 @@ export function createApp(config, overrides = {}) {
   // ---------- 找新品牌 ----------
   const SOURCES = ['pool', 'model', 'paste'];
   const discoverSettings = () => ({ ...DEFAULT_DISCOVER, ...store.getSetting('brands:discover', {}) });
-  const leadView = (l, cfg = discoverSettings(), t = threshold()) => ({ ...l, ...judgeLead(l.info, { threshold: t, minDresses: cfg.minDresses }), ageFit: ageFit(l.info.age, cfg), rankLabel: rankLabel(l.info.rank) });
+  const leadView = (l, cfg = discoverSettings(), t = threshold()) => {
+    const category = l.info?.category || 'dresses';
+    return { ...l, category, threshold: thresholdFor(category, { threshold: t, thresholds: cfg.thresholds }), ...judgeLead(l.info, { threshold: thresholdFor(category, { threshold: t, thresholds: cfg.thresholds }), minDresses: cfg.minDresses }), ageFit: ageFit(l.info.age, cfg), rankLabel: rankLabel(l.info.rank), canAdd: categoryOf(category).library };
+  };
+  const categoryList = (cfg = discoverSettings(), t = threshold()) => Object.entries(CATEGORIES).map(([key, c]) => ({ key, label: c.label, unit: c.unit, library: c.library, threshold: thresholdFor(key, { threshold: t, thresholds: cfg.thresholds }), defaultThreshold: c.threshold, pool: LEAD_POOL.filter((x) => x.category === key).length }));
   route('GET', '/api/brands/leads', () => {
     const cfg = discoverSettings();
     const t = threshold();
-    return { leads: sortLeads(repo.listLeads().map((l) => leadView(l, cfg, t))), threshold: t, settings: cfg, poolSize: LEAD_POOL.length, llm: { configured: llm.configured, model: config.llm.model } };
+    return { leads: sortLeads(repo.listLeads().map((l) => leadView(l, cfg, t))), threshold: t, settings: cfg, categories: categoryList(cfg, t), poolSize: LEAD_POOL.length, llm: { configured: llm.configured, model: config.llm.model } };
+  });
+  /** 找新品牌的设置：选的品类、各品类门槛（连衣裙的门槛就是品牌库的门槛，在上面改）。改门槛不用重核，读的时候重判。 */
+  route('PUT', '/api/brands/discover/settings', async (ctx) => {
+    const body = await jsonBody(ctx.req);
+    const cfg = discoverSettings();
+    if (body.category != null) {
+      if (body.category !== 'all' && !CATEGORIES[body.category]) throw badRequest('没有这个品类');
+      cfg.category = body.category;
+    }
+    if (body.thresholds && typeof body.thresholds === 'object') {
+      for (const [k, v] of Object.entries(body.thresholds)) {
+        if (!CATEGORIES[k] || k === 'dresses') continue;
+        if (v === null || v === '') delete cfg.thresholds[k];
+        else if (Number(v) > 0) cfg.thresholds = { ...cfg.thresholds, [k]: Math.round(Number(v) * 100) / 100 };
+      }
+    }
+    store.setSetting('brands:discover', cfg);
+    return { settings: cfg, categories: categoryList(cfg) };
   });
   route('POST', '/api/brands/discover', async (ctx) => {
     const body = await jsonBody(ctx.req);
@@ -358,7 +380,8 @@ export function createApp(config, overrides = {}) {
     if (!sources.length) throw badRequest('至少选一个候选来源（候选池 / 大模型推荐 / 粘贴名单）');
     const ageMin = Math.max(14, Math.min(80, Number(body.ageMin) || DEFAULT_DISCOVER.ageMin));
     const ageMax = Math.max(ageMin + 1, Math.min(90, Number(body.ageMax) || DEFAULT_DISCOVER.ageMax));
-    const cfg = { ...discoverSettings(), sources, ageMin, ageMax, count: Math.max(5, Math.min(60, Number(body.count) || DEFAULT_DISCOVER.count)), browser: body.browser !== false };
+    const category = body.category === 'all' || CATEGORIES[body.category] ? body.category : discoverSettings().category;
+    const cfg = { ...discoverSettings(), sources, ageMin, ageMax, category, count: Math.max(5, Math.min(60, Number(body.count) || DEFAULT_DISCOVER.count)), browser: body.browser !== false };
     store.setSetting('brands:discover', cfg);
     const job = jobs.enqueue('brand.discover', { params: { ...cfg, text, recheck: Boolean(body.recheck), threshold: threshold() }, createdBy: actor(ctx), dedupe: true });
     return { job, settings: cfg };
@@ -379,9 +402,10 @@ export function createApp(config, overrides = {}) {
       const lead = repo.getLead(id);
       if (!lead || lead.status === 'added') continue;
       const lib = libraryIndex(repo.listBrands());
+      if (!categoryOf(lead.info?.category).library) { skipped.push(`${lead.name}（${categoryOf(lead.info?.category).label}：品牌库目前只做女装）`); continue; }
       if (lib.has({ key: lead.key, name: lead.name })) { repo.setLeadStatus(lead.id, 'added', { brandId: lib.byName(lead.name)?.id || '' }); skipped.push(lead.name); continue; }
       const i = lead.info || {};
-      const j = judgeLead(i, { threshold: threshold(), minDresses: cfg.minDresses });
+      const j = judgeLead(i, { threshold: thresholdFor(i.category, { threshold: threshold(), thresholds: cfg.thresholds }), minDresses: cfg.minDresses });
       const usd = (i.currency || 'USD') === 'USD';
       const median = j.medianUsd ?? i.priceGuess ?? null;
       const listing = i.route === 'browser' && i.listUrl ? { listUrl: i.listUrl, pageParam: '', pages: 1, scrolls: 12, ...(i.platform === 'shopify' ? { shopifyHandle: i.collection || 'dresses' } : {}) } : null;
@@ -389,7 +413,7 @@ export function createApp(config, overrides = {}) {
         name: lead.name, url: lead.url, medianPrice: median, audience: i.audience || '', tier: i.family || '', status: 'candidate',
         source: `找新品牌（${(i.sources || [lead.source]).map((x) => ({ pool: '候选池', model: '大模型推荐', paste: '粘贴名单' }[x] || x)).join(' + ')}）`, notes: i.note || '',
         meta: {
-          family: i.family || '', medianSource: j.medianUsd != null ? (usd ? 'site' : 'estimate') : median != null ? 'guess' : '',
+          family: i.family || '', category: i.category || 'dresses', medianSource: j.medianUsd != null ? (usd ? 'site' : 'estimate') : median != null ? 'guess' : '',
           discover: { leadId: lead.id, age: i.age || null, rank: i.rank || null, dresses: i.dresses || 0, median: i.median ?? null, currency: i.currency || '', method: i.method || '', checkedAt: lead.checkedAt },
           ...(listing ? { site: { listing, listingManual: true } } : {}),
         },

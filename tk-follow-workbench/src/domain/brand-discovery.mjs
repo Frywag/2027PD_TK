@@ -1,8 +1,10 @@
 // 步骤 1 找新品牌：候选从哪来、怎么判达标。纯函数，不联网（联网在 handlers 的 brand.discover）。
+import { isDress, isRealProduct, normalizeShopify } from './brand-catalog.mjs';
+import { EXTRA_POOL_ROWS } from './brand-pool.mjs';
 //
 // 候选三个来源：
-//  1. 内置候选池：人工整理的美国市场女装 / 连衣裙品牌（下面 LEAD_POOL），2026-12 在这边实际打开官网核过一遍，
-//     打不开、不是连衣裙品牌、是多品牌买手店的已经剔掉；
+//  1. 内置候选池：人工整理的美国市场品牌，7 个品类（连衣裙在下面 POOL_ROWS，其他品类在 brand-pool.mjs），
+//     2026-12 在这边逐个打开官网核过一遍，打不开的、多品牌买手店已经剔掉；
 //  2. 大模型推荐：文字模型按人群和门槛列品牌（模型记忆可能过时或编错官网，所以每个都要实测）；
 //  3. 你粘贴的名单（品牌名 + 官网，一行一个）。
 // 每个候选都实际打开官网核：连衣裙款数、官网正价中位数（美元）；网站热度用 Tranco 全球网站排名（越小越火）。
@@ -78,13 +80,55 @@ const POOL_ROWS = [
 const SECOND_LEVEL = /^(co|com|net|org|gov|ac)\.[a-z]{2}$/;
 // 建站平台的共享域名：每家店是一个子域名，不能合并
 const SHARED_HOSTS = new Set(['myshopify.com', 'wixsite.com', 'squarespace.com', 'bigcartel.com', 'square.site', 'shopifypreview.com']);
-export const LEAD_POOL = POOL_ROWS.map(([name, domain, audience, family, ageMin, ageMax, note, listUrl = '']) => ({ name, domain: `https://${domain}`, key: registrableDomain(domain), source: 'pool', audience, family, age: [ageMin, ageMax], note, listUrl }));
+export const LEAD_POOL = [
+  ...POOL_ROWS.map(([name, domain, audience, family, ageMin, ageMax, note, listUrl = '']) => ({ name, domain: `https://${domain}`, key: registrableDomain(domain), source: 'pool', category: 'dresses', audience, family, age: [ageMin, ageMax], note, listUrl })),
+  ...EXTRA_POOL_ROWS.map(([name, domain, category, note, ageMin, ageMax]) => ({ name, domain: `https://${domain}`, key: registrableDomain(domain), source: 'pool', category, audience: '', family: '', age: ageMin ? [ageMin, ageMax] : null, note, listUrl: '' })),
+];
 
-export const DEFAULT_DISCOVER = { ageMin: 25, ageMax: 45, count: 30, minDresses: 15, sources: ['pool', 'model'], browser: true, recheckDays: 14 };
+/**
+ * 品类：label 页面上的名字；threshold 中位价门槛默认值（连衣裙用品牌库的门槛）；keep 整店抽样时留哪些商品；unit 计数的说法。
+ * 连衣裙读连衣裙类目；其他品类的品牌整店基本就是这个品类，整店抽样（前 1000 款）去掉不相干的再算中位价。
+ */
+const MENS_KIDS = /\b(men'?s|mens|man|boys?|kids?|baby|babies|toddlers?|infants?|youth)\b/i;
+const PET_FOOD = /\b(food|foods|treats?|kibble|jerky|biscuits?|cookies?|supplements?|vitamins?|meals?|toppers?|broth|bully|chews|freeze[- ]dried|probiotics?|dental sticks?|catnip)\b/i;
+// 门槛默认值按 2026-12 实测的中位价分布定（大约一半到三分之二的候选过线），页面上可以改。
+// library：能不能加进品牌库（品牌库后面的打标、设计语言、矩阵目前只做女装）。
+export const CATEGORIES = {
+  dresses: { label: '女装·连衣裙', threshold: null, minCount: 15, unit: '连衣裙', library: true, keep: isDress,
+    en: "dresses (women's)" },
+  womens: { label: '女装·综合', threshold: 120, minCount: 10, unit: '款', library: true, keep: (p) => !MENS_KIDS.test(`${p.title} ${p.product_type || ''}`),
+    en: "women's clothing (activewear, denim, knitwear, loungewear, intimates, plus size, everyday apparel)" },
+  accessories: { label: '服饰配件', threshold: 80, minCount: 10, unit: '款', library: false, keep: () => true,
+    en: "women's fashion accessories (jewelry, handbags, travel bags, hats, hair accessories, sunglasses, socks and hosiery)" },
+  swim: { label: '泳装', threshold: 100, minCount: 10, unit: '款', library: false, keep: (p) => !MENS_KIDS.test(`${p.title} ${p.product_type || ''}`),
+    en: "women's swimwear (bikinis, one-pieces, cover-ups)" },
+  holiday: { label: '节日用品（非服装）', threshold: 30, minCount: 10, unit: '款', library: false, keep: () => true,
+    en: 'non-apparel holiday and seasonal products (Christmas trees, ornaments, holiday and Halloween decor, party supplies, gift wrap)' },
+  pet: { label: '宠物用品（非食品）', threshold: 30, minCount: 5, unit: '款', library: false, keep: (p) => !PET_FOOD.test(`${p.title} ${p.product_type || ''}`) || /\btoys?\b/i.test(p.title),
+    en: 'non-food pet supplies (collars, leashes, harnesses, beds, toys, carriers, litter boxes, grooming, pet tech)' },
+  cleaning: { label: '清洁用品', threshold: 20, minCount: 5, unit: '款', library: false, keep: () => true,
+    en: 'household cleaning products and tools (cleaners, laundry, dish, mops, brushes, cloths)' },
+};
+/** 这个品类的门槛：连衣裙用品牌库的门槛，其他品类用设置里改过的或默认值。 */
+export function thresholdFor(category, { threshold = 180, thresholds = {} } = {}) {
+  if (!category || category === 'dresses') return threshold;
+  const v = Number(thresholds?.[category]);
+  return v > 0 ? v : categoryOf(category).threshold;
+}
+export const categoryOf = (key) => CATEGORIES[key] || CATEGORIES.dresses;
+
+/** 整店抽样的原始商品 → 这个品类的商品（整理好的，带正价）。价格是 0 的（赠品、样品）不算。 */
+export function categoryItems(category, products = [], { base = '', currency = 'USD' } = {}) {
+  const cat = categoryOf(category);
+  // 不到 $1 的是占位、赠品或样品（Byers' Choice 有一批 $0.01 的），不算
+  return products.filter((p) => isRealProduct(p) && cat.keep(p)).map((p) => normalizeShopify(p, { base, currency })).filter((i) => i.regularPrice >= 1);
+}
+
+export const DEFAULT_DISCOVER = { ageMin: 25, ageMax: 45, count: 30, minDresses: 15, sources: ['pool', 'model'], browser: true, recheckDays: 14, category: 'dresses', thresholds: {} };
 
 /** 候选的结论。 */
 export const VERDICTS = {
-  pass: '达标', low: '价低于门槛', few: '连衣裙太少', check: '待核价', fx: '非美元价（按约数汇率估）', dead: '官网打不开', unchecked: '还没核',
+  pass: '达标', low: '价低于门槛', few: '款数太少', check: '待核价', fx: '非美元价（按约数汇率估）', dead: '官网打不开', unchecked: '还没核',
 };
 
 /** 网址 / 域名 → { host, key, url }；key 用来去重、查网站排名（去掉 www. 和 us. 这类子站前缀）。 */
@@ -164,16 +208,18 @@ export function ageFit(age, { ageMin = DEFAULT_DISCOVER.ageMin, ageMax = DEFAULT
 /**
  * 判一个候选（看实测的 info）：
  *  - dead：官网打不开；check：服务器读不了价（被拦 / 不是 Shopify / 没认出连衣裙类目），要浏览器核；
- *  - few：连衣裙少于 minDresses 款（不是连衣裙品牌）；
+ *  - few：这个品类的商品少于 minCount 款（连衣裙 15 款：不是连衣裙品牌）；
  *  - 中位价（美元，非美元按约数汇率折）≥ 门槛 → pass，否则 low；非美元的 pass 标成 fx 提醒。
  */
-export function judgeLead(info = {}, { threshold = 180, minDresses = DEFAULT_DISCOVER.minDresses } = {}) {
+export function judgeLead(info = {}, { threshold = 180, minDresses = DEFAULT_DISCOVER.minDresses, minCount } = {}) {
   if (!info.checkedAt) return { verdict: 'unchecked', medianUsd: null };
   if (info.dead) return { verdict: 'dead', medianUsd: null };
-  if (info.median == null || !info.dresses) return { verdict: 'check', medianUsd: null };
+  const count = info.count ?? info.dresses ?? 0;
+  const min = minCount ?? (!info.category || info.category === 'dresses' ? minDresses : categoryOf(info.category).minCount);
+  if (info.median == null || !count) return { verdict: 'check', medianUsd: null };
   const medianUsd = (info.currency || 'USD') === 'USD' ? info.median : toUsd(info.median, info.currency);
   if (medianUsd == null) return { verdict: 'check', medianUsd: null };
-  if (info.dresses < minDresses && !info.sampled) return { verdict: 'few', medianUsd };
+  if (count < min && !info.sampled) return { verdict: 'few', medianUsd };
   if (medianUsd < threshold) return { verdict: 'low', medianUsd };
   return { verdict: (info.currency || 'USD') === 'USD' ? 'pass' : 'fx', medianUsd };
 }
@@ -201,18 +247,23 @@ export function rankLabel(rank) {
 export const AUDIENCE_CELLS = ['boho × 演唱会音乐节', 'boho × 日常约会', '端庄妈妈 × 家庭照教会', 'midsize × 派对节日', '年轻派对 × 婚礼宾客', '年轻派对 × 派对节日', '年轻派对 × 日常约会', '度假新娘 × 婚礼宾客', '职场 × 通勤', '度假 × 度假旅行', '浪漫甜美 × 派对节日', '浪漫甜美 × 日常约会'];
 
 /** 让文字模型推荐品牌的提示词。exclude：品牌库和候选里已有的名字（别重复推荐）；names：只有名字、要补官网的。 */
-export function leadPrompt({ ageMin = 25, ageMax = 45, threshold = 180, count = 30, exclude = [], names = [] } = {}) {
-  const system = 'You are a US womenswear market analyst. Answer with JSON only.';
-  const ask = count > 0 ? `List ${count} women's fashion brands that sell dresses through their own official website to US customers, whose core customers are US women aged ${ageMin}-${ageMax}, and whose dresses' regular (full) price median is about $${threshold} or more. Prefer brands with a large dress assortment and real popularity in the US (social media, celebrities, department stores). Do not list multi-brand retailers or marketplaces (Revolve, Nordstrom, Shopbop...). Do not list these brands: ${exclude.slice(0, 200).join(', ') || '(none)'}.` : '';
+export function leadPrompt({ ageMin = 25, ageMax = 45, threshold = 180, count = 30, exclude = [], names = [], category = 'dresses' } = {}) {
+  const dress = !category || category === 'dresses';
+  const what = categoryOf(category).en;
+  const system = `You are a US consumer-brand market analyst${dress ? ' for womenswear' : ''}. Answer with JSON only.`;
+  const ask = count > 0 ? (dress
+    ? `List ${count} women's fashion brands that sell dresses through their own official website to US customers, whose core customers are US women aged ${ageMin}-${ageMax}, and whose dresses' regular (full) price median is about $${threshold} or more. Prefer brands with a large dress assortment and real popularity in the US (social media, celebrities, department stores).`
+    : `List ${count} brands that sell ${what} through their own official website to US customers, popular with US women aged ${ageMin}-${ageMax} (as wearers or as the household shoppers), and whose products' regular (full) price median is about $${threshold} or more. Prefer brands with real popularity in the US (social media, TikTok, department stores, Target / Costco presence is fine but they must have their own online store).`)
+    + ` Do not list multi-brand retailers or marketplaces (Revolve, Nordstrom, Shopbop, Chewy, Amazon...). Do not list these brands: ${exclude.slice(0, 200).join(', ') || '(none)'}.` : '';
   const fill = names.length ? `${ask ? '\nAlso include these brands (fill in their official US website): ' : 'For each of these brands give its official US website: '}${names.join(', ')}.` : '';
   const user = `${ask}${fill}
-For each brand return: name; domain (official website host, US storefront if separate, e.g. "www.example.com" or "us.example.com"); dressUrl (full URL of the dresses category page if you know it, else ""); ageMin and ageMax (core customer age); audience (pick one: ${AUDIENCE_CELLS.join(' / ')}); family (one of: 波西米亚飘逸 / 缩褶棉质田园 / 浪漫甜美荷叶 / 缎面宾客伴娘 / 修身性感晚装 / 经典通勤学院 / 鲜艳印花度假 / 精致浪漫女性化); priceGuess (your estimate of the dress median regular price in USD, a number); reason (one short sentence in Simplified Chinese: who wears it and why it fits).
+For each brand return: name; domain (official website host, US storefront if separate, e.g. "www.example.com" or "us.example.com"); ${dress ? 'dressUrl (full URL of the dresses category page if you know it, else ""); ' : ''}ageMin and ageMax (core customer age); ${dress ? `audience (pick one: ${AUDIENCE_CELLS.join(' / ')}); family (one of: 波西米亚飘逸 / 缩褶棉质田园 / 浪漫甜美荷叶 / 缎面宾客伴娘 / 修身性感晚装 / 经典通勤学院 / 鲜艳印花度假 / 精致浪漫女性化); ` : ''}priceGuess (your estimate of the ${dress ? 'dress' : 'product'} median regular price in USD, a number); reason (one short sentence in Simplified Chinese: ${dress ? 'who wears it' : 'what it sells and who buys it'} and why it fits).
 Return {"brands":[{...}]}. If unsure about a domain, still give your best guess; it will be verified by opening the site.`;
   return [{ role: 'system', content: system }, { role: 'user', content: user }];
 }
 
 /** 模型回复 → 候选（去掉没名字或官网不像域名的）。 */
-export function parseModelLeads(json) {
+export function parseModelLeads(json, { category = 'dresses' } = {}) {
   const list = Array.isArray(json) ? json : Array.isArray(json?.brands) ? json.brands : [];
   const out = [];
   for (const x of list) {
@@ -225,7 +276,7 @@ export function parseModelLeads(json) {
     let listUrl = '';
     try { const u = new URL(String(x.dressUrl || '')); if (registrableDomain(u.host) === d.key) listUrl = u.href; } catch { listUrl = ''; }
     out.push({
-      name, domain: d.url, key: d.key, source: 'model', listUrl,
+      name, domain: d.url, key: d.key, source: 'model', category, listUrl,
       age: ageMin && ageMax ? [ageMin, ageMax] : null,
       audience: AUDIENCE_CELLS.includes(x.audience) ? x.audience : '',
       family: String(x.family || '').trim().slice(0, 20),

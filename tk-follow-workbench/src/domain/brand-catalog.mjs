@@ -5,7 +5,7 @@
 // 和上一次比：上新、下架、降价、涨价、某个尺码售罄、补货。售罄和补货越频繁 = 卖得越动（P5 07_sales_tracker 的思路）。
 
 const DRESS_WORDS = /\b(dress|dresses|gown|gowns|slip\s?dress|sundress|minidress|maxidress|frock|kaftan|caftan)\b/i;
-const NOT_PRODUCT = /gift\s?card|e-?gift|swatch|fabric sample|sample sale bundle|mystery box|shipping insurance|shipping protection|package protection|donation/i;
+const NOT_PRODUCT = /gift\s?card|e-?gift|swatch|fabric sample|sample sale bundle|mystery box|shipping insurance|shipping protection|package protection|donation|route protection|green shipping|carbon offset|warranty|replacement part/i;
 // 法语 / 西语 / 德语 / 意语 / 荷兰语的款名把“连衣裙”放最前（Rouje 的 “Robe ALEXINE”），英文的 robe 是浴袍
 const FOREIGN_DRESS = /^(robe|vestido|kleid|abito|jurk)\s+\S/i;
 const FOREIGN_TYPE = /^(robes?|vestidos?|kleider|abiti|jurken)$/i;
@@ -24,6 +24,9 @@ export function isDress(p = {}) {
   // 款名不带 dress、类型写的是季节（Doen 的 “WINTER 26”）：看标签
   return DRESS_WORDS.test(tags) && !NOT_DRESS.test(`${title} ${type}`);
 }
+
+/** 是真商品（不是礼品卡、运费险、色卡、捐款这些）。 */
+export const isRealProduct = (p = {}) => !NOT_PRODUCT.test(`${p.title || ''} ${p.product_type || p.productType || ''}`);
 
 /** 只有款名时（浏览器读类目页）：不是礼品卡 / 配饰 / 上衣等就算连衣裙（类目页本来就是连衣裙类目）。 */
 export const looksLikeDress = (title = '') => !NOT_PRODUCT.test(title) && (DRESS_WORDS.test(title) || FOREIGN_DRESS.test(String(title).trim()) || !NOT_DRESS.test(title));

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { domainOf, registrableDomain, parseLeadText, judgeLead, ageFit, parseModelLeads, sortLeads, toUsd, libraryIndex, LEAD_POOL, leadPrompt } from '../src/domain/brand-discovery.mjs';
+import { domainOf, registrableDomain, parseLeadText, judgeLead, ageFit, parseModelLeads, sortLeads, toUsd, libraryIndex, LEAD_POOL, leadPrompt, CATEGORIES, categoryItems, thresholdFor } from '../src/domain/brand-discovery.mjs';
 import { isDress, looksLikeDress, inLanguageWindow, catalogOrder } from '../src/domain/brand-catalog.mjs';
 import { createBrandSites } from '../src/providers/brand-sites.mjs';
 import { createLlm } from '../src/providers/llm.mjs';
@@ -31,7 +31,9 @@ test('域名、粘贴名单、模型回复的解析', () => {
   const lib = libraryIndex([{ name: 'Café Label', url: 'https://www.cafelabel.com' }]);
   assert.ok(lib.has({ key: 'cafelabel.com', name: 'x' }));
   assert.ok(lib.has({ key: 'other.com', name: 'cafe label' }));
-  assert.ok(LEAD_POOL.length >= 50 && LEAD_POOL.every((x) => x.key && x.age?.length === 2 && x.audience));
+  assert.ok(LEAD_POOL.length >= 300 && LEAD_POOL.every((x) => x.key && CATEGORIES[x.category]));
+  assert.ok(LEAD_POOL.filter((x) => x.category === 'dresses').every((x) => x.age?.length === 2 && x.audience));
+  for (const key of Object.keys(CATEGORIES)) assert.ok(LEAD_POOL.filter((x) => x.category === key).length >= 25, `${key} 候选池至少 25 个`);
   assert.equal(new Set(LEAD_POOL.map((x) => x.key)).size, LEAD_POOL.length, '候选池不重复');
   const [, user] = leadPrompt({ ageMin: 25, ageMax: 45, threshold: 200, count: 10, exclude: ['Demo'], names: ['Only Name'] });
   assert.match(user.content, /aged 25-45/);
@@ -168,7 +170,7 @@ test('找新品牌：粘贴名单 + 大模型推荐 → 实测官网和网站排
   assert.equal(by['Aussie Label'].verdict, 'fx');
   assert.equal(by['Aussie Label'].medianUsd, 325);
   assert.equal(by['Walled Label'].verdict, 'check');
-  assert.match(by['Walled Label'].info.note, /没有类目页地址/);
+  assert.match(by['Walled Label'].info.checkNote, /没有类目页地址/);
   assert.equal(by['Gone Label'].verdict, 'dead');
   assert.equal(by['Ghost Label'].verdict, 'dead', '模型编错的官网核不出来');
   assert.equal(by['Model Pick'].verdict, 'pass');
@@ -289,4 +291,79 @@ test('找新品牌：服务器读不了的，大模型给了类目页就用 Ego 
   assert.equal(brand.meta.site.listing.listUrl, 'https://www.walled.test/c/dresses');
   assert.equal(brand.meta.site.listingManual, true);
   assert.equal(brand.audience, '职场 × 通勤');
+});
+
+test('多品类：整店抽样去掉宠物食品、门槛按品类、款数下限按品类、提示词按品类', () => {
+  const item = (title, price, type = '') => ({ handle: title.toLowerCase().replace(/\W+/g, '-'), title, product_type: type, variants: [{ price: String(price) }], images: [] });
+  const products = [item('Dog Bed Large', 120), item('Rope Toy', 18), item('Salmon Treats', 12), item('Chew Toy Bone', 15), item('Kibble Topper', 9, 'Food'), item('Gift Card', 50), item('Placeholder', 0.01)];
+  const pet = categoryItems('pet', products, { base: 'https://pets.test' });
+  assert.deepEqual(pet.map((i) => i.title), ['Dog Bed Large', 'Rope Toy', 'Chew Toy Bone'], '食品、礼品卡、$0.01 占位都去掉；带 toy 的咀嚼玩具留下');
+  assert.equal(categoryItems('cleaning', products).length, 5);
+  assert.equal(thresholdFor('dresses', { threshold: 200 }), 200);
+  assert.equal(thresholdFor('pet', { threshold: 200 }), CATEGORIES.pet.threshold);
+  assert.equal(thresholdFor('pet', { threshold: 200, thresholds: { pet: 45 } }), 45);
+  const at = '2026-12-01T00:00:00Z';
+  assert.equal(judgeLead({ checkedAt: at, category: 'pet', count: 6, median: 40, currency: 'USD' }, { threshold: 30 }).verdict, 'pass', '宠物品牌 6 款也算');
+  assert.equal(judgeLead({ checkedAt: at, category: 'dresses', count: 6, median: 400, currency: 'USD' }, { threshold: 180 }).verdict, 'few');
+  const [, user] = leadPrompt({ category: 'pet', count: 10, threshold: 30 });
+  assert.match(user.content, /non-food pet supplies/);
+  assert.doesNotMatch(user.content, /dressUrl/);
+  assert.equal(parseModelLeads({ brands: [{ name: 'Pawsome', domain: 'pawsome.test' }] }, { category: 'pet' })[0].category, 'pet');
+});
+
+test('多品类找品牌：宠物店整店抽样、Shopify 定制前端标待核价、改品类门槛重判、非女装不进品牌库', async (t) => {
+  const item = (handle, title, price) => ({ id: handle.length, handle, title, product_type: '', tags: [], variants: [{ id: 1, price: String(price), available: true }], images: [{ src: `https://cdn.example.com/${handle}.jpg` }], options: [] });
+  const petItems = [...Array.from({ length: 7 }, (_, i) => item(`bed-${i}`, `Cozy Bed ${i}`, 40)), item('treats', 'Chicken Treats', 9), item('food', 'Puppy Food', 30)];
+  const fetchImpl = async (url) => {
+    const u = new URL(url);
+    const json = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (u.host === 'petstore.test') {
+      if (u.pathname === '/products.json') return json({ products: u.searchParams.get('limit') === '1' ? petItems.slice(0, 1) : u.searchParams.get('page') === '1' ? petItems : [] });
+      if (u.pathname === '/cart.js') return json({ currency: 'USD' });
+    }
+    if (u.host === 'headless.test') {
+      if (u.pathname === '/products.json') return new Response('<html>not found</html>', { status: 404 });
+      return new Response('<html><link href="https://cdn.shopify.com/s/files/x.css"></html>', { status: 200 });
+    }
+    const e = new TypeError('fetch failed'); e.cause = { code: 'ENOTFOUND' }; throw e;
+  };
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-discover3-'));
+  const config = loadConfig({ DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), PORT: '0', TRUST_LOOPBACK: '1' });
+  const app = createApp(config, { notify: () => {}, brandSites: createBrandSites({ fetchImpl, paceMs: 0, retries: 0 }), siteRank: { rank: async () => null } });
+  app.start();
+  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
+  t.after(async () => { app.stop(); await new Promise((r) => app.server.close(r)); app.store.close(); });
+  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const api = async (path, body, method = body ? 'POST' : 'GET') => {
+    const r = await fetch(base + path, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
+    const j = await r.json();
+    if (!r.ok) { const e = new Error(`${path} ${r.status} ${j.error}`); e.status = r.status; throw e; }
+    return j;
+  };
+  const { job } = await api('/api/brands/discover', { sources: ['paste'], category: 'pet', text: 'Pet Store | petstore.test\nHeadless Pets | headless.test' });
+  for (let i = 0; i < 300 && !['done', 'failed'].includes(app.store.getJob(job.id).status); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(app.store.getJob(job.id).status, 'done', app.store.getJob(job.id).error);
+  let data = await api('/api/brands/leads');
+  assert.equal(data.settings.category, 'pet');
+  assert.ok(data.categories.find((c) => c.key === 'pet').pool >= 25);
+  const pet = data.leads.find((l) => l.name === 'Pet Store');
+  assert.equal(pet.category, 'pet');
+  assert.equal(pet.info.count, 7, '零食和狗粮不算');
+  assert.equal(pet.info.median, 40);
+  assert.equal(pet.verdict, 'pass');
+  assert.equal(pet.canAdd, false);
+  const headless = data.leads.find((l) => l.name === 'Headless Pets');
+  assert.equal(headless.verdict, 'check');
+  assert.match(headless.info.checkNote, /Shopify 定制前端/);
+  // 改宠物的门槛：不用重核
+  await api('/api/brands/discover/settings', { thresholds: { pet: 50 } }, 'PUT');
+  data = await api('/api/brands/leads');
+  assert.equal(data.leads.find((l) => l.name === 'Pet Store').verdict, 'low');
+  assert.equal(data.categories.find((c) => c.key === 'pet').threshold, 50);
+  await assert.rejects(api('/api/brands/discover/settings', { category: 'cars' }, 'PUT'), (e) => e.status === 400);
+  // 非女装不进品牌库
+  const r = await api('/api/brands/leads/add', { ids: [pet.id], collect: true });
+  assert.equal(r.added.length, 0);
+  assert.match(r.skipped[0], /品牌库目前只做女装/);
+  assert.equal(r.job, null);
 });

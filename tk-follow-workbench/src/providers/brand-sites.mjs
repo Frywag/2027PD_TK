@@ -148,5 +148,32 @@ export function createBrandSites({ fetchImpl = fetch, paceMs = 700, timeoutMs = 
     return order;
   }
 
-  return { get, probe, fetchShopify, bestSellers };
+  /**
+   * 整店抽样（连衣裙以外的品类用：宠物、清洁、节日、配件这类品牌整店就是这个品类）：
+   * Shopify 站读 /products.json 前 maxPages 页（每页 250 款）；读不了的返回被拦原因。
+   * 返回 { platform, origin, currency, blocked, products（Shopify 原始商品）, pages, more（还有没读完的） }。
+   */
+  async function sampleStore(url, { maxPages = 4, signal } = {}) {
+    const { origin, prefix } = siteBase(url);
+    const test = await get(`${origin}/products.json?limit=1`, { signal });
+    if (test.status !== 200 || !Array.isArray(asJson(test)?.products)) {
+      const by = blockedBy(test.status, test.text);
+      const home = await get(`${origin}${prefix || '/'}`, { accept: 'text/html,application/xhtml+xml', signal });
+      return { platform: platformFromHtml(home.text) || (by ? '' : 'other'), origin, currency: '', blocked: blockedBy(home.status, home.text) || (home.status >= 400 ? `HTTP ${home.status}` : by), products: [], pages: 0, more: false };
+    }
+    const cart = asJson(await get(`${origin}/cart.js?country=US&currency=USD`, { signal }));
+    const products = [];
+    let pages = 0;
+    for (let page = 1; page <= maxPages; page++) {
+      const r = await get(productsUrl(origin, 'all', page), { signal });
+      const list = asJson(r)?.products;
+      if (r.status !== 200 || !Array.isArray(list)) break;
+      pages = page;
+      products.push(...list);
+      if (list.length < 250) break;
+    }
+    return { platform: 'shopify', origin, currency: cart?.currency || '', blocked: '', products, pages, more: pages === maxPages && products.length >= maxPages * 250 };
+  }
+
+  return { get, probe, fetchShopify, bestSellers, sampleStore };
 }

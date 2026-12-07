@@ -19,7 +19,7 @@ import { snapshotOf, diffSnapshots, medianOf, EVENT_KINDS, isDress, looksLikeDre
 import { KNOWN_LISTINGS, normalizeBrowserItem } from '../providers/brand-browser.mjs';
 import { createBrandSites, SiteBlocked } from '../providers/brand-sites.mjs';
 import { createSiteRank } from '../providers/site-rank.mjs';
-import { LEAD_POOL, DEFAULT_DISCOVER, parseLeadText, parseModelLeads, leadPrompt, libraryIndex, judgeLead, domainOf, VERDICTS } from '../domain/brand-discovery.mjs';
+import { LEAD_POOL, DEFAULT_DISCOVER, CATEGORIES, categoryOf, categoryItems, thresholdFor, parseLeadText, parseModelLeads, leadPrompt, libraryIndex, judgeLead, domainOf, VERDICTS } from '../domain/brand-discovery.mjs';
 import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
 import { buildDossier, copyPrompt, templateCopy, complianceCheck } from '../domain/copywriting.mjs';
 import { unzip } from '../lib/xlsx.mjs';
@@ -601,7 +601,7 @@ export function registerHandlers(runner, deps) {
     const cur = {};
     for (const i of items) cur[i.currency || 'USD'] = (cur[i.currency || 'USD'] || 0) + 1;
     Object.assign(info, {
-      method, dresses: items.length, median: medianOf(regular), priceMin: regular.length ? Math.min(...regular) : null, priceMax: regular.length ? Math.max(...regular) : null,
+      method, count: items.length, dresses: items.length, median: medianOf(regular), priceMin: regular.length ? Math.min(...regular) : null, priceMax: regular.length ? Math.max(...regular) : null,
       currency: Object.entries(cur).sort((a, b) => b[1] - a[1])[0]?.[0] || info.currency || 'USD',
       sample: items.filter((i) => i.imageUrl).slice(0, 4).map((i) => ({ title: i.title.slice(0, 80), price: i.price, url: i.url, imageUrl: i.imageUrl })),
     });
@@ -611,21 +611,44 @@ export function registerHandlers(runner, deps) {
    * 直连读不了的（被拦 / 不是 Shopify）有类目页地址就用主机的 Ego Lite 抽样读一页。
    */
   async function checkLead(ctx, lead, { sitesImpl, browser }) {
-    const info = { checkedAt: new Date().toISOString(), dead: false, platform: '', route: '', blocked: '', collection: '', currency: '', dresses: 0, median: null, priceMin: null, priceMax: null, sample: [], method: '', sampled: false, note: '' };
+    const info = { checkedAt: new Date().toISOString(), dead: false, platform: '', route: '', blocked: '', collection: '', currency: '', count: 0, dresses: 0, median: null, priceMin: null, priceMax: null, sample: [], method: '', sampled: false, checkNote: '' };
+    const category = lead.info?.category || 'dresses';
+    if (category !== 'dresses') {
+      // 其他品类：这类品牌整店基本就是这个品类，整店抽样前 1000 款，去掉不相干的（宠物食品、男装童装、礼品卡）再算
+      let store;
+      try {
+        store = await sitesImpl.sampleStore(lead.url, { maxPages: 4, signal: ctx.signal });
+      } catch (error) {
+        if (ctx.signal?.aborted) throw error;
+        return { ...info, dead: true, checkNote: error.message.slice(0, 160) };
+      }
+      Object.assign(info, { platform: store.platform || '', blocked: store.blocked || '', currency: store.currency || '' });
+      if (!store.products.length) {
+        info.route = 'browser';
+        info.checkNote = store.blocked ? `服务器直连被拦（${store.blocked}），要在浏览器里人工看价` : store.platform === 'shopify' ? 'Shopify 定制前端，服务器读不到商品，要在浏览器里人工看价' : `不是 Shopify 站（${store.platform || '未知平台'}），服务器读不到商品，要在浏览器里人工看价`;
+        return info;
+      }
+      info.route = 'http';
+      const items = categoryItems(category, store.products, { base: store.origin, currency: store.currency || 'USD' });
+      fillPrices(info, items, 'shopify-store');
+      info.storeProducts = store.products.length;
+      info.checkNote = `${store.more ? '只读了前 1000 款；' : ''}${store.products.length - items.length ? `去掉不相干的 ${store.products.length - items.length} 款` : ''}`.replace(/；$/, '');
+      return info;
+    }
     let site;
     try {
       site = await sitesImpl.probe(lead.url, { signal: ctx.signal });
     } catch (error) {
       if (ctx.signal?.aborted) throw error;
-      return { ...info, dead: true, note: error.message.slice(0, 160) };
+      return { ...info, dead: true, checkNote: error.message.slice(0, 160) };
     }
-    Object.assign(info, { platform: site.platform || '', blocked: site.blocked || '', currency: site.currency || '', collection: site.collection?.handle || '', note: site.note || '' });
+    Object.assign(info, { platform: site.platform || '', blocked: site.blocked || '', currency: site.currency || '', collection: site.collection?.handle || '', checkNote: site.note || '' });
     if (site.platform === 'shopify' && site.collection && !site.blocked) {
       info.route = 'http';
       try {
         const f = await sitesImpl.fetchShopify({ ...site, publicBase: site.origin }, { maxPages: 2, signal: ctx.signal });
         fillPrices(info, f.items, 'shopify-json');
-        info.note = f.items.length >= 500 ? '只读了前 500 款' : '';
+        info.checkNote = f.items.length >= 500 ? '只读了前 500 款' : '';
         return info;
       } catch (error) {
         if (!(error instanceof SiteBlocked)) throw error;
@@ -638,18 +661,18 @@ export function registerHandlers(runner, deps) {
       : KNOWN_LISTINGS[host] ? { ...KNOWN_LISTINGS[host], pages: 1, scrolls: 4 }
         : site.platform === 'shopify' ? { listUrl: `${site.origin}/collections/${site.collection?.handle || 'dresses'}`, shopifyHandle: site.collection?.handle || 'dresses', pages: 1, scrolls: 2 } : null;
     const why = site.blocked ? `服务器直连被拦（${site.blocked}）` : site.platform === 'shopify' ? 'Shopify 站，但服务器读不到连衣裙类目（多半是定制前端）' : `不是 Shopify 站（${site.platform || '未知平台'}）`;
-    if (!listing) { info.note = `${why}，没有类目页地址：加进品牌库后在「改」里填，走浏览器路线`; return info; }
+    if (!listing) { info.checkNote = `${why}，没有类目页地址：加进品牌库后在「改」里填，走浏览器路线`; return info; }
     info.listUrl = listing.listUrl;
-    if (!browser.on) { info.note = `${why}，要用浏览器核价（这次没开浏览器核价）`; return info; }
+    if (!browser.on) { info.checkNote = `${why}，要用浏览器核价（这次没开浏览器核价）`; return info; }
     const r = await withBrowser(() => collectViaBrowser(ctx, { name: lead.name }, { ...site, publicBase: site.origin }, listing));
     if (r.error) {
-      info.note = r.error;
+      info.checkNote = r.error;
       if (/浏览器路线没跑通/.test(r.error)) { browser.on = false; ctx.log(`Ego Lite 用不了（${r.error}），剩下的候选不再用浏览器核价`, 'WARN'); }
       return info;
     }
     fillPrices(info, r.items, r.method);
     info.sampled = true;
-    info.note = `浏览器抽样第一页 ${r.items.length} 款`;
+    info.checkNote = `浏览器抽样第一页 ${r.items.length} 款`;
     return info;
   }
 
@@ -659,34 +682,45 @@ export function registerHandlers(runner, deps) {
       const p = { ...DEFAULT_DISCOVER, ...ctx.params };
       const sources = Array.isArray(p.sources) ? p.sources : DEFAULT_DISCOVER.sources;
       const threshold = Number(p.threshold) || 180;
+      // 品类：all = 候选池全部品类；粘贴的名单按选的品类核（选 all 时按连衣裙）
+      const cats = p.category === 'all' ? Object.keys(CATEGORIES) : [CATEGORIES[p.category] ? p.category : 'dresses'];
+      const pasteCat = cats.length === 1 ? cats[0] : 'dresses';
+      const tFor = (cat) => thresholdFor(cat, { threshold, thresholds: p.thresholds });
       const lib = libraryIndex(repo.listBrands());
-      const pasted = sources.includes('paste') ? parseLeadText(p.text || '') : [];
+      const pasted = sources.includes('paste') ? parseLeadText(p.text || '').map((x) => ({ ...x, category: pasteCat })) : [];
       const nameOnly = pasted.filter((x) => !x.key);
       // 1. 候选
       const found = new Map();
       const add = (lead) => {
         if (!lead.key) return;
         const prev = found.get(lead.key);
-        if (prev) { prev.sources = [...new Set([...prev.sources, lead.source])]; for (const k of ['audience', 'family', 'age', 'note', 'listUrl', 'priceGuess']) if (prev[k] == null || prev[k] === '') prev[k] = lead[k]; return; }
+        if (prev) { prev.sources = [...new Set([...prev.sources, lead.source])]; for (const k of ['audience', 'family', 'age', 'note', 'listUrl', 'priceGuess', 'category']) if (prev[k] == null || prev[k] === '') prev[k] = lead[k]; return; }
         found.set(lead.key, { ...lead, sources: [lead.source] });
       };
       for (const x of pasted) add(x);
-      if (sources.includes('pool')) for (const x of LEAD_POOL) add(x);
+      if (sources.includes('pool')) for (const x of LEAD_POOL) if (cats.includes(x.category)) add(x);
       if (sources.includes('model') || nameOnly.length) {
         if (!llm.configured) ctx.log(`没有配置文字模型（.env 的 LLM_MODEL），${sources.includes('model') ? '跳过大模型推荐' : ''}${nameOnly.length ? `${sources.includes('model') ? '；' : ''}只有名字没有官网的 ${nameOnly.length} 个没法补官网：${nameOnly.map((x) => x.name).join('、')}` : ''}`, 'WARN');
         else {
           const exclude = [...new Set([...repo.listBrands().map((b) => b.name), ...repo.listLeads().map((l) => l.name), ...[...found.values()].map((x) => x.name)])];
-          const count = sources.includes('model') ? Math.max(5, Math.min(60, Number(p.count) || 30)) : 0;
-          ctx.log(`请大模型${count ? `推荐 ${count} 个品牌（美国 ${p.ageMin}–${p.ageMax} 岁女性、连衣裙中位价 ≥ $${threshold}）` : ''}${nameOnly.length ? `${count ? '，并' : ''}补 ${nameOnly.length} 个品牌的官网` : ''}`);
-          try {
-            const reply = await llm.chat(leadPrompt({ ageMin: p.ageMin, ageMax: p.ageMax, threshold, count, exclude, names: nameOnly.map((x) => x.name) }), { json: true, maxTokens: 6000, temperature: 0.4, signal: ctx.signal });
-            const leads = parseModelLeads(reply.json);
-            const pastedNames = new Set(nameOnly.map((x) => x.name.toLowerCase()));
-            for (const x of leads) add({ ...x, source: pastedNames.has(x.name.toLowerCase()) ? 'paste' : 'model' });
-            ctx.log(`大模型${reply.model ? `（${reply.model}）` : ''}给了 ${leads.length} 个品牌（官网都要实测，编错的会显示“官网打不开”）`);
-          } catch (error) {
-            if (ctx.signal?.aborted) throw error;
-            ctx.log(`大模型推荐没成：${error.message}`, 'WARN');
+          const total = sources.includes('model') ? Math.max(5, Math.min(60, Number(p.count) || 30)) : 0;
+          // 全部品类时每个品类问一次（数量平分，至少 5 个）；只有名字的品牌在第一次一起补官网
+          const asks = total ? cats.map((cat) => ({ cat, count: cats.length > 1 ? Math.max(5, Math.round(total / cats.length)) : total })) : [{ cat: pasteCat, count: 0 }];
+          const pastedNames = new Set(nameOnly.map((x) => x.name.toLowerCase()));
+          for (const [i, ask] of asks.entries()) {
+            ctx.checkCancel();
+            const names = i === 0 ? nameOnly.map((x) => x.name) : [];
+            if (!ask.count && !names.length) continue;
+            ctx.log(`请大模型${ask.count ? `推荐 ${ask.count} 个「${categoryOf(ask.cat).label}」品牌（美国 ${p.ageMin}–${p.ageMax} 岁女性、中位价 ≥ $${tFor(ask.cat)}）` : ''}${names.length ? `${ask.count ? '，并' : ''}补 ${names.length} 个品牌的官网` : ''}`);
+            try {
+              const reply = await llm.chat(leadPrompt({ ageMin: p.ageMin, ageMax: p.ageMax, threshold: tFor(ask.cat), count: ask.count, exclude, names, category: ask.cat }), { json: true, maxTokens: 6000, temperature: 0.4, signal: ctx.signal });
+              const leads = parseModelLeads(reply.json, { category: ask.cat });
+              for (const x of leads) { add({ ...x, source: pastedNames.has(x.name.toLowerCase()) ? 'paste' : 'model' }); exclude.push(x.name); }
+              ctx.log(`大模型${reply.model ? `（${reply.model}）` : ''}给了 ${leads.length} 个品牌（官网都要实测，编错的会显示“官网打不开”）`);
+            } catch (error) {
+              if (ctx.signal?.aborted) throw error;
+              ctx.log(`大模型推荐没成：${error.message}`, 'WARN');
+            }
           }
         }
       }
@@ -698,7 +732,7 @@ export function registerHandlers(runner, deps) {
       let ignored = 0;
       for (const lead of found.values()) {
         if (lib.has(lead)) { inLib += 1; continue; }
-        const info = { audience: lead.audience || '', family: lead.family || '', age: lead.age || null, note: lead.note || '', listUrl: lead.listUrl || '', priceGuess: lead.priceGuess ?? null, sources: lead.sources };
+        const info = { category: lead.category || 'dresses', audience: lead.audience || '', family: lead.family || '', age: lead.age || null, note: lead.note || '', listUrl: lead.listUrl || '', priceGuess: lead.priceGuess ?? null, sources: lead.sources };
         const old = repo.getLeadByKey(lead.key);
         if (old?.status === 'ignored') { ignored += 1; continue; }
         if (old?.status === 'added') { inLib += 1; continue; }
@@ -722,19 +756,20 @@ export function registerHandlers(runner, deps) {
           info = await checkLead(ctx, lead, { sitesImpl: sitesPool[i % sitesPool.length], browser });
         } catch (error) {
           if (ctx.signal?.aborted) throw error;
-          info = { checkedAt: new Date().toISOString(), note: `核的时候出错：${error.message.slice(0, 160)}` };
+          info = { checkedAt: new Date().toISOString(), checkNote: `核的时候出错：${error.message.slice(0, 160)}` };
         }
         const r = await siteRank.rank(lead.key, { signal: ctx.signal }).catch(() => null);
         if (r) Object.assign(info, { rank: r.rank, rank30: r.rank30, rankDate: r.date });
         const saved = repo.upsertLead({ key: lead.key, info, checkedAt: info.checkedAt });
-        const j = judgeLead(saved.info, { threshold, minDresses: p.minDresses });
+        const j = judgeLead(saved.info, { threshold: tFor(saved.info.category), minDresses: p.minDresses });
         tally[j.verdict] = (tally[j.verdict] || 0) + 1;
         n += 1;
-        ctx.log(`${lead.name}：${VERDICTS[j.verdict]}${info.dresses ? `；连衣裙 ${info.dresses} 款，正价中位 ${info.currency && info.currency !== 'USD' ? `${info.currency} ${info.median}（约 $${j.medianUsd}）` : `$${info.median}`}` : ''}${info.rank ? `；网站排名 ${info.rank}` : ''}${info.note ? `；${info.note}` : ''}`, j.verdict === 'dead' ? 'WARN' : 'INFO');
+        const cat = categoryOf(saved.info.category);
+        ctx.log(`${lead.name}（${cat.label}）：${VERDICTS[j.verdict]}${info.count ? `；${cat.unit === '款' ? '' : cat.unit}${info.count} 款，正价中位 ${info.currency && info.currency !== 'USD' ? `${info.currency} ${info.median}（约 $${j.medianUsd}）` : `$${info.median}`}` : ''}${info.rank ? `；网站排名 ${info.rank}` : ''}${info.checkNote ? `；${info.checkNote}` : ''}`, j.verdict === 'dead' ? 'WARN' : 'INFO');
         ctx.progress(n, todo.length, lead.name);
       }, { signal: ctx.signal });
       const parts = ['pass', 'fx', 'check', 'low', 'few', 'dead'].filter((k) => tally[k]).map((k) => `${VERDICTS[k]} ${tally[k]}`);
-      return { summary: `实测 ${todo.length} 个候选${parts.length ? `：${parts.join('，')}` : ''}（门槛 $${threshold}）${inLib ? `；品牌库已有 ${inLib} 个没重复核` : ''}`, tally };
+      return { summary: `实测 ${todo.length} 个候选${parts.length ? `：${parts.join('，')}` : ''}（${cats.length > 1 ? '各品类按各自门槛' : `门槛 $${tFor(cats[0])}`}）${inLib ? `；品牌库已有 ${inLib} 个没重复核` : ''}`, tally };
     },
   });
 
