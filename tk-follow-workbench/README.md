@@ -47,7 +47,7 @@
 ## 在 Mac 主机上安装
 
 1. 装 Node.js 22.13+；装好 Ego Lite 并启用命令行工具，在 Ego Lite 里登录 echotik.live。
-2. `git clone` 本仓库，放在“桌面 / 文稿 / 下载”**以外**的位置；`git lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4"` 拉下数据文件（安装脚本也会尝试）。
+2. 装 git-lfs（`brew install git-lfs`，再 `git lfs install`）；`git clone` 本仓库，放在“桌面 / 文稿 / 下载”**以外**的位置；`git lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4"` 拉下数据文件（约 100 MB，安装脚本也会尝试）。没拉下来时这些文件只是一百多字节的指针，「导入仓库里的 P5 结果」等按钮会直接报“还是 Git LFS 指针”并给出命令。
 3. 双击 `tk-follow-workbench/deploy/mac/安装并启动.command`：检查环境、生成 `.env` 和邀请码、装成 launchd 后台服务、等服务起来、打印给同事的地址。
 4. 编辑 `tk-follow-workbench/.env`：填 `ARK_API_KEYS`（Seedream），按控制台实际开通的模型填 `LLM_MODEL` / `VLM_MODEL`（本地 LM Studio 见下面“配置”），再双击一次安装脚本。填完模型先跑 `node --env-file=.env scripts/llm-probe.mjs` 核对。
 5. 浏览器打开 `http://127.0.0.1:4320`，注册第一个账号（管理员）。想先看已有成果：`npm run import:existing`。

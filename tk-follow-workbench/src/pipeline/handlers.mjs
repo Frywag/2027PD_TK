@@ -18,6 +18,7 @@ import { parseBrandProducts, median } from '../domain/brands.mjs';
 import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
 import { buildDossier, copyPrompt, templateCopy, complianceCheck } from '../domain/copywriting.mjs';
 import { unzip } from '../lib/xlsx.mjs';
+import { isLfsPointer, lfsHint, LFS_PULL } from '../lib/lfs.mjs';
 import { imageInfo } from '../lib/image-info.mjs';
 import { safeJoin } from '../lib/http.mjs';
 
@@ -286,9 +287,11 @@ export function registerHandlers(runner, deps) {
   runner.register('brand.import', {
     title: '导入品牌商品', lane: 'local',
     async run(ctx) {
-      const { file, text } = ctx.params;
+      const { file, text, label } = ctx.params;
       const content = text || readFileSync(file, 'utf8');
+      if (isLfsPointer(content)) throw new Error(lfsHint(label || basename(file || '') || '这个文件'));
       const rows = parseBrandProducts(content);
+      if (!rows.length) throw new Error(`${label || '文件'}里没读到品牌商品行：要有 brand（或 site）和 商品名（或 product_name / title）两列，例如 P5 的 p5_brand_products.csv、WorkBuddy 的 products.csv`);
       const byBrand = new Map();
       for (const row of rows) {
         let brand = repo.getBrandByName(row.brand);
@@ -955,8 +958,10 @@ export function registerHandlers(runner, deps) {
     const target = join(config.python.skillsDir, folder);
     const dir = join(target, inner);
     if (existsSync(dir)) return dir;
-    if (!existsSync(zipPath)) throw new Error(`找不到 skill 压缩包：${zipPath}（仓库里的 Git LFS 文件要先 git lfs pull）`);
-    const files = unzip(readFileSync(zipPath));
+    if (!existsSync(zipPath)) throw new Error(`找不到 skill 压缩包：${zipPath}（在主机的仓库目录运行 ${LFS_PULL}）`);
+    const zip = readFileSync(zipPath);
+    if (isLfsPointer(zip)) throw new Error(lfsHint(basename(zipPath)));
+    const files = unzip(zip);
     for (const [name, data] of Object.entries(files)) {
       if (name.endsWith('/')) continue;
       const out = join(target, name);

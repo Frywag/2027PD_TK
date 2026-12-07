@@ -23,10 +23,16 @@ NODE_VER="$(node -p 'process.versions.node')"
 node -e 'const [a,b]=process.versions.node.split(".").map(Number); process.exit(a>22||(a===22&&b>=13)?0:1)' || fail "Node.js 版本是 $NODE_VER，需要 22.13 或更高（要用内置的 SQLite）。"
 command -v ego-browser >/dev/null 2>&1 || echo "! 没有找到 ego-browser 命令。服务能启动，但 Echotik 采集、以图搜款、素材整理用不了。请确认 Ego Lite 已安装并启用命令行工具。"
 command -v python3 >/dev/null 2>&1 || echo "! 没有找到 python3。品牌官网采集和 Echotik 三步定价（Python skill）用不了，其他功能不受影响。"
-if command -v git >/dev/null 2>&1 && git -C "$APP_DIR/.." lfs version >/dev/null 2>&1; then
-  if head -c 40 "$APP_DIR/../产品自动化文件整理/1品牌设计语言/1品牌扫描台链接.txt" 2>/dev/null | grep -q "git-lfs"; then
-    echo "→ 仓库里的数据文件还是 Git LFS 指针，正在 git lfs pull（不含图片）…"
-    git -C "$APP_DIR/.." lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4" || echo "! git lfs pull 失败：导入已有成果的按钮会用不了"
+LFS_MARK="$APP_DIR/../产品自动化文件整理/1品牌设计语言/claude脚本/out/p5_brand_products.csv"
+if head -c 60 "$LFS_MARK" 2>/dev/null | grep -q "git-lfs"; then
+  if command -v git >/dev/null 2>&1 && git -C "$APP_DIR/.." lfs version >/dev/null 2>&1; then
+    echo "→ 仓库里的数据文件还是 Git LFS 指针，正在 git lfs pull（不含图片，约 100 MB）…"
+    git -C "$APP_DIR/.." lfs install --local >/dev/null 2>&1
+    git -C "$APP_DIR/.." lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4" || echo "! git lfs pull 失败：「导入仓库里的 P5 结果」等按钮会用不了。网络好了再双击一次本脚本"
+  else
+    echo "! 没有装 git-lfs：仓库里的数据文件（P5 品牌商品、匹配结果、skill 压缩包）还只是指针，"
+    echo "  「导入仓库里的 P5 结果」会报错。装法：brew install git-lfs（没有 Homebrew 就到 https://git-lfs.com 下载），"
+    echo "  装好后再双击一次本脚本，会自动下载（不含图片，约 100 MB）。"
   fi
 fi
 

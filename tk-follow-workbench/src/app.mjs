@@ -19,6 +19,7 @@ import { json, jsonBody, rawBody, parseMultipart, sendFile, serveStatic, HttpErr
 import { imageInfo } from './lib/image-info.mjs';
 import { buildXlsx, zipFiles } from './lib/xlsx.mjs';
 import { toCsv } from './lib/csv.mjs';
+import { isLfsPointer, lfsHint, LFS_PULL } from './lib/lfs.mjs';
 import { csvObjects } from './lib/csv.mjs';
 import { SEED_BRANDS, isTarget, DEFAULT_MEDIAN_THRESHOLD } from './domain/brands.mjs';
 import { AXES, RULERS, EXTRA, flatAxes, tagFromText, planFields, visionUserText, textSettled } from './domain/tagging.mjs';
@@ -31,6 +32,18 @@ import { parseProductFile, normalizeProduct, EXCEL_ID_REASON } from './domain/pr
 import { PRICING_DEFAULTS, TAIL_TIERS, pricingDecision, competitorStats } from './domain/pricing.mjs';
 import { PROMPT_TEMPLATES, fusionDefaults, fusionReadiness, fusionFileName } from './domain/fusion.mjs';
 import { buildDossier, complianceCheck, dossierXlsx, FORBIDDEN_RULES } from './domain/copywriting.mjs';
+
+/** 读仓库里的数据文件：没有、或者还是 Git LFS 指针（主机没 git lfs pull），都报 400 说清楚该做什么。 */
+function readRepoData(path) {
+  if (!existsSync(path)) throw badRequest(`仓库里没有 ${basename(path)}（在主机的仓库目录运行 ${LFS_PULL}）`);
+  const buffer = readFileSync(path);
+  if (isLfsPointer(buffer)) throw badRequest(lfsHint(basename(path)));
+  return buffer;
+}
+/** 上传的文件是 LFS 指针（例如从 GitHub 拿了“raw”指针）也拦下来。 */
+function rejectPointer(buffer, name) {
+  if (buffer && isLfsPointer(buffer)) throw badRequest(lfsHint(name || '上传的文件'));
+}
 
 export function createApp(config, overrides = {}) {
   const paths = {
@@ -319,12 +332,11 @@ export function createApp(config, overrides = {}) {
   }, { write: false });
   route('POST', '/api/brands/import', async (ctx) => {
     const body = await readUpload(ctx);
+    rejectPointer(body.file?.buffer, body.file?.filename);
     let text = body.file?.buffer.toString('utf8');
     let label = body.file?.filename;
     if (!text && body.fields.repoFile === 'p5') {
-      const file = join(config.repoDataDir, '1品牌设计语言', 'claude脚本', 'out', 'p5_brand_products.csv');
-      if (!existsSync(file)) throw badRequest(`仓库里没有 ${file}（先 git lfs pull）`);
-      text = readFileSync(file, 'utf8');
+      text = readRepoData(join(config.repoDataDir, '1品牌设计语言', 'claude脚本', 'out', 'p5_brand_products.csv')).toString('utf8');
       label = 'p5_brand_products.csv';
     }
     if (!text) throw badRequest('请上传 CSV');
@@ -334,10 +346,10 @@ export function createApp(config, overrides = {}) {
   route('POST', '/api/brands/:id/language/import', async (ctx) => {
     const brand = need(repo.getBrand(ctx.params.id), '品牌不存在');
     const body = await readUpload(ctx);
+    rejectPointer(body.file?.buffer, body.file?.filename);
     let text = body.file?.buffer.toString('utf8');
     if (!text && body.fields.repoFile === 'buddylove') {
-      const file = join(config.repoDataDir, '4把top1000的通过8轮漏斗完成产品筛选', 'BuddyLove匹配_1197款（按照2层筛选的结果）', 'BuddyLove匹配结果.csv');
-      text = readFileSync(file, 'utf8');
+      text = readRepoData(join(config.repoDataDir, '4把top1000的通过8轮漏斗完成产品筛选', 'BuddyLove匹配_1197款（按照2层筛选的结果）', 'BuddyLove匹配结果.csv')).toString('utf8');
     }
     if (!text) throw badRequest('请上传已打分的匹配结果 CSV（含 图案分/面料分/袖子分… 列）');
     const rows = csvObjects(text);
@@ -360,10 +372,11 @@ export function createApp(config, overrides = {}) {
         dress100: join(config.repoDataDir, '2Echotik的商品榜数据进行全量抓取', '专项竞店与echotik女装top店铺数据', 'echotik女装竞品店各类目top全量数据', 'EchoTik_女士连衣裙_Top100店铺全量数据.xlsx'),
       };
       const path = known[body.fields.repoFile];
-      if (!path || !existsSync(path)) throw badRequest('仓库里没有这个文件（先 git lfs pull）');
-      file = { buffer: readFileSync(path), filename: basename(path) };
+      if (!path) throw badRequest('不认识这个仓库文件');
+      file = { buffer: readRepoData(path), filename: basename(path) };
     }
     if (!file) throw badRequest('请上传 xlsx / csv / json');
+    rejectPointer(file.buffer, file.filename);
     const parsed = parseProductFile(file.buffer, file.filename);
     const ids = [];
     let enriched = 0;

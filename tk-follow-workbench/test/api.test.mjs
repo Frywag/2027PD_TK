@@ -106,6 +106,18 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   const { brands } = await admin('/api/brands');
   const bl = brands.find((b) => b.name === 'Buddy Love');
   assert.equal(bl.stats.products, 12);
+  // 主机没 git lfs pull 时仓库数据文件只是指针：要报清楚怎么办，不能“导入 0 款”算完成
+  const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${'0'.repeat(64)}\nsize 8528283\n`;
+  const fdPtr = new FormData();
+  fdPtr.append('file', new Blob([pointer], { type: 'text/csv' }), 'p5_brand_products.csv');
+  await assert.rejects(admin('/api/brands/import', { method: 'POST', form: fdPtr }), (e) => e.status === 400 && /Git LFS 指针/.test(e.message) && /git lfs pull/.test(e.message));
+  const fdBad = new FormData();
+  fdBad.append('file', new Blob(['a,b\n1,2\n'], { type: 'text/csv' }), 'bad.csv');
+  const badImport = await admin('/api/brands/import', { method: 'POST', form: fdBad });
+  await settle('');
+  const badJob = (await admin(`/api/jobs/${badImport.job.id}`)).job;
+  assert.equal(badJob.status, 'failed');
+  assert.match(badJob.error, /没读到品牌商品行/);
   await admin('/api/jobs', { method: 'POST', body: { type: 'brand.tag', params: { brandIds: [bl.id], limit: 20 } } });
   await settle('');
   await admin('/api/jobs', { method: 'POST', body: { type: 'brand.language', params: { brandIds: [bl.id] } } });
