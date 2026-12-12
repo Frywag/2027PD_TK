@@ -8,6 +8,38 @@
 
 仓库里已有的阶段成果（`产品自动化文件整理/` 下的品牌清单、P5 采集结果、Echotik skill、格子标准、漏斗规则、BuddyLove 实跑结果、P001 算价模型、产品档案模板）都被接进来复用，见 [docs/流程与代码对照.md](docs/流程与代码对照.md)。
 
+## ⚠️ 升级提醒：大模型换成局域网 Strata，已有的 .env 要手动改（2026-12-12）
+
+图片打标、卖点文案用的大模型，从原来的 LM Studio（`LLM_API=lmstudio`）换成了局域网 4090 主机上的 **Strata（Qwen3.8-Flash-Next，文本 + 看图）**。
+
+- **新装的**：安装脚本从 `.env.example` 生成的 `.env` 已经是新设置，只要填 `LLM_API_KEY`。
+- **已经在用的主机**：`.env` **不会**自动更新，还指着旧的 LM Studio。拉完新代码后，用文本编辑器打开 `tk-follow-workbench-windows/.env`，把大模型那几行改成下面这样（没有的行加上，`LLM_API_KEY` 换成真实的 Key）：
+
+```
+LLM_API=openai
+LLM_BASE_URL=http://192.168.1.218:8080/v1
+LLM_API_KEY=<Strata API Key>
+LLM_MODEL=qwen3.8-flash-next-unsloth-ud-q4_k_xl
+VLM_MODEL=
+LLM_REASONING=off
+LLM_EXTRA_BODY=
+LLM_TIMEOUT_MS=300000
+LLM_CONCURRENCY=2
+LLM_PRICE_IN=0
+LLM_PRICE_OUT=0
+VLM_IMAGE_TRANSPORT=auto
+```
+
+改完重新双击 `deploy\windows\安装并启动.bat`，再在 `tk-follow-workbench-windows` 目录里跑 `node --env-file=.env scripts/llm-probe.mjs` 核对（第 1 步连通、第 2 步 `reasoning_effort=none` 那行没有思考、第 3 步能看图）。
+
+注意：
+
+- **Key** 在 4090 主机上运行 `strata launch --show-key --preset "4090-LAN-2x-128K"` 获取；不要写进 git，只放在 `.env` 里。
+- **网络**：Strata 只在局域网里开（明文 http，不做公网映射）。跑工作台的主机必须和 4090 在同一个局域网；以前通过 `111.x` 这类地址连 LM Studio 的主机，换过来后可能连不上。
+- **一定要 `LLM_REASONING=off`**：Strata 默认深度思考，不关的话打标又慢、又可能只出思考不出结果。
+- 4090 的 IP 变了改 `LLM_BASE_URL`；Strata 换了预设（槽数）改 `LLM_CONCURRENCY`；4090 上不要同时开 LM Studio。
+- 想改回云端（火山方舟）：`LLM_BASE_URL` 留空，`LLM_MODEL` 填方舟的模型名，`LLM_REASONING`、`LLM_TIMEOUT_MS`、`LLM_CONCURRENCY` 留空，价格按方舟填，说明见 [.env.example](.env.example)。
+
 ## 8 个步骤在哪里做
 
 | # | 思维导图 | 页面 | 后台任务 | 做法 |
