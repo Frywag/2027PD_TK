@@ -1,0 +1,221 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>打样名单 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 本页专用：卖点文案页里“采到的 TK 评论”小卡 */
+.tkrev{background:var(--inset);border-radius:14px;padding:14px 18px;margin:0 0 12px}
+.tkrev .row{gap:6px 12px}
+.tkrev ol{margin:10px 0 0;padding-left:1.4em;font-size:13px;line-height:1.55}
+.tkrev li{margin:4px 0}
+</style>
+</head>
+<body>
+<main>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">步骤 5 竞品定价 · 6 TK 素材 · 8 卖点文案</p><h1>打样名单</h1>
+      <p class="lead">漏斗选出的款在这里补竞品数据和定价、整理 TK 图片视频和链接、写卖点文案，最后打包交给产品部和图片视频同事。溶图在「7 溶图」页。</p></div>
+    <div class="actions"><div id="picker"></div></div>
+  </header>
+  <div class="split">
+    <section class="block flush">
+      <div class="toolbar"><b class="grow nowrap" id="listTitle">打样名单</b>
+        <div class="actions"><button class="btn small" id="btnComp" title="对全部款以图搜款补竞品">补竞品</button><button class="btn small" id="btnAssets">整理素材</button><button class="btn small" id="btnCopy">写文案</button></div></div>
+      <div id="list"></div>
+    </section>
+    <section class="block" id="detail"><div class="empty">左边选一款。名单是空的话，到「4 候选」把稳妥款/可做款加进来。</div></section>
+  </div>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let selections = [];
+let current = new URLSearchParams(location.search).get('selection') || '';
+let tab = (location.hash || '#pricing').slice(1);
+let ctx = null;
+let config;
+
+async function loadList() {
+  const pid = TK.projectId();
+  if (!pid) return;
+  selections = (await api(`/api/projects/${pid}/selections`)).selections;
+  document.getElementById('listTitle').textContent = `打样名单 ${selections.length} 款`;
+  document.getElementById('list').replaceChildren(...(selections.length ? selections.map((s) => h(`div.list-item${s.id === current ? '.on' : ''}`, { onclick: () => { current = s.id; const u = new URL(location.href); u.searchParams.set('selection', s.id); history.replaceState(null, '', u); loadList(); loadDetail(); } },
+    s.finalImage ? TK.img(`/files/generations/${s.finalImage}`) : TK.coverImg(s.product),
+    h('div.grow', h('b', s.styleCode), h('div.small', (s.product?.title || '').slice(0, 50)), h('div.chips',
+      h('span.tag', s.brandName || '—'),
+      s.pricing?.decision ? h(`span.tag.${s.pricing.decision.go === false ? 'red' : 'green'}`, `$${s.pricing.decision.price}`) : h('span.tag', '未定价'),
+      h(`span.tag.${s.readiness.ready ? 'green' : ''}`, s.readiness.ready ? '溶图完成' : `溶图 ${s.readiness.singles}/${s.readiness.compares}`),
+      s.copy?.dossier?.sellingPoints?.positioning?.en ? h('span.tag.green', '有文案') : null)))) : [h('div.empty', { style: { padding: '12px' } }, '还没有款')]));
+  if (!current && selections[0]) { current = selections[0].id; loadList(); loadDetail(); }
+}
+
+async function loadDetail() {
+  if (!current) return;
+  config = config || await api('/api/config');
+  ctx = await api(`/api/selections/${current}`);
+  const s = ctx.selection;
+  const p = ctx.product;
+  const box = document.getElementById('detail');
+  box.replaceChildren(
+    h('div.row', TK.coverImg(p, 'thumb.lg'), h('div.grow.col', { style: { gap: '4px' } },
+      h('div.row', h('h2', { style: { margin: 0 } }, s.styleCode), h('span.tag', ctx.brand.name || ''), ctx.match.tier ? h(`span.tag.${TK.tierTone(ctx.match.tier)}`, `${ctx.match.tier} ${ctx.match.score}`) : null, ctx.funnel.destination ? h(`span.tag.${TK.destTone(ctx.funnel.destination)}`, ctx.funnel.destination) : null),
+      h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, p.title),
+      h('div.small.muted', `${p.shop} · ${TK.money(p.price)} · 近 30 天 ${TK.compact(p.sales_30d)} 件 / ${TK.money(p.gmv_30d)} · 达人 ${TK.num(p.creators)} · ${ctx.grid.crowd || ''} ${ctx.grid.scene || ''} ${ctx.grid.styleName || ''}`),
+      h('div.small', ctx.brand.languageText ? `品牌语言：${ctx.brand.languageText}` : ''),
+      h('div.row', h('a.btn.small', { href: `/studio.html?project=${s.projectId}&selection=${s.id}` }, '去溶图'), h('a.btn.small', { href: `/api/selections/${s.id}/package.zip` }, '下载开品资料包'), h('a.btn.small', { href: `/api/selections/${s.id}/dossier.xlsx` }, '导出产品档案 xlsx'),
+        h('button.btn.small.danger', { onclick: act(null, async () => { if (!confirm(`从打样名单移除 ${s.styleCode}？`)) return; await api(`/api/selections/${s.id}`, { method: 'DELETE' }); current = ''; loadList(); document.getElementById('detail').replaceChildren(h('div.empty', '已移除')); }) }, '移出名单')))),
+    h('div.tabs', [['pricing', '5 竞品与定价'], ['assets', '6 TK 素材与链接'], ['copy', '8 卖点文案'], ['supply', '供应链']].map(([k, l]) => h('button', { class: tab === k ? 'on' : '', onclick: () => { tab = k; history.replaceState(null, '', `${location.pathname}${location.search}#${k}`); loadDetail(); } }, l))),
+    tab === 'pricing' ? pricingTab() : tab === 'assets' ? assetsTab() : tab === 'copy' ? copyTab() : supplyTab());
+}
+
+function pricingTab() {
+  const s = ctx.selection;
+  const comp = s.competitors || {};
+  const st = comp.stats || {};
+  const pr = s.pricing || {};
+  const d = pr.decision;
+  const form = h('form.row', { style: { alignItems: 'flex-end' } },
+    h('label.field', h('span', '售价 $'), h('input', { name: 'price', type: 'number', step: '0.01', value: pr.price ?? pr.suggestedPrice ?? '' })),
+    h('label.field', h('span', '做好一件的成本 ¥'), h('input', { name: 'qualityCostCny', type: 'number', step: '0.1', value: pr.qualityCostCny ?? '' })),
+    h('label.field', h('span', '净重 kg'), h('input', { name: 'weightKg', type: 'number', step: '0.01', value: pr.weightKg ?? 0.4 })),
+    h('label.field', h('span', '高度 cm'), h('input', { name: 'heightCm', type: 'number', step: '0.1', value: pr.heightCm ?? 1.5 })),
+    h('label.field', h('span', '口径'), h('select', { name: 'formula' }, [['P001', 'P001 售价反推采购价'], ['echotik', 'Echotik C_max'], ['tk', 'TK 旧公式']].map(([v, l]) => h('option', { value: v, selected: (pr.formula || 'P001') === v }, l)))),
+    h('button.btn.primary', '算价'));
+  form.onsubmit = act(null, async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const n = (k) => (fd.get(k) === '' ? null : Number(fd.get(k)));
+    await api(`/api/selections/${s.id}/pricing`, { method: 'POST', body: { price: n('price'), qualityCostCny: n('qualityCostCny'), weightKg: n('weightKg'), heightCm: n('heightCm'), formula: fd.get('formula') } });
+    toast('已算价'); loadDetail(); loadList();
+  });
+  return h('div.col',
+    h('div.row', h('button.btn', { onclick: act(null, () => TK.runJob('competitors.collect', { params: { selectionIds: [s.id] } })) }, 'Echotik 以图搜款（Ego Lite）'),
+      h('label.btn', '导入竞品表', h('input.hidden', { type: 'file', accept: '.csv,.json,.xlsx', onchange: act(null, async (e) => { const fd = new FormData(); fd.append('file', e.target.files[0]); await api(`/api/selections/${s.id}/competitors/import`, { method: 'POST', form: fd }); toast('已导入'); loadDetail(); }) })),
+      h('button.btn', { title: '运行 echotik-pricing-workflow 的三步定价（需要 Mac 上开着 9222 调试端口的 Edge/Chrome）', onclick: act(null, () => TK.runJob('competitors.python', { params: { selectionId: s.id } })) }, '三步定价（Python）'),
+      comp.collectedAt ? h('span.small.muted', `来源 ${comp.source} · ${TK.time(comp.collectedAt)}`) : null),
+    st.n ? h('div.grid4', [['相似款', st.n], ['到手价 P25 / P50 / P75', `$${st.landedP25} / $${st.landedP50} / $${st.landedP75}`], ['锚点（销量第一）', st.anchor ? `$${st.anchor.landed} · ${TK.compact(st.anchor.sales)} 件` : '–'], ['低于 $15 的卖家', `${st.cheapSellers}${st.crowded ? '（价格空间被挤压）' : ''}`]].map(([k, v]) => h('div.stat', h('b', v), h('span', k)))) : h('div.empty', '还没有竞品数据'),
+    form,
+    d ? h('div.block', h('div.row', h('b', `售价 $${d.price}`), h('span', `${{ P001: 'P001', echotik: 'Echotik', tk: 'TK 旧公式' }[d.formula]} 采购价上限 ¥${d.limitCny}`), d.go == null ? h('span.tag', '填“做好一件的成本”给出 Go/No-Go') : h(`span.tag.${d.go ? 'green' : 'red'}`, d.go ? 'Go' : 'No-Go')),
+      h('dl.kv', { style: { marginTop: '8px' } }, h('dt', 'P001'), h('dd', `采购价 ≤ ¥${d.p001.purchaseCny}（${d.p001.formula}）`), h('dt', 'Echotik C_max'), h('dd', `$${d.echotik.cmaxUsd} ≈ ¥${d.echotik.cmaxCny}`), h('dt', 'TK 旧公式'), h('dd', d.tk.map((x) => `退货 ${x.returnRate * 100}%：$${x.cmaxUsd}`).join('；')))) : null,
+    comp.rows?.length ? h('div.table-wrap', h('table.data', h('thead', h('tr', h('th', ''), h('th', '相似款'), h('th.num', '售价'), h('th.num', '运费'), h('th.num', '销量'), h('th.num', 'GMV'))),
+      h('tbody', comp.rows.slice(0, 40).map((c) => h('tr', h('td', TK.img(c.cover)), h('td', h('a', { href: c.url, target: '_blank', rel: 'noreferrer' }, (c.title || c.id).slice(0, 70)), h('div.small.muted', c.shop || '')), h('td.num', TK.money(c.price)), h('td.num', TK.money(c.shipping)), h('td.num', TK.compact(c.sales)), h('td.num', TK.money(c.gmv))))))) : null);
+}
+
+function assetsTab() {
+  const s = ctx.selection;
+  const groups = { tk_image: 'TK 参考图', brand_image: '大牌参考图', video: '视频', link: '链接', upload: '其他上传', screenshot: '截图' };
+  const byKind = {};
+  for (const a of ctx.assets) (byKind[a.kind] = byKind[a.kind] || []).push(a);
+  const src = (a) => (a.localPath ? `/files/assets/${s.id}/${encodeURIComponent(a.localPath)}` : a.url);
+  const refs = s.fusion?.brandRefs || [];
+  return h('div.col',
+    h('div.row', h('button.btn.primary', { onclick: act(null, () => TK.runJob('assets.collect', { params: { selectionIds: [s.id] } })) }, '从 Echotik 整理图片视频'),
+      h('select', { id: 'upKind', 'aria-label': '上传的类型', style: { width: 'auto' } }, Object.entries(groups).filter(([k]) => k !== 'link').map(([k, l]) => h('option', { value: k }, l))),
+      h('label.btn', '上传图片/视频',
+        h('input.hidden', { type: 'file', multiple: true, accept: 'image/*,video/mp4,video/quicktime', onchange: act(null, async (e) => { const fd = new FormData(); fd.append('kind', document.getElementById('upKind').value); for (const f of e.target.files) fd.append('file', /^image\//.test(f.type) ? await TK.shrinkImage(f, { maxSide: 2400, quality: 0.9 }) : f); await api(`/api/selections/${s.id}/assets`, { method: 'POST', form: fd }); toast('已上传'); loadDetail(); }) })),
+      h('button.btn', { onclick: () => addLink() }, '加链接')),
+    h('div', h('h3', '大牌参考链接（溶图必填）'), brandRefsEditor(refs)),
+    ...Object.entries(groups).map(([kind, label]) => (byKind[kind]?.length ? h('div', h('h3', `${label}（${byKind[kind].length}）`),
+      ['link', 'video'].includes(kind)
+        ? h('div.col', byKind[kind].map((a) => h('div.row.small', h('a', { href: a.url, target: '_blank', rel: 'noreferrer' }, a.label || a.url), a.meta?.views != null ? h('span.muted', `播放 ${TK.compact(a.meta.views)} · 销量 ${TK.compact(a.meta.sales)}`) : null, h('button.btn.small.ghost', { onclick: act(null, async () => { await api(`/api/assets/${a.id}`, { method: 'DELETE' }); loadDetail(); }) }, '删除'))))
+        : h('div.cards', byKind[kind].map((a) => h('div.card', a.localPath && /\.(mp4|mov|webm)$/i.test(a.localPath) ? h('video', { src: src(a), controls: true, style: { width: '100%' } }) : TK.img(src(a), 'x'), h('div.body', h('span', a.label || ''), h('span.muted', a.meta?.width ? `${a.meta.width}×${a.meta.height}` : (a.meta?.error || '')), h('div.row', a.url ? h('a.small', { href: a.url, target: '_blank', rel: 'noreferrer' }, '原图') : null, h('button.btn.small.ghost', { onclick: act(null, async () => { await api(`/api/assets/${a.id}`, { method: 'DELETE' }); loadDetail(); }) }, '删除')))))))
+      : null)));
+}
+
+function brandRefsEditor(refs) {
+  const rows = (refs.length ? refs : [{}]).map((r) => ({ ...r }));
+  const box = h('div.col');
+  const render = () => box.replaceChildren(...rows.map((r, i) => h('div.row', h('input', { placeholder: '官网链接 https://…', value: r.url || '', oninput: (e) => { r.url = e.target.value; }, style: { flex: '2' } }), h('input', { placeholder: '对照款名称', value: r.title || '', oninput: (e) => { r.title = e.target.value; }, style: { flex: '1' } }), h('input', { placeholder: '官网价', value: r.price || '', oninput: (e) => { r.price = e.target.value; }, style: { width: '90px' } }), h('input', { placeholder: '相似度 如 80%', value: r.similarity || '', oninput: (e) => { r.similarity = e.target.value; }, style: { width: '110px' } }), h('input', { placeholder: '借鉴点', value: r.borrow || '', oninput: (e) => { r.borrow = e.target.value; }, style: { flex: '1' } }), h('button.btn.small.ghost', { type: 'button', onclick: () => { rows.splice(i, 1); render(); } }, '删'))),
+    h('div.row', h('button.btn.small', { type: 'button', onclick: () => { rows.push({}); render(); } }, '再加一条'), h('button.btn.small.primary', { type: 'button', onclick: act(null, async () => { await api(`/api/selections/${ctx.selection.id}`, { method: 'PUT', body: { brandRefs: rows.filter((r) => r.url || r.title) } }); toast('已保存参考链接'); loadDetail(); }) }, '保存参考链接')));
+  render();
+  return box;
+}
+
+function addLink() {
+  const form = h('form.col', h('label.field', h('span', '类型'), h('select', { name: 'kind' }, h('option', { value: 'link' }, '链接'), h('option', { value: 'video' }, '视频链接'), h('option', { value: 'brand_link' }, '大牌参考页'))), h('label.field', h('span', '链接'), h('input', { name: 'url', required: true })), h('label.field', h('span', '说明'), h('input', { name: 'label' })), h('button.btn.primary', '添加'));
+  const m = TK.modal('加链接', form);
+  form.onsubmit = act(null, async (e) => { e.preventDefault(); await api(`/api/selections/${ctx.selection.id}/assets/link`, { method: 'POST', body: Object.fromEntries(new FormData(form)) }); m.close(); loadDetail(); });
+}
+
+function copyTab() {
+  const d = JSON.parse(JSON.stringify(ctx.dossier));
+  const sp = d.sellingPoints;
+  const meta = ctx.copyMeta;
+  const text = (obj, key, ph = '', rows = 2) => h('textarea', { rows, placeholder: ph, value: obj[key] || '', oninput: (e) => { obj[key] = e.target.value; } });
+  const table = (list, cols, min = 0) => {
+    while (list.length < min) list.push({});
+    const tb = h('tbody');
+    const render = () => tb.replaceChildren(...list.map((row, i) => h('tr', cols.map((c) => h('td', h('textarea', { rows: 2, value: row[c] ?? '', oninput: (e) => { row[c] = e.target.value; }, style: { minHeight: '40px' } }))), h('td', h('button.btn.small.ghost', { type: 'button', onclick: () => { list.splice(i, 1); render(); } }, '删')))));
+    render();
+    return h('div', h('div.table-wrap', { style: { maxHeight: 'none' } }, h('table.data', h('thead', h('tr', cols.map((c) => h('th', c)), h('th', ''))), tb)), h('button.btn.small', { type: 'button', onclick: () => { list.push({}); render(); } }, '加一行'));
+  };
+  const auto = d.auto || {};
+  const kvBlock = (title, obj) => h('details', h('summary', title), h('dl.kv', Object.entries(obj || {}).flatMap(([k, v]) => [h('dt', k), h('dd', String(v || '–'))])));
+  return h('div.col',
+    h('div.row', h('button.btn.primary', { onclick: act(null, () => TK.runJob('copy.generate', { params: { selectionIds: [ctx.selection.id], force: true } })) }, meta.generatedAt ? '让大模型重写' : '让大模型写初稿'),
+      h('button.btn', { onclick: act(null, async () => { const r = await api(`/api/selections/${ctx.selection.id}/copy`, { method: 'PUT', body: { dossier: { sellingPoints: sp, reviews: d.reviews, sizeChart: d.sizeChart, opsPack: d.opsPack, notes: d.notes } } }); toast(r.warnings.length ? `已保存，${r.warnings.length} 条合规提醒` : '已保存', { error: r.warnings.length > 0 }); loadDetail(); }) }, '保存'),
+      meta.source ? h('span.small.muted', `${meta.source === 'template' ? '模板草稿' : '大模型生成'} · ${TK.time(meta.generatedAt)}`) : null),
+    meta.warnings?.length ? h('div.notice.red', h('b', '合规提醒'), h('ul', { style: { margin: '6px 0 0' } }, meta.warnings.map((w) => h('li', w.message)))) : null,
+    h('div.grid2', h('div', kvBlock('一 基本信息（自动）', auto.basic), kvBlock('二 销售数据（自动）', auto.sales), kvBlock('三 入选依据（自动）', auto.basis)), h('div', kvBlock('四 设计语言（自动）', auto.language), kvBlock('五 官网对照（来自大牌参考链接）', auto.brandRef), kvBlock('八 方法论预筛（来自漏斗）', auto.methodology))),
+    h('h3', '一句话定位'), h('div.grid2', text(sp.positioning, 'cn', '中文'), text(sp.positioning, 'en', 'English')),
+    h('h3', '七 TK 评论'), tkReviews(d), h('div.grid3', h('label.field', h('span', '评论口径'), text(d.reviews, '评论口径', '例如：1270 条评论，4.5 分', 3)), h('label.field', h('span', '好评共性'), text(d.reviews, '好评共性', '', 3)), h('label.field', h('span', '小毛病'), text(d.reviews, '小毛病', '', 3))),
+    h('h3', '证据矩阵'), table(sp.evidence = sp.evidence || [], ['卖点', 'TK标题', '好评', '差评', '品牌怎么说', '我们怎么用']),
+    h('h3', '卖点优先级'), table(sp.priorities = sp.priorities || [], ['优先级', '卖点中文', '英文短句', '证据', '能不能直接用']),
+    h('h3', '主图 9 张'), table(sp.mainImages = sp.mainImages || [], ['图', '画面', '图上文字EN', '中文', '解决什么'], 9),
+    h('h3', '详情页模块'), table(sp.detailModules = sp.detailModules || [], ['顺序', '模块', '内容', '对应买家问题']),
+    h('h3', '尺码表'), table(d.sizeChart = d.sizeChart || [], ['尺码', '胸围cm', '腰围cm', '臀围cm', '胸围inch', '腰围inch', '臀围inch']),
+    h('h3', 'TK 运营部要求的标准资料（12 项）'), table(d.opsPack = d.opsPack || [], ['序号', '名称', '详细', '备注']),
+    h('h3', '文案禁区'), h('ul.small', (sp.forbidden || config.forbiddenRules).map((f) => h('li', f))));
+}
+
+/** 文案页“七 TK 评论”上方：Echotik 详情页评论首页（低星优先）采到的统计、痛点和低星原文，档案的评论栏就是用它补的空。 */
+function tkReviews(d) {
+  const p = ctx.product || {};
+  const rs = p.reviewStats || {};
+  const products = `/products.html?project=${ctx.selection.projectId}`;
+  if (rs.source !== 'echotik-ui') {
+    return h('div.notice.blue', h('b', '还没采到这款的 TK 评论首页。'), ' 采到后（低星优先，每页 50 条），评论口径、小毛病和低星原文会自动填进下面空着的栏。',
+      h('div.row', { style: { marginTop: '10px' } }, h('button.btn.small', { type: 'button', onclick: act(null, async () => {
+        const r = await api(`/api/projects/${ctx.selection.projectId}/echotik/detail`, { method: 'POST', body: { target: 'ids', ids: [p.id], chain: false } });
+        toast(r.job.status === 'blocked' ? '同样的采集任务停在“待人工处理”，到步骤 2 处理' : '已排队采这款的详情页', { error: r.job.status === 'blocked' });
+      }) }, '采这款详情'), h('a.btn.small.ghost', { href: `${products}#detail` }, '去步骤 2')));
+  }
+  const share = rs.total ? `${rs.badExact === false ? '≥' : ''}${Math.round(((Number(rs.bad) || 0) / rs.total) * 100)}%` : '';
+  const counts = Object.entries(rs.painCounts || {}).sort((a, b) => b[1] - a[1]);
+  const samples = (d.reviews?.低星原文?.length ? d.reviews.低星原文 : rs.lowStarSamples) || [];
+  return h('div.tkrev',
+    h('div.row.small', h('b', 'Echotik 详情页评论首页'), h('span', `实采 ${rs.sampleSize ?? 0} 条（低星优先）`), h('span', `1–2 星 ${rs.bad ?? 0} 条`), share ? h('span', `差评占比 ${share}`) : null, rs.avgRating != null ? h('span', `均分 ${rs.avgRating}`) : null, rs.capturedAt ? h('span.muted', `采集于 ${TK.time(rs.capturedAt)}`) : null, h('span.grow'), h('a', { href: `${products}&detail=${p.id}` }, '看全部评论')),
+    rs.badExact === false ? h('p.small', { style: { color: 'var(--orange-text)', margin: '6px 0 0' } }, '首页 50 条全是 1–2 星，实际差评更多：占比是下限。') : null,
+    counts.length ? h('div.chips', { style: { marginTop: '10px' } }, counts.map(([t, n]) => h('span.tag.orange', `${t} ${n}`))) : h('p.small.muted', { style: { margin: '8px 0 0' } }, rs.bad ? '低星评论没有命中常见痛点词，需要人工看原文。' : '首页没有 1–2 星评论。'),
+    samples.length ? h('ol', samples.map((t) => h('li', t))) : null,
+    h('p.small.muted', { style: { margin: '10px 0 0' } }, '下面三栏空着时按这些数据自动填，人工改过的不会被覆盖；低星原文随产品档案一起导出。'));
+}
+
+function supplyTab() {
+  const s = ctx.selection;
+  const supply = { ...(s.supply || {}) };
+  const fields = ['工厂', '成本审查', '工艺难度', '特殊面料', '上身效果', '起订量', '离厂时间', '红黄绿灯', '备注'];
+  return h('div.col', h('p.small.muted', '对应漏斗第 8 轮和 选品漏斗规则与工作流.xlsx 的“供应链审查表”。四项（成本/工艺难度/特殊面料/上身效果）在漏斗页逐项选“通过/不通过”，这里记录细节。'),
+    h('div.grid3', fields.map((f) => h('label.field', h('span', f), h('input', { value: supply[f] || '', oninput: (e) => { supply[f] = e.target.value; } })))),
+    h('div.row', h('button.btn.primary', { onclick: act(null, async () => { await api(`/api/selections/${s.id}`, { method: 'PUT', body: { supply } }); toast('已保存'); }) }, '保存'), h('a.btn', { href: `/funnel.html?project=${s.projectId}` }, '去漏斗页填四项结论')));
+}
+
+document.getElementById('btnComp').onclick = act(document.getElementById('btnComp'), () => TK.runJob('competitors.collect'));
+document.getElementById('btnAssets').onclick = act(document.getElementById('btnAssets'), () => TK.runJob('assets.collect'));
+document.getElementById('btnCopy').onclick = act(document.getElementById('btnCopy'), () => TK.runJob('copy.generate'));
+window.addEventListener('tk:project', () => { loadList().catch(fail); });
+TK.onLive((e) => e.kind === 'selection' || e.kind === 'asset' || (e.kind === 'job' && e.status === 'done' && /^(competitors|assets|copy)/.test(e.type || '')), () => {
+  {
+    loadList();
+    // 正在编辑文案/参考链接时不刷新详情，免得把没保存的字冲掉
+    const editing = document.activeElement && document.getElementById('detail').contains(document.activeElement) && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+    if (current && !editing && tab !== 'copy') loadDetail();
+  }
+}, 700);
+TK.projectPicker(document.getElementById('picker')).then(() => current && loadDetail()).catch(fail);
+</script>
+</body>
+</html>

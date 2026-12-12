@@ -1,0 +1,444 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>品牌设计语言 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 本页布局：品牌行操作不换行、设计语言分组、商品小标题 */
+.row-acts{display:flex;gap:4px;justify-content:flex-end;white-space:nowrap}
+.lang-col{display:flex;flex-direction:column;gap:18px;min-width:0}
+.lang-col>div>h3{margin-bottom:8px}
+.lang-col h3 .muted{font-weight:400}
+.lang-note{margin:0}
+.sub-head{margin:28px 0 12px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.sub-head h3{margin:0}
+#brandTable{min-width:1000px}
+#brandTable td.lang{min-width:200px;max-width:360px}
+#brandTable td.lang .tag{margin-bottom:4px}
+#brandTable td.site{min-width:170px;max-width:240px}
+.site-line{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+.mon-set{display:flex;gap:10px 16px;align-items:center;flex-wrap:wrap;margin-top:12px}
+.mon-set .muted{flex-basis:100%}
+.feed td.item{display:flex;gap:10px;align-items:center;min-width:220px}
+.feed td.item img{width:36px;height:48px;object-fit:cover;border-radius:6px;flex:none}
+.feed td.item a{color:inherit}
+.feed-filters{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
+.feed-filters select{width:auto;max-width:100%}
+.sizes{display:flex;flex-wrap:wrap;gap:3px;margin-top:4px}
+.sizes span{font-size:11px;line-height:16px;padding:0 4px;border-radius:4px;background:var(--fill)}
+.sizes span.out{text-decoration:line-through;opacity:.55}
+.cards.compact{grid-template-columns:repeat(auto-fill,minmax(132px,1fr));gap:12px}
+details.legacy{margin-top:14px}
+details.legacy summary{cursor:pointer;color:var(--text-2)}
+#leadTable{min-width:1060px}
+#leadTable td.brand{min-width:200px;max-width:300px}
+#leadTable td.note{max-width:260px}
+.thumbs{display:flex;gap:3px;margin-top:4px}
+.thumbs img{width:28px;height:38px;object-fit:cover;border-radius:4px;flex:none}
+.lead-set input[type=number]{width:64px}
+.lead-set select{width:auto;max-width:100%}
+.lead-bulk{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+#dText{width:100%;margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+  <header class="page-head">
+    <div class="grow">
+      <p class="eyebrow">步骤 1</p>
+      <h1>品牌设计语言</h1>
+      <p class="lead">找到美国受青中年女性欢迎、销售中位价 ≥ 门槛的品牌，给类目图片全量打标，抽象出设计语言。打标先用标题关键词（免费），判不出的款才交给视觉大模型；结果按图片缓存，跑之前先估花费。</p>
+    </div>
+  </header>
+  <section class="block">
+    <header><div><h2>品牌库</h2><p>种子清单来自 P5 采集脚本 brands.csv，中位价来自 brand-grid-mapping.md §3.4（官网连衣裙正价中位数）。</p></div>
+      <div class="actions">
+        <label class="inline">中位价门槛 $<input type="number" id="threshold" min="0"></label>
+        <button class="btn" id="btnSeed">导入种子品牌</button>
+        <button class="btn" id="btnAdd">新增品牌</button>
+        <button class="btn" id="btnTagAll" title="目标品牌轮流看图，每个品牌分布稳定就停（自适应抽样）；打完自动算设计语言、重建当前项目的矩阵">目标品牌一起打标</button>
+      </div></header>
+    <div class="table-wrap"><table class="data" id="brandTable"><thead><tr><th>品牌</th><th class="num">中位价</th><th>目标</th><th>定位（人群×场合）</th><th>官网（采集 · 监控）</th><th class="num">商品</th><th class="num">已打标</th><th>设计语言</th><th></th></tr></thead><tbody></tbody></table></div>
+  </section>
+  <section class="block" id="discoverBox">
+    <header><div><h2>找新品牌</h2><p id="discoverSub">候选来自内置候选池（7 个品类）、大模型推荐和你粘贴的名单。每个都实际打开官网核：这个品类有多少款、正价中位数（美元）对门槛；网站热度用 Tranco 全球网站排名（越小越火，只代表流量）。年龄段是候选池 / 大模型的判断，没有公开数据能核，加入前人工看一眼。本地大模型不联网，只知道它训练时的品牌，推荐的都要实测。</p></div>
+      <div class="actions"><button class="btn" id="btnDiscover">一键找品牌</button></div></header>
+    <div class="mon-set lead-set">
+      <label class="inline">品类 <select id="dCat" aria-label="品类"></select></label>
+      <label class="inline" id="dThrBox">门槛 $<input type="number" id="dThr" min="1" aria-label="这个品类的中位价门槛"></label>
+      <span class="small muted" id="dThrNote"></span>
+      <label class="inline">人群年龄 <input type="number" id="dAgeMin" min="14" max="80" aria-label="年龄下限"> – <input type="number" id="dAgeMax" min="15" max="90" aria-label="年龄上限"> 岁</label>
+      <label class="inline"><input type="checkbox" id="dPool"> 内置候选池 <span class="muted" id="dPoolN"></span></label>
+      <label class="inline"><input type="checkbox" id="dModel"> 大模型推荐 <input type="number" id="dCount" min="5" max="60" aria-label="推荐几个"> 个</label>
+      <label class="inline" title="服务器直连读不了的（被拦 / 不是 Shopify），有类目页地址就用主机的 Ego Lite 读一页抽样"><input type="checkbox" id="dBrowser"> 被拦的用浏览器抽样核价</label>
+      <label class="inline"><input type="checkbox" id="dRecheck"> 两周内核过的也重核</label>
+      <span class="small muted" id="dNote"></span>
+    </div>
+    <details class="legacy"><summary>粘贴自己的名单（一行一个：品牌名 | 官网）</summary>
+      <textarea id="dText" rows="5" placeholder="Doen | shopdoen.com&#10;Sezane | https://www.sezane.com&#10;只写品牌名也行（要配了文字模型，由模型补官网）&#10;按上面选的品类核；选「全部品类」时按连衣裙核"></textarea></details>
+    <div class="feed-filters" id="leadFilters" style="margin-top:16px"></div>
+    <div class="table-wrap"><table class="data" id="leadTable"><thead><tr><th><input type="checkbox" id="leadAll" aria-label="全选"></th><th>品牌</th><th>人群（年龄）</th><th>官网实测</th><th class="num" id="leadCountHead">款数</th><th class="num">正价中位</th><th>网站热度</th><th>结论</th><th></th></tr></thead><tbody></tbody></table></div>
+    <div class="lead-bulk"><button class="btn" id="btnLeadAdd" disabled>加入品牌库并采集</button><span class="small muted" id="leadSel">勾选候选后加入：达标的会自动成为目标品牌，加完马上采集官网。品牌库目前只做女装，其他品类先留在候选库里。</span></div>
+  </section>
+  <div class="grid2">
+    <section class="block"><header><div><h2>导入品牌商品</h2><p>P5 脚本的 p5_brand_products.csv，或 WorkBuddy 采集器的 products.csv（30 字段）。</p></div></header>
+      <div class="actions"><button class="btn" id="btnRepoP5">导入仓库里的 P5 结果（6859 行）</button><label class="btn" title="选择 .csv 文件后马上排队导入">上传 CSV…<input type="file" id="fileBrand" accept=".csv"></label></div>
+    </section>
+    <section class="block"><header><div><h2>官网采集与监控</h2><p>主机直接读品牌官网的连衣裙目录（Shopify 官方商品接口，锁美元）：款名、价格 / 划线价、每个尺码有没有货、全部图片、描述、畅销名次。每采一次拍一张快照，和上次比出上新、下架、降价、尺码售罄、补货。</p></div>
+      <div class="actions"><button class="btn" id="btnProbe" title="认出平台、连衣裙类目、币种、是不是被拦">识别官网</button><button class="btn" id="btnCollect">采集目标品牌</button></div></header>
+      <div class="mon-set">
+        <label class="inline"><input type="checkbox" id="monOn"> 每天自动采集（监控）</label>
+        <label class="inline">时间 <input type="time" id="monTime" value="09:30"></label>
+        <label class="inline">范围 <select id="monScope"><option value="targets">目标品牌</option><option value="all">全部没排除的品牌</option></select></label>
+        <label class="inline"><input type="checkbox" id="monTag"> 采到新款自动打标</label>
+        <span class="small muted" id="monNote"></span>
+      </div>
+      <details class="legacy"><summary>旧方法：在主机上跑 P5 采集脚本（要 Python 3 和 requests / bs4 / playwright）</summary>
+        <div class="row" style="margin-top:10px">
+          <label class="field grow"><span>品牌编号</span><input id="crawlCodes" placeholder="逗号分隔，如 BR-09,BR-22；留空=全部"></label>
+          <label class="field"><span>每品牌最多</span><input type="number" id="crawlLimit" value="300"></label>
+          <button class="btn" id="btnCrawl">开始采集</button>
+        </div>
+      </details>
+    </section>
+  </div>
+  <section class="block" id="feedBox">
+    <header><div><h2>官网动态</h2><p id="feedSub">采集两次以上才有变化。售罄、补货越频繁的款卖得越动；降价多是清货信号。</p></div></header>
+    <div class="feed-filters" id="feedFilters"></div>
+    <div id="hotBox"></div>
+    <div class="table-wrap"><table class="data feed" id="feedTable"><thead><tr><th>时间</th><th>品牌</th><th>款</th><th>变化</th><th>细节</th></tr></thead><tbody></tbody></table></div>
+  </section>
+  <section class="block hidden" id="detail"></section>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let threshold = 180;
+
+let lastBrands = [];
+const $ = (id) => document.getElementById(id);
+const KINDS = { new: '上新', gone: '下架', price_down: '降价', price_up: '涨价', sold_out: '尺码售罄', restock: '补货', all_sold_out: '全部售罄', back: '恢复有货' };
+const KIND_TONE = { new: 'blue', gone: '', price_down: 'orange', price_up: 'violet', sold_out: 'green', restock: 'green', all_sold_out: 'green', back: 'blue' };
+const RUN = { done: '已采集', blocked: '被拦', skipped: '跳过', empty: '没有连衣裙', running: '采集中' };
+const countsText = (counts = {}) => Object.entries(counts).map(([k, n]) => `${KINDS[k] || k} ${n}`).join(' · ');
+
+/** 品牌行的“官网”格：平台 / 类目 / 目录规模 / 最近一次采集。 */
+function siteCell(b) {
+  const site = b.meta?.site;
+  const cat = b.meta?.catalog;
+  const run = b.lastRun;
+  if (!site) return h('span.muted', b.url ? '还没识别（点「采集」会先识别）' : '没填官网地址');
+  const http = site.route === 'http' || (!site.route && site.platform === 'shopify' && site.collection && !site.blocked);
+  const browser = !http && site.listing?.listUrl;
+  const ok = http || browser;
+  const label = http ? 'Shopify 直连' : browser ? `浏览器路线${site.blocked ? ` · 直连被拦 ${site.blocked}` : ''}` : site.blocked ? `被拦 · ${site.blocked}` : `${site.platform || '未知平台'} · 缺类目页`;
+  const link = http && site.collection ? h('a.small', { href: `${site.origin}/collections/${site.collection.handle}`, target: '_blank', rel: 'noreferrer', title: `${site.collection.title}${site.manual ? '（人工指定）' : ''}` }, site.collection.handle)
+    : browser ? h('a.small', { href: site.listing.listUrl, target: '_blank', rel: 'noreferrer', title: site.listingManual ? '人工填的类目页' : '已知的类目页' }, new URL(site.listing.listUrl).pathname.replace(/\/$/, '') || '/') : null;
+  return [
+    h('div.site-line', h(`span.tag.${http ? 'green' : browser ? 'blue' : site.blocked ? 'red' : 'orange'}`, { title: site.note || '' }, label), link,
+      h('button.btn.small.ghost', { title: http ? '改连衣裙类目' : '填连衣裙类目页地址', onclick: () => (http || (site.platform === 'shopify' && !site.blocked) ? editCollection(b) : editListing(b)) }, '改')),
+    cat ? h('div', `${cat.products} 款${cat.sizes === false ? '' : ` · 有货 ${cat.available}`}${cat.ranked ? ` · 畅销序 ${cat.ranked}` : ''}${cat.currency && cat.currency !== 'USD' ? ` · ${cat.currency} 价` : ''}`) : null,
+    run ? h('div.muted', `${TK.ago(run.finishedAt || run.startedAt)}${RUN[run.status] || run.status}${Object.keys(run.counts || {}).length ? ` · ${countsText(run.counts)}` : run.note === 'first' ? ' · 第一次，建底' : run.status === 'done' ? ' · 没有变化' : ''}`) : null,
+    site.note && !ok ? h('div.muted', site.note) : null,
+  ];
+}
+
+function editCollection(b) {
+  const site = b.meta?.site || {};
+  const input = h('input', { name: 'handle', value: site.collection?.handle || '', placeholder: '例如 dresses', required: true });
+  const form = h('form.col',
+    h('p.small.muted', '官网连衣裙类目页地址里 /collections/ 后面那段。下面是自动找到的候选，点一下填入。'),
+    h('div.chips', (site.collections || []).map((c) => h('button.tag', { type: 'button', onclick: () => { input.value = c.handle; } }, `${c.handle}${c.count ? ` · ${c.count}` : ''}`))),
+    h('label.field', h('span', '类目 handle'), input),
+    h('div.row', h('button.btn.primary', '保存'), site.manual ? h('button.btn.ghost', { type: 'button', onclick: act(null, async () => { await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { clear: true } }); m.close(); toast('改回自动识别，下次「识别官网」生效'); load(); }) }, '改回自动识别') : null));
+  const m = TK.modal(`${b.name} · 连衣裙类目`, form);
+  form.onsubmit = act(null, async (e) => { e.preventDefault(); await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { handle: input.value } }); m.close(); toast('已保存，下次采集用这个类目'); load(); });
+}
+
+function editListing(b) {
+  const site = b.meta?.site || {};
+  const l = site.listing || {};
+  const url = h('input', { name: 'listUrl', value: l.listUrl || '', placeholder: 'https://www.example.com/dresses', required: true });
+  const param = h('input', { name: 'pageParam', value: l.pageParam || '', placeholder: '例如 page；留空 = 只滚动加载' });
+  const pages = h('input', { name: 'pages', type: 'number', min: 1, max: 60, value: l.pages || 10 });
+  const form = h('form.col',
+    h('p.small.muted', '这个品牌服务器直连读不了（被拦或不是 Shopify），由主机上的 Ego Lite 打开下面这个连衣裙类目页，在页面里读款名、价格、主图。浏览器里第一次打开如果要过验证，先在 Ego Lite 里手动过一次。'),
+    h('label.field', h('span', '连衣裙类目页地址'), url),
+    h('div.row', h('label.field.grow', h('span', '翻页参数'), param), h('label.field', h('span', '最多几页'), pages)),
+    h('div.row', h('button.btn.primary', '保存'), site.listingManual ? h('button.btn.ghost', { type: 'button', onclick: act(null, async () => { await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { clear: true } }); m.close(); toast('改回自动，下次「识别官网」生效'); load(); }) }, '改回自动') : null));
+  const m = TK.modal(`${b.name} · 浏览器路线`, form);
+  form.onsubmit = act(null, async (e) => { e.preventDefault(); await api(`/api/brands/${b.id}/site`, { method: 'PUT', body: { listUrl: url.value, pageParam: param.value, pages: Number(pages.value) } }); m.close(); toast('已保存，下次采集用这个类目页'); load(); });
+}
+
+function renderMonitor(cfg = {}) {
+  $('monOn').checked = Boolean(cfg.enabled);
+  $('monTime').value = cfg.time || '09:30';
+  $('monScope').value = cfg.scope || 'targets';
+  $('monTag').checked = cfg.tag !== false;
+  $('monNote').textContent = cfg.enabled
+    ? `每天 ${cfg.time}（主机时间）自动采集${cfg.scope === 'all' ? '全部没排除的品牌' : '目标品牌'}${cfg.lastDate ? `，上次 ${cfg.lastDate}` : ''}。主机要开着、工作台在运行。`
+    : '打开后每天到点自动采集一次，变化记在下面的「官网动态」里。';
+}
+async function saveMonitor() {
+  const r = await api('/api/brands/monitor', { method: 'PUT', body: { enabled: $('monOn').checked, time: $('monTime').value, scope: $('monScope').value, tag: $('monTag').checked } });
+  renderMonitor(r.settings);
+  toast(r.settings.enabled ? `已打开：每天 ${r.settings.time} 自动采集` : '已关闭每天自动采集');
+}
+
+const feed = { days: 14, brandId: '', kinds: [] };
+// 动态读不到（例如演示版没录这一项）不弹错，只在说明里写一句
+const feedFail = (e) => { $('feedSub').textContent = `官网动态暂时读不到：${e.message}`; };
+async function loadFeed() {
+  const q = new URLSearchParams({ days: String(feed.days), ...(feed.brandId ? { brandId: feed.brandId } : {}), ...(feed.kinds.length ? { kinds: feed.kinds.join(',') } : {}) });
+  const data = await api(`/api/brands/monitor?${q}`);
+  const withCatalog = lastBrands.filter((b) => b.meta?.catalog);
+  $('feedSub').textContent = withCatalog.length
+    ? `最近 ${data.days} 天 ${data.events.length} 条变化（${withCatalog.length} 个品牌有官网目录）。售罄、补货越频繁的款卖得越动；降价多是清货信号。`
+    : '还没有品牌采集过官网：点上面的「采集目标品牌」。采集两次以上才有变化。';
+  $('feedFilters').replaceChildren(
+    h('select', { 'aria-label': '时间范围', onchange: (e) => { feed.days = Number(e.target.value); loadFeed().catch(feedFail); } }, [7, 14, 30, 90].map((d) => h('option', { value: d, selected: feed.days === d }, `最近 ${d} 天`))),
+    h('select', { 'aria-label': '品牌', onchange: (e) => { feed.brandId = e.target.value; loadFeed().catch(feedFail); } }, h('option', { value: '' }, '全部品牌'), withCatalog.map((b) => h('option', { value: b.id, selected: feed.brandId === b.id }, b.name))),
+    ...Object.entries(KINDS).map(([k, label]) => h(`button.tag${feed.kinds.includes(k) ? `.${KIND_TONE[k] || 'blue'}` : ''}`, { type: 'button', 'aria-pressed': String(feed.kinds.includes(k)), onclick: () => { feed.kinds = feed.kinds.includes(k) ? feed.kinds.filter((x) => x !== k) : [...feed.kinds, k]; loadFeed().catch(feedFail); } }, label)));
+  $('hotBox').replaceChildren(...(data.hot.length ? [h('div.sub-head', h('h3', '卖得动的款'), h('span.small.muted', '这段时间尺码售罄、补货次数最多的')),
+    h('div.cards.compact', { style: { marginBottom: '20px' } }, data.hot.slice(0, 12).map((x) => h('div.card', TK.img(x.imageUrl, 'x'), h('div.body', h('a', { href: x.url, target: '_blank', rel: 'noreferrer' }, h('b', (x.title || '').slice(0, 50))), h('span.small.muted', x.brandName),
+      h('div.chips', h(`span.tag.${x.heat.level === '高' ? 'green' : x.heat.level === '中' ? 'blue' : ''}`, `热度 ${x.heat.level}`), x.heat.soldOut ? h('span.tag', `售罄 ${x.heat.soldOut}`) : null, x.heat.restock ? h('span.tag', `补货 ${x.heat.restock}`) : null, x.heat.priceDown ? h('span.tag.orange', `降价 ${x.heat.priceDown}`) : null)))))] : []));
+  const detail = (e) => {
+    const d = e.detail || {};
+    if (e.kind === 'price_down' || e.kind === 'price_up') return `$${d.from} → $${d.to}（${d.pct > 0 ? '+' : ''}${d.pct}%）`;
+    if (d.sizes?.length) return `尺码 ${d.sizes.join(' / ')}`;
+    if (e.kind === 'new' && d.price != null) return `$${d.price}`;
+    return '';
+  };
+  $('feedTable').querySelector('tbody').replaceChildren(...(data.events.length ? data.events.map((e) => h('tr',
+    h('td.small', TK.time(e.at)), h('td.small', e.brandName),
+    h('td.item', TK.img(e.imageUrl, 'x'), h('a', { href: e.url, target: '_blank', rel: 'noreferrer' }, (e.title || e.externalId).slice(0, 60))),
+    h('td', h(`span.tag.${KIND_TONE[e.kind] || ''}`, KINDS[e.kind] || e.kind)), h('td.small', detail(e))))
+    : [h('tr', h('td.empty', { colSpan: 5 }, withCatalog.length ? '这段时间没有变化（第一次采集只建底，从第二次开始记变化）。' : '还没有官网数据。'))]));
+}
+
+// ---------- 找新品牌 ----------
+const VERDICT = { pass: ['达标', 'green'], fx: ['外币价·按汇率估', 'blue'], check: ['待核价', 'orange'], low: ['价低于门槛', ''], few: ['款数太少', ''], dead: ['官网打不开', 'red'], unchecked: ['还没核', ''] };
+const LEAD_TABS = [['pass', '达标', (l) => l.status === 'new' && ['pass', 'fx'].includes(l.verdict)], ['check', '待核价', (l) => l.status === 'new' && l.verdict === 'check'],
+  ['low', '价低 / 款少', (l) => l.status === 'new' && ['low', 'few'].includes(l.verdict)], ['dead', '打不开', (l) => l.status === 'new' && ['dead', 'unchecked'].includes(l.verdict)],
+  ['added', '已加入', (l) => l.status === 'added'], ['ignored', '已忽略', (l) => l.status === 'ignored'], ['all', '全部', () => true]];
+const SRC = { pool: '候选池', model: '大模型', paste: '粘贴' };
+const leadState = { tab: 'pass', picked: new Set(), data: null, category: 'dresses' };
+const catLabel = (key) => leadState.data?.categories?.find((c) => c.key === key)?.label || key;
+const leadFail = (e) => { $('dNote').textContent = `候选读不到：${e.message}`; };
+const money = (n) => (n == null ? '' : `$${Math.round(n).toLocaleString('en-US')}`);
+
+function renderLeadSettings(data) {
+  const cfg = data.settings || {};
+  $('dAgeMin').value = cfg.ageMin ?? 25;
+  $('dAgeMax').value = cfg.ageMax ?? 45;
+  $('dPool').checked = (cfg.sources || []).includes('pool');
+  $('dModel').checked = data.llm?.configured && (cfg.sources || []).includes('model');
+  $('dModel').disabled = !data.llm?.configured;
+  $('dCount').value = cfg.count ?? 30;
+  $('dBrowser').checked = cfg.browser !== false;
+  leadState.category = cfg.category || 'dresses';
+  $('dCat').replaceChildren(...data.categories.map((c) => h('option', { value: c.key }, `${c.label}（候选池 ${c.pool}）`)), h('option', { value: 'all' }, `全部品类（候选池 ${data.poolSize}）`));
+  $('dCat').value = leadState.category;
+  $('dNote').textContent = data.llm?.configured ? `大模型：${data.llm.model}` : '没配文字模型（.env 的 LLM_MODEL），只能用候选池和粘贴的名单';
+}
+
+/** 品类选择变了：门槛输入框、候选池数量、表头。 */
+function renderCategory(data) {
+  const all = leadState.category === 'all';
+  const c = data.categories.find((x) => x.key === leadState.category);
+  $('dThrBox').classList.toggle('hidden', all || !c || c.key === 'dresses');
+  if (c && c.key !== 'dresses') $('dThr').value = c.threshold;
+  $('dThrNote').textContent = all ? '各品类按各自的门槛判' : c?.key === 'dresses' ? `连衣裙用上面品牌库的门槛 $${data.threshold}` : c && c.threshold !== c.defaultThreshold ? `默认 $${c.defaultThreshold}` : '';
+  $('dPoolN').textContent = `${all ? data.poolSize : c?.pool ?? 0} 个`;
+  $('leadCountHead').textContent = c?.key === 'dresses' ? '连衣裙' : '款数';
+}
+
+function leadRow(l) {
+  const i = l.info || {};
+  const showCat = leadState.category === 'all';
+  const [vText, vTone] = VERDICT[l.verdict] || [l.verdict, ''];
+  const pickable = l.status === 'new' && l.verdict !== 'dead' && l.canAdd;
+  const trend = i.rank && i.rank30 ? (i.rank30 > i.rank * 1.1 ? h('span.small', { style: { color: 'var(--green-text)' }, title: `30 天前 #${i.rank30.toLocaleString('en-US')}` }, ' ↑升') : i.rank30 < i.rank * 0.9 ? h('span.small.muted', { title: `30 天前 #${i.rank30.toLocaleString('en-US')}` }, ' ↓降') : null) : null;
+  const route = i.method === 'shopify-json' ? 'Shopify 直连' : i.method === 'shopify-store' ? `Shopify 整店抽样 ${i.storeProducts || ''} 款` : /^browser/.test(i.method || '') ? '浏览器抽样' : i.blocked ? `被拦 · ${i.blocked}` : i.platform ? `${i.platform === 'shopify' ? 'Shopify' : i.platform} · 没读到价` : '';
+  const median = l.medianUsd != null
+    ? [h('b', money(l.medianUsd)), i.currency && i.currency !== 'USD' ? h('div.small.muted', `${i.currency} ${i.median}`) : i.priceMin != null ? h('div.small.muted', `${money(i.priceMin)}–${money(i.priceMax)}`) : null]
+    : i.priceGuess ? h('span.muted', { title: '大模型的估计，官网没核到' }, `模型估 ${money(i.priceGuess)}`) : h('span.muted', '–');
+  return h('tr',
+    h('td', pickable ? h('input', { type: 'checkbox', 'aria-label': `选 ${l.name}`, checked: leadState.picked.has(l.id), onchange: (e) => { e.target.checked ? leadState.picked.add(l.id) : leadState.picked.delete(l.id); updateLeadBulk(); } }) : null),
+    h('td.brand', h('b', l.name), h('div.small', h('a', { href: l.url, target: '_blank', rel: 'noreferrer' }, l.url.replace(/^https?:\/\//, ''))),
+      showCat ? h('div', h('span.tag', catLabel(l.category))) : null,
+      h('div.small.muted', [(i.sources || [l.source]).map((x) => SRC[x] || x).join(' + '), i.note ? ` · ${i.note}` : ''].join(''))),
+    h('td.small', i.audience || '', i.age ? h('div', `${i.age[0]}–${i.age[1]} 岁 `, l.ageFit === 'young' ? h('span.tag.orange', '偏年轻') : l.ageFit === 'mature' ? h('span.tag.orange', '偏成熟') : null) : null),
+    h('td.small', route, i.sample?.length ? h('div.thumbs', i.sample.map((x) => h('a', { href: x.url, target: '_blank', rel: 'noreferrer', title: `${x.title} $${x.price}` }, TK.img(x.imageUrl, 'x')))) : null),
+    h('td.num', (i.count ?? i.dresses) ? `${i.count ?? i.dresses}${i.sampled ? ' 抽样' : ''}` : h('span.muted', '–')),
+    h('td.num', median),
+    h('td.small', i.rank ? [h('span', `#${i.rank.toLocaleString('en-US')}`), trend, h('div', h(`span.tag${l.rankLabel === '很火' || l.rankLabel === '火' ? '.green' : ''}`, l.rankLabel))] : h('span.muted', i.checkedAt ? '没上榜' : '–')),
+    h('td.small.note', h(`span.tag${vTone ? `.${vTone}` : ''}`, { title: `门槛 $${l.threshold}` }, vText), i.checkNote && (l.verdict === 'check' || l.verdict === 'dead' || i.method === 'shopify-store') ? h('div.muted', i.checkNote.slice(0, 120)) : null),
+    h('td', h('div.row-acts',
+      l.status === 'added' ? h('span.tag.green', '已加入') : l.status === 'ignored'
+        ? h('button.btn.small.ghost', { onclick: act(null, async () => { await api(`/api/brands/leads/${l.id}`, { method: 'PUT', body: { status: 'new' } }); loadLeads(); }) }, '恢复')
+        : [l.verdict !== 'dead' && l.canAdd ? h('button.btn.small', { title: '加入品牌库并马上采集官网', onclick: act(null, async () => { await addLeads([l.id]); }) }, '加入') : null,
+          h('button.btn.small.ghost', { onclick: act(null, async () => { leadState.picked.delete(l.id); await api(`/api/brands/leads/${l.id}`, { method: 'PUT', body: { status: 'ignored' } }); loadLeads(); }) }, '忽略')])));
+}
+
+function updateLeadBulk() {
+  const n = leadState.picked.size;
+  $('btnLeadAdd').disabled = !n;
+  $('btnLeadAdd').classList.toggle('primary', n > 0);
+  $('btnLeadAdd').textContent = n ? `把勾选的 ${n} 个加入品牌库并采集` : '加入品牌库并采集';
+}
+
+async function addLeads(ids) {
+  const r = await api('/api/brands/leads/add', { method: 'POST', body: { ids, collect: true, projectId: TK.projectId() } });
+  ids.forEach((id) => leadState.picked.delete(id));
+  toast(`加入 ${r.added.length} 个${r.skipped.length ? `（${r.skipped.join('、')} 已在品牌库）` : ''}${r.job ? '，已排队采集官网' : ''}`);
+  load();
+}
+
+async function loadLeads() {
+  const data = await api('/api/brands/leads');
+  const first = !leadState.data;
+  leadState.data = data;
+  if (first) renderLeadSettings(data);
+  renderCategory(data);
+  const leads = data.leads.filter((l) => leadState.category === 'all' || l.category === leadState.category);
+  const counts = Object.fromEntries(LEAD_TABS.map(([k, , f]) => [k, leads.filter(f).length]));
+  if (leads.length && !counts[leadState.tab] && leadState.tab === 'pass') leadState.tab = 'all';
+  $('btnDiscover').classList.toggle('primary', !leads.length);
+  $('leadFilters').replaceChildren(...LEAD_TABS.map(([k, label]) => h(`button.tag${leadState.tab === k ? '.blue' : ''}`, { type: 'button', 'aria-pressed': String(leadState.tab === k), onclick: () => { leadState.tab = k; loadLeads().catch(leadFail); } }, `${label} ${counts[k]}`)));
+  const shown = leads.filter(LEAD_TABS.find(([k]) => k === leadState.tab)[2]);
+  for (const id of [...leadState.picked]) if (!leads.some((l) => l.id === id && l.status === 'new')) leadState.picked.delete(id);
+  const canPick = (l) => l.status === 'new' && l.verdict !== 'dead' && l.canAdd;
+  $('leadAll').disabled = !shown.some(canPick);
+  $('leadAll').checked = shown.some(canPick) && shown.filter(canPick).every((l) => leadState.picked.has(l.id));
+  $('leadAll').onchange = (e) => { for (const l of shown) if (canPick(l)) e.target.checked ? leadState.picked.add(l.id) : leadState.picked.delete(l.id); loadLeads().catch(leadFail); };
+  $('leadTable').querySelector('tbody').replaceChildren(...(shown.length ? shown.map(leadRow)
+    : [h('tr', h('td.empty', { colSpan: 9 }, leads.length ? '这一栏没有候选。' : `这个品类还没找过：点「一键找品牌」。会实测内置候选池里的品牌${data.llm?.configured ? '和大模型推荐的' : ''}，每个打开官网核款数和正价中位数，几分钟到十几分钟。`))]));
+  updateLeadBulk();
+}
+
+async function load() {
+  const data = await api('/api/brands');
+  lastBrands = data.brands;
+  threshold = data.threshold;
+  document.getElementById('threshold').value = threshold;
+  renderMonitor(data.monitor);
+  loadLeads().catch(leadFail);
+  $('btnCollect').classList.toggle('primary', data.brands.length > 0 && !data.brands.some((b) => b.meta?.catalog));
+  // 主按钮只给“下一步”：没有品牌时导入种子品牌，有品牌但还没有商品时导入商品
+  const noProducts = data.brands.every((b) => !b.stats?.products);
+  document.getElementById('btnSeed').classList.toggle('primary', !data.brands.length);
+  document.getElementById('btnRepoP5').classList.toggle('primary', data.brands.length > 0 && noProducts);
+  const tbody = document.querySelector('#brandTable tbody');
+  if (!data.brands.length) { tbody.replaceChildren(h('tr', h('td.empty', { colSpan: 9 }, '品牌库还是空的：点「导入种子品牌」载入 P5 的 brands.csv，或者「新增品牌」手动添加。'))); loadFeed().catch(feedFail); return; }
+  loadFeed().catch(feedFail);
+  tbody.replaceChildren(...data.brands.map((b) => h('tr',
+    h('td', h('b', b.name), h('div.small.muted', b.url ? h('a', { href: b.url, target: '_blank', rel: 'noreferrer' }, b.url.replace(/^https?:\/\//, '')) : '')),
+    h('td.num', b.medianPrice != null ? `$${b.medianPrice}` : '–', b.meta?.medianSource === 'site' ? h('div.small.muted', { title: '官网连衣裙正价中位数（最近一次采集）' }, b.meta.seedMedian != null ? `官网实测 · 报告 $${b.meta.seedMedian}` : '官网实测') : b.meta?.medianSource === 'estimate' ? h('div.small.muted', { title: '官网是外币价，按约数汇率折成美元；采到美元价后自动更新' }, '外币按汇率估') : b.meta?.medianSource === 'guess' ? h('div.small.muted', { title: '找新品牌时官网没核到价，用的是大模型的估计；采集后自动更新' }, '大模型估计') : b.meta?.productMedian ? h('div.small.muted', `商品中位 $${b.meta.productMedian}`) : null),
+    h('td', h('select', { 'aria-label': `${b.name} 是否纳入目标`, onchange: act(null, async (e) => { await api(`/api/brands/${b.id}`, { method: 'PUT', body: { status: e.target.value } }); load(); }) },
+      [['candidate', b.target ? '按门槛：是' : '按门槛：否'], ['target', '强制纳入'], ['excluded', '排除']].map(([v, l]) => h('option', { value: v, selected: b.status === v }, l)))),
+    h('td.small', b.audience || '', b.tier ? h('div.muted', b.tier) : null),
+    h('td.small.site', siteCell(b)),
+    h('td.num', {}, String(b.stats?.products ?? 0)),
+    h('td.num', {}, b.stats?.tagged ? String(b.stats.tagged) : h('span.muted', '0')),
+    h('td.small.lang', b.languageSummary ? [h(`span.tag.${b.languageSummary.source === 'computed' ? 'green' : 'blue'}`, b.languageSummary.source === 'computed' ? `已计算 · ${b.languageSummary.sampleCount} 款` : '导入画像'), h('div', b.languageSummary.text)] : h('span.muted', '还没有')),
+    h('td', h('div.row-acts', h('button.btn.small.ghost', { onclick: () => openBrand(b.id).catch(fail) }, '详情'),
+      h('button.btn.small', { title: '读官网连衣裙目录（第一次会先识别官网）', onclick: act(null, async () => { await api('/api/brands/collect', { method: 'POST', body: { brandIds: [b.id], projectId: TK.projectId() } }); toast(`已排队采集 ${b.name}`); }) }, '采集'),
+      h('button.btn.small', { title: '标题关键词 + 视觉大模型', onclick: act(null, async () => { const limit = prompt('这次最多看图多少款？（其余只做关键词打标）', '80'); if (limit == null) return; await TK.runJob('brand.tag', { projectId: TK.projectId(), params: { brandIds: [b.id], limit: Number(limit) || 0 } }); toast('打完标会自动算设计语言、重建当前项目的矩阵'); }) }, '打标'),
+      h('button.btn.small', { title: '打标后会自动算；这里是手动重算', onclick: act(null, async () => {
+        const imported = b.languageSummary && b.languageSummary.source !== 'computed';
+        if (imported && !confirm(`${b.name} 现在用的是导入的画像。用打过标的商品重算会覆盖它，继续？`)) return;
+        await TK.runJob('brand.language', { projectId: TK.projectId(), params: { brandIds: [b.id], ...(imported ? { overwriteImported: true } : {}) } });
+      }) }, '算语言'))))));
+}
+
+let catalogSort = 'rank';
+async function catalogSection(id) {
+  const data = await api(`/api/brands/${id}/catalog?sort=${catalogSort}&limit=36`);
+  if (!data.total) return null;
+  const wrap = h('div');
+  const tabs = h('div.tabs', [['rank', '畅销'], ['new', '上新'], ['hot', '热度'], ['price', '价格']].map(([k, l]) => h(`button${catalogSort === k ? '.on' : ''}`, { type: 'button', onclick: async () => { catalogSort = k; wrap.replaceWith(await catalogSection(id)); } }, l)));
+  wrap.append(h('div.sub-head', h('h3', '官网目录'), h('span.small.muted', `${data.total} 款，显示前 ${data.products.length} 款；划掉的尺码 = 售罄`)), tabs,
+    h('div.cards.compact', { style: { marginTop: '12px' } }, data.products.map((p) => h('div.card', TK.img(p.imageUrl, 'x'), h('div.body',
+      h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, h('b', p.title.slice(0, 60))),
+      h('span', p.rank ? h('span.muted', `#${p.rank} `) : null, p.price != null ? `$${p.price}` : '', p.compareAt && p.compareAt > p.price ? h('s.muted', ` $${p.compareAt}`) : null),
+      h('div.sizes', (p.sizes || []).map((s) => h(`span${s.available ? '' : '.out'}`, s.size))),
+      h('div.chips', p.goneAt ? h('span.tag', '已下架') : !p.available ? h('span.tag.orange', '全部售罄') : null, p.heat?.score > 0 ? h(`span.tag.${p.heat.level === '高' ? 'green' : 'blue'}`, `热度 ${p.heat.level}`) : null,
+        p.firstSeenAt ? h('span.small.muted', `首见 ${p.firstSeenAt.slice(0, 10)}`) : null))))));
+  return wrap;
+}
+
+async function openBrand(id) {
+  const { brand, products } = await api(`/api/brands/${id}?limit=48`);
+  const catalog = await catalogSection(id).catch(() => null);
+  const box = document.getElementById('detail');
+  box.classList.remove('hidden');
+  const lang = brand.language || {};
+  const cls = lang.classes || {};
+  const list = (title, items, tone) => h('div', h('h3', title), items?.length ? h('div.chips', items.slice(0, 14).map((i) => h(`span.tag.${tone}`, { title: `占比 ${Math.round(i.rate * 100)}%，大盘 ${Math.round(i.baseRate * 100)}%，lift ${i.lift}` }, `${i.label}:${i.value}`))) : h('div.small.muted', '无'));
+  const affinity = Object.entries(lang.affinity || {}).map(([axis, table]) => h('div', h('h3', { motif: '图案', texture: '面料', sleeve: '袖子（袖长|袖型）', dress_shape: '裙型', color: '色彩（色系|饱和|明度）', length: '长度', collar: '领口' }[axis] || axis, h('span.muted', ` · 权重 ${lang.weights?.[axis] ?? ''}`)),
+    h('div.chips', Object.entries(table).sort((a, b) => b[1] - a[1]).slice(0, 16).map(([k, v]) => h(`span.tag.${v >= 0.9 ? 'green' : v >= 0.5 ? 'blue' : ''}`, `${k} ${v}`)))));
+  box.replaceChildren(...[
+    h('header', h('div', h('h2', `${brand.name} · 设计语言`), h('p', brand.languageSummary?.text || '还没有画像：先导入商品并打标，再点“算语言”；或者导入已有的打分结果（例如 BuddyLove匹配结果.csv）。')),
+      h('div.actions',
+        h('label.btn.small', '导入打分画像 CSV', h('input.hidden', { type: 'file', accept: '.csv', onchange: act(null, async (e) => { const fd = new FormData(); fd.append('file', e.target.files[0]); await api(`/api/brands/${id}/language/import`, { method: 'POST', form: fd }); toast('已导入'); openBrand(id); load(); }) })),
+        brand.name === 'Buddy Love' ? h('button.btn.small', { onclick: act(null, async () => { await api(`/api/brands/${id}/language/import`, { method: 'POST', body: { repoFile: 'buddylove' } }); toast('已从 BuddyLove匹配结果.csv 导入'); openBrand(id); load(); }) }, '用仓库里的 BuddyLove 结果') : null,
+        h('button.btn.small.ghost', { onclick: () => box.classList.add('hidden') }, '收起'))),
+    lang.affinity ? h('div.grid2',
+      h('div.block.lang-col', list('签名 DNA（占比 ≥30% 且是大盘 2 倍以上）', cls.dna, 'green'), list('特色点缀', cls.accent, 'blue'), list('通用基础', cls.base, ''), list('刻意回避', cls.avoid, 'red'),
+        h('div', h('h3', '语言签名'), h('div.chips', Object.entries(lang.signatureValues || {}).flatMap(([k, vs]) => vs.map((v) => h('span.tag.violet', `${k}:${v}`))), (lang.signatureWords || []).map((w) => h('span.tag.violet', w)))),
+        h('p.small.muted.lang-note', `A 档门槛 ${lang.thresholds?.a}，B ${lang.thresholds?.b}，C ${lang.thresholds?.c}${lang.aBlockedLengths?.length ? `；裙长 ${lang.aBlockedLengths.join('/')} 最高 B` : ''}`)),
+      h('div.block.lang-col', h('h3', '各轴亲和度（打分查表用，1 = 品牌最常用）'), affinity)) : null,
+    catalog || h('div.sub-head', h('h3', '商品'), products.length ? h('span.small.muted', `前 ${products.length} 款（还没采过官网）`) : null),
+    catalog ? null : products.length
+      ? h('div.cards', products.map((p) => h('div.card', TK.img(p.imageUrl, 'x'), h('div.body', h('b', p.title.slice(0, 60)), h('span', p.price ? `$${p.price}` : ''), h('div.chips', Object.entries(p.tags?.axes || {}).slice(0, 6).map(([k, v]) => h('span.tag', v.value)))))))
+      : h('div.empty', '这个品牌还没有商品：点这一行的「采集」读官网，或者用「导入品牌商品」。')].filter(Boolean));
+  box.scrollIntoView({ behavior: 'smooth' });
+}
+
+document.getElementById('threshold').onchange = act(null, async (e) => { await api('/api/brands/threshold', { method: 'PUT', body: { threshold: Number(e.target.value) } }); toast('门槛已更新'); load(); });
+document.getElementById('btnTagAll').onclick = act(document.getElementById('btnTagAll'), async () => {
+  const ids = lastBrands.filter((b) => (b.status === 'target' || (b.target && b.status !== 'excluded')) && b.stats?.products).map((b) => b.id);
+  if (!ids.length) { toast('还没有带商品的目标品牌：先导入品牌商品', { error: true }); return; }
+  const limit = prompt(`${ids.length} 个目标品牌轮流看图。每个品牌最多看多少款？（分布稳定会提前停）`, '80');
+  if (limit == null) return;
+  const minutes = prompt('这次最多跑几分钟？（0 = 不限；到点停，下次接着跑）', '0');
+  if (minutes == null) return;
+  await TK.runJob('brand.tag', { projectId: TK.projectId(), params: { brandIds: ids, limit: Number(limit) || 0, minutes: Number(minutes) || 0 } });
+  toast('打完标会自动算设计语言、重建当前项目的矩阵');
+});
+document.getElementById('btnSeed').onclick = act(document.getElementById('btnSeed'), async () => { const r = await api('/api/brands/seed', { method: 'POST' }); toast(`新增 ${r.added} 个，共 ${r.total} 个`); load(); });
+document.getElementById('btnAdd').onclick = () => {
+  const form = h('form.col', h('label.field', h('span', '品牌名'), h('input', { name: 'name', required: true })), h('label.field', h('span', '官网'), h('input', { name: 'url' })), h('label.field', h('span', '中位价 $'), h('input', { name: 'medianPrice', type: 'number' })), h('label.field', h('span', '人群 × 场合'), h('input', { name: 'audience' })), h('button.btn.primary', '保存'));
+  const m = TK.modal('新增品牌', form);
+  form.onsubmit = act(null, async (e) => { e.preventDefault(); const fd = Object.fromEntries(new FormData(form)); await api('/api/brands', { method: 'POST', body: { ...fd, medianPrice: fd.medianPrice ? Number(fd.medianPrice) : null } }); m.close(); load(); });
+};
+document.getElementById('btnRepoP5').onclick = act(document.getElementById('btnRepoP5'), async () => { await api('/api/brands/import', { method: 'POST', body: { repoFile: 'p5' } }); toast('已排队导入'); });
+document.getElementById('fileBrand').onchange = act(null, async (e) => { const fd = new FormData(); fd.append('file', e.target.files[0]); await api('/api/brands/import', { method: 'POST', form: fd }); toast('已排队导入'); e.target.value = ''; });
+$('btnProbe').onclick = act($('btnProbe'), async () => { await api('/api/brands/probe', { method: 'POST', body: {} }); toast('已排队识别目标品牌的官网'); });
+$('btnCollect').onclick = act($('btnCollect'), async () => {
+  const targets = lastBrands.filter((b) => b.url && b.status !== 'excluded' && (b.status === 'target' || b.target));
+  if (!targets.length) { toast('还没有目标品牌：先导入种子品牌，或调中位价门槛', { error: true }); return; }
+  await api('/api/brands/collect', { method: 'POST', body: { tag: $('monTag').checked, projectId: TK.projectId() } });
+  toast(`已排队采集 ${targets.length} 个目标品牌的官网${$('monTag').checked ? '，有新款会接着打标' : ''}`);
+});
+for (const id of ['monOn', 'monTime', 'monScope', 'monTag']) $(id).onchange = act(null, saveMonitor);
+$('btnDiscover').onclick = act($('btnDiscover'), async () => {
+  const sources = [$('dPool').checked && 'pool', $('dModel').checked && 'model', $('dText').value.trim() && 'paste'].filter(Boolean);
+  if (!sources.length) { toast('至少选一个来源：内置候选池、大模型推荐，或者粘贴名单', { error: true }); return; }
+  await api('/api/brands/discover', { method: 'POST', body: { sources, category: $('dCat').value, text: $('dText').value, count: Number($('dCount').value) || 30, ageMin: Number($('dAgeMin').value) || 25, ageMax: Number($('dAgeMax').value) || 45, browser: $('dBrowser').checked, recheck: $('dRecheck').checked } });
+  toast('已排队：逐个打开官网核价，进度在右上角任务里；核完这里自动刷新');
+});
+$('dCat').onchange = act(null, async (e) => { leadState.category = e.target.value; leadState.picked.clear(); leadState.tab = 'pass'; await api('/api/brands/discover/settings', { method: 'PUT', body: { category: e.target.value } }); await loadLeads(); });
+$('dThr').onchange = act(null, async (e) => { await api('/api/brands/discover/settings', { method: 'PUT', body: { thresholds: { [leadState.category]: Number(e.target.value) || null } } }); toast('门槛已更新，候选的结论按新门槛重判'); await loadLeads(); });
+$('btnLeadAdd').onclick = act($('btnLeadAdd'), async () => { if (leadState.picked.size) await addLeads([...leadState.picked]); });
+document.getElementById('btnCrawl').onclick = act(document.getElementById('btnCrawl'), async () => {
+  const codes = document.getElementById('crawlCodes').value.split(',').map((s) => s.trim()).filter(Boolean);
+  await TK.runJob('brand.crawl', { projectId: '', params: { codes, limit: Number(document.getElementById('crawlLimit').value) || 0 } });
+});
+TK.onLive((e) => e.kind === 'brand' || (e.kind === 'job' && /^brand/.test(e.type || '') && e.status === 'done'), () => load().catch(fail), 800);
+load().catch(fail);
+</script>
+</body>
+</html>

@@ -1,0 +1,86 @@
+{
+  "about": "看图打标测试用的 10 款真实 TikTok 连衣裙（来自 BuddyLove 匹配结果里人工复核过的款）。truth 只列图上看得清的轴，值是可以算对的词（有的轴两个词都算对）。",
+  "axes": ["color_family", "motif", "collar", "dress_shape", "sleeve_shape"],
+  "cases": [
+    {
+      "id": "01",
+      "file": "images/01.jpg",
+      "product_id": "1732306637280547279",
+      "brief": "黑色 T 恤长裙，下摆蕾丝",
+      "title": "Arssm Women’s Oversized T-Shirt Maxi Dress – Black Lace Hem Sheer Drop Shoulder Short Sleeve Dress for Street Style & Casual Summer Outfits",
+      "truth": {"color_family": ["黑"], "motif": ["纯色"], "collar": ["圆领"], "dress_shape": ["直落不扩"], "sleeve_shape": ["落肩"]}
+    },
+    {
+      "id": "02",
+      "file": "images/02.jpg",
+      "product_id": "1732467787938566193",
+      "brief": "黑白条纹 polo 领裙",
+      "title": "Yousify Women's Casual Basic Elegant Collared V-Neck Short-Sleeve A-Type Stripe Print Polo Dress - Woven Cotton-Elastane Puff Sleeves, Pocketed, Machine Washable",
+      "truth": {"color_family": ["黑", "白"], "motif": ["条纹"], "collar": ["翻领", "衬衫领", "V领"], "dress_shape": ["直落不扩"], "sleeve_shape": ["蓬起袖", "合身"]}
+    },
+    {
+      "id": "03",
+      "file": "images/03.jpg",
+      "product_id": "1732187702262862577",
+      "brief": "白底蓝色大花，V 领荷叶袖（标题没写花）",
+      "title": "WIHOLL Women's Summer Flounce Sleeve Casual Swing Dress - V-Neck, Loose Fit, Polyester Blend, Real Pockets, Solid/Print, Elegant Minimalist, Cold Wash, Church/Beach Outfits, Sweet Feminine Look, Check Size Chart (Dresses for Women)",
+      "truth": {"color_family": ["白", "蓝", "多色"], "motif": ["大花卉"], "collar": ["V领"], "sleeve_shape": ["飞飞袖"]}
+    },
+    {
+      "id": "04",
+      "file": "images/04.jpg",
+      "product_id": "1730994972093682385",
+      "brief": "深底小碎花，方领 A 字",
+      "title": "AUSELILY Womens Square Neck Dresses Ditsy Floral Print Short Sleeve A-Line Ruffle Empire Waist Sundress with Pockets 2026 Shortsleeve",
+      "truth": {"color_family": ["黑", "蓝", "绿", "多色"], "motif": ["小碎花"], "collar": ["方领"], "dress_shape": ["收腰扩摆"], "sleeve_shape": ["合身", "飞飞袖"]}
+    },
+    {
+      "id": "05",
+      "file": "images/05.jpg",
+      "product_id": "1731062351534330102",
+      "brief": "黑白心形印花吊带包身裙（标题没写图案）",
+      "title": "Women's All Over  Print  Cami Dress, Casual Sleeveless Short Dress for Summer, Ladies Clothes for Beach Holiday",
+      "truth": {"color_family": ["黑", "多色"], "motif": ["大花卉", "小碎花", "几何"], "collar": ["细吊带"], "dress_shape": ["贴身包住"], "sleeve_shape": ["无"]}
+    },
+    {
+      "id": "06",
+      "file": "images/06.jpg",
+      "product_id": "1732147992408723499",
+      "brief": "白色挂脖裙，立体小花",
+      "title": "HYZ Women's Summer Wedding Guest Formal Dresses Floral Halter Swing Dress Cute A Line Mini Homecoming Dress",
+      "truth": {"color_family": ["白"], "motif": ["纯色", "暗纹提花", "大花卉"], "collar": ["挂脖", "高领"], "sleeve_shape": ["无"]}
+    },
+    {
+      "id": "07",
+      "file": "images/07.jpg",
+      "product_id": "1732273813274202597",
+      "brief": "浅蓝方领娃娃裙，镂空蕾丝袖（图上有品牌 logo 和小图）",
+      "title": "Chicovar Women's Boho Summer Babydoll Dress(Can be Worn as a Tunic Top)Square Neck Short Sleeve Hollow Out Lace Ruffle Beach Vacation Mini Dress Flowy A-Line Casual Sundress with Lining Not See Through, Summervibes",
+      "truth": {"color_family": ["蓝"], "motif": ["纯色", "暗纹提花", "几何"], "collar": ["方领"]}
+    },
+    {
+      "id": "08",
+      "file": "images/08.jpg",
+      "product_id": "1732302832462434343",
+      "brief": "绿蓝水彩大叶印花，一字肩长裙",
+      "title": "Women's Plus Size Off-Shoulder Long Dress, Ruched Waist Abstract Watercolor Print A-Line Gown for Wedding Parties and Evening Wear, Summer Wedding Guest Dresses",
+      "truth": {"color_family": ["绿", "蓝", "多色"], "motif": ["大花卉", "手绘晕染", "几何"], "collar": ["一字领"]}
+    },
+    {
+      "id": "09",
+      "file": "images/09.jpg",
+      "product_id": "1732396285084995853",
+      "brief": "米白雪纺，深 V 荷叶袖",
+      "title": "Women's Lightweight Chiffon Ruffle Babydoll Dress, Deep V-Neck Flowy Short Sleeve Mini Tunic for Party & Everyday Wear",
+      "truth": {"color_family": ["米杏", "白"], "motif": ["纯色"], "collar": ["V领", "心形领"], "sleeve_shape": ["飞飞袖"]}
+    },
+    {
+      "id": "10",
+      "file": "images/10.jpg",
+      "product_id": "1732670397564817713",
+      "brief": "粉色波西米亚印花，V 领泡泡袖",
+      "title": "TCIFE Women's Gorgeous Retro Bohemian Casual Dress - V-Neck, 3/4 Puff Sleeves, Lightweight Soft Elastic Ruffle Tiered Flowy Floral Print, Button Tassel Tie Breathable Summer Casual Wear with Comfortable Fit",
+      "truth": {"color_family": ["粉", "多色"], "motif": ["小碎花", "大花卉", "佩斯利"], "collar": ["V领"], "sleeve_shape": ["蓬起袖"]}
+    }
+  ]
+}

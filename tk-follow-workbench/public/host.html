@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>主机 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+</head>
+<body>
+<main>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">主机（Mac）</p><h1>服务和外部依赖</h1>
+      <p class="lead">服务常驻在这台 Mac 上（launchd，开机自启、崩溃自动拉起）；浏览器操作走主机上的 Ego Lite，生图走火山方舟 Seedream 5.5。使用端只是打开网页。</p></div>
+    <div class="actions"><button class="btn primary" id="btnCheck">立即检查</button><a class="btn" href="/api/diag/export?hours=24">导出诊断包（24 小时，已打码）</a><button class="btn danger" id="btnRestart">远程重启服务</button></div>
+  </header>
+  <div class="grid4" id="stats"></div>
+  <div class="grid2">
+    <section class="block"><header><div><h2>Ego Lite</h2><p>Echotik 只允许一个账号在一处登录：请在主机的 Ego Lite 里登录 echotik.live。遇到滑块要人在主机前（或远程桌面）拖。</p></div></header>
+      <dl class="kv" id="ego"></dl>
+      <div id="egoApi"></div>
+      <div class="row" style="margin-top:16px"><button class="btn" id="btnLaunch">唤起 Ego Lite</button><button class="btn" id="btnEchotik">检查 Echotik 登录</button><button class="btn" id="btnProfiles">读取浏览器配置</button></div>
+      <div id="egoOut" class="small" style="margin-top:12px"></div>
+    </section>
+    <section class="block" id="anomalies"><header><div><h2>异常</h2><p>每分钟检查：Ego 没响应、任务待处理/失败/被中断、模型没配置、磁盘不足。</p></div></header><div id="anomalyList" class="col"></div></section>
+  </div>
+  <div class="grid2">
+    <section class="block"><header><div><h2>模型与外部服务</h2><p>密钥只在主机 .env 里，不显示、不下发到浏览器。</p></div></header><dl class="kv" id="services"></dl></section>
+    <section class="block"><header><div><h2>局域网地址</h2><p>Windows 同事用 deploy/windows/open-workbench.bat 打开；地址写进 host.txt。</p></div></header><div id="urls" class="col mono"></div></section>
+  </div>
+  <section class="block"><header><div><h2>主机日志</h2></div><select id="level" style="width:auto"><option value="">全部</option><option>WARN</option><option>ERROR</option></select></header><div class="feed" id="events" style="max-height:480px"></div></section>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+async function load(check = false) {
+  const s = await api(`/api/host/status${check ? '?check=1' : ''}`);
+  const up = s.uptimeSeconds > 86400 ? `${Math.floor(s.uptimeSeconds / 86400)} 天` : `${Math.round(s.uptimeSeconds / 3600 * 10) / 10} 小时`;
+  document.getElementById('stats').replaceChildren(...[[s.hostname, `${s.platform} · Node ${s.node}`], [up, `已运行${s.supervised ? '（后台服务）' : '（临时启动）'}`], [`${s.jobs.running}`, '运行中任务'], [s.disk ? `${s.disk.freeGb} GB` : '–', '数据盘剩余']].map(([b, t]) => h('div.stat', h('b', b), h('span', t))));
+  const e = s.ego;
+  document.getElementById('ego').replaceChildren(...[h('dt', '状态'), h('dd', e.disabled ? '已在 .env 里停用（EGO_DISABLED=1）' : e.ok === true ? h('span.tag.green', '正常') : e.ok === false ? h('span.tag.red', '没有响应') : h('span.tag', '还没检查')),
+    h('dt', '上次正常'), h('dd', TK.time(e.lastOkAt) || '–'), h('dt', '连续失败'), h('dd', String(e.failures)), e.error ? h('dt', '错误') : null, e.error ? h('dd.small', e.error) : null, h('dt', '自动唤起'), h('dd', e.autoLaunch ? `开（已唤起 ${e.launches} 次）` : '关')].filter(Boolean));
+  renderEgoApi(e);
+  document.getElementById('anomalyList').replaceChildren(...(s.anomalies.length ? s.anomalies.map((a) => h('div.row.small', h(`span.tag.${a.level === 'ERROR' ? 'red' : a.level === 'WARN' ? 'orange' : ''}`, a.level), h('span.grow', a.message), a.jobId ? h('a', { href: `/jobs.html?id=${a.jobId}` }, '看任务') : null)) : [h('div.empty', '没有异常')]));
+  const sd = s.seedream;
+  const llm = s.llm;
+  document.getElementById('services').replaceChildren(...[
+    h('dt', 'Seedream'), h('dd', sd.configured ? h('span.tag.green', `已配置 · ${sd.keyCount} 个 Key`) : h('span.tag.red', '未配置 ARK_API_KEYS'), ` ${sd.model} · 并发 ${sd.active}/${sd.concurrency}${sd.waiting ? ` · 排队 ${sd.waiting}` : ''}`),
+    h('dt', '文字模型'), h('dd', llm.configured ? h('span.tag.green', llm.model) : h('span.tag', '未配置 LLM_MODEL（文案用模板草稿）'), llm.configured && llm.host ? ` ${llm.api === 'lmstudio' ? 'LM Studio 原生接口' : 'OpenAI 兼容接口'} · ${llm.host}${llm.api === 'lmstudio' ? ` · 思考 ${llm.reasoning || '模型默认'}` : ''}` : ''),
+    h('dt', '视觉模型'), h('dd', llm.visionConfigured ? h('span.tag.green', llm.visionModel) : h('span.tag', '未配置 VLM_MODEL（只做关键词打标）'), llm.visionConfigured && llm.visionHost && llm.visionHost !== llm.host ? ` ${llm.visionHost}` : '', llm.concurrency ? ` · 并发 ${llm.active || 0}/${llm.concurrency}${llm.waiting ? ` · 排队 ${llm.waiting}` : ''}` : ''),
+    llm.calls ? h('dt', '模型用量') : null, llm.calls ? h('dd', `已调用 ${llm.calls} 次，输入 ${llm.inputTokens} / 输出 ${llm.outputTokens} tokens${llm.reasoningTokens ? `（其中思考 ${llm.reasoningTokens}）` : ''}${llm.tokensPerSecond ? ` · 约 ${llm.tokensPerSecond} token/秒` : ''}`) : null,
+    h('dt', '图床'), h('dd', s.imageHost?.configured ? h('span.tag.green', `已配置 · ${s.imageHost.host}`) : h('span.tag', '未配置 GEEKAI_API_KEY'), s.imageHost?.uploads || s.imageHost?.cached ? ` 已上传 ${s.imageHost.uploads}，复用 ${s.imageHost.cached}` : '', s.imageHost?.lastError ? h('div.small', s.imageHost.lastError) : null),
+    llm.lastError ? h('dt', '模型上次错误') : null, llm.lastError ? h('dd.small', llm.lastError) : null,
+    h('dt', 'Python'), h('dd', s.python.version || h('span.tag.red', `找不到 ${s.python.bin}`))].filter(Boolean));
+  document.getElementById('urls').replaceChildren(...s.urls.map((u) => h('div', u)));
+}
+/** Ego 2.0 接口（taskSpace / task.page …）：详情页采集要 detailReady；第一次用先做单商品试采。 */
+function renderEgoApi(e) {
+  const a = e.api;
+  const methods = a ? [['taskSpace', a.v2?.taskSpace], ['listTaskSpaces', a.v2?.listTaskSpaces], ['task.page', a.v2?.task?.page || a.v2?.task?.adopt], ['task.tabs', a.v2?.task?.tabs || a.v2?.task?.pages], ['task.finish', a.v2?.task?.finish], ['task.handOff', a.v2?.task?.handOff]] : [];
+  const state = e.disabled ? h('span.tag', '已停用，没有检查')
+    : !a ? h('span.tag', '还没检查，点“立即检查”')
+      : a.detailReady ? h('span.tag.green', '齐全，可以采详情页') : [h('span.tag.red', '不齐，详情页采集用不了'), h('div.small', { style: { marginTop: '4px' } }, `缺 ${a.missing?.join('、') || '接口'}：请升级 Ego Lite`)];
+  document.getElementById('egoApi').replaceChildren(
+    h('h3', { style: { margin: '20px 0 8px' } }, 'Ego 2.0 接口（详情页采集用）'),
+    h('dl.kv', h('dt', '状态'), h('dd', state, a?.checkedAt ? h('span.small.muted', ` ${TK.ago(a.checkedAt)}`) : null),
+      methods.length ? [h('dt', '接口'), h('dd', h('div.chips', methods.map(([n, ok]) => h('span.tag', { title: ok ? '有' : '没有' }, h(`span.dot.${ok ? 'green' : 'red'}`), n))))] : null,
+      a?.error ? [h('dt', '探测错误'), h('dd.small', a.error)] : null),
+    h('div.notice.blue', { style: { margin: '14px 0 0' } }, h('b', '第一次采详情页，先试 1 款。'), ' 照 docs/真机核对清单.md 的 §2.1 在终端跑单商品试采（不写数据库），看概览、每日销量、评论三项是不是 complete，再到「2 榜单」页小批量采：',
+      h('pre.logs', { style: { margin: '10px 0 0', maxHeight: 'none' } }, 'node scripts/echotik-probe.mjs --detail <商品ID> > detail-trial.json')));
+}
+async function loadEvents() {
+  const { events } = await api(`/api/events?limit=300&level=${document.getElementById('level').value}`);
+  document.getElementById('events').replaceChildren(...events.map((e) => h(`div.${e.level}`, h('span.muted', TK.time(e.createdAt)), ` [${e.type}] `, e.actor ? h('b', `${e.actor} `) : null, e.detail)));
+}
+document.getElementById('btnCheck').onclick = act(document.getElementById('btnCheck'), () => load(true));
+document.getElementById('btnLaunch').onclick = act(document.getElementById('btnLaunch'), async () => { await api('/api/host/ego/launch', { method: 'POST' }); toast('已唤起'); load(); });
+document.getElementById('btnEchotik').onclick = act(document.getElementById('btnEchotik'), async () => { const r = await api('/api/host/ego/check', { method: 'POST' }); document.getElementById('egoOut').textContent = JSON.stringify(r.gate || r, null, 1); toast(r.loggedIn ? 'Echotik 已登录' : 'Echotik 没登录或被拦，看下面的详情', { error: !r.loggedIn }); });
+document.getElementById('btnProfiles').onclick = act(document.getElementById('btnProfiles'), async () => { const r = await api('/api/host/ego/profiles'); document.getElementById('egoOut').replaceChildren(h('div', `浏览器配置：${(r.profiles || []).map((p) => `${p.name || p.id}（${p.id}）`).join('、') || '只有默认'}`), h('div', `任务空间：${(r.spaces || []).map((s) => `${s.name}[${s.ownership}]`).join('、')}`)); });
+document.getElementById('btnRestart').onclick = act(document.getElementById('btnRestart'), async () => { if (!confirm('重启服务？正在跑的任务会被标记为“被中断”，之后需要人工确认继续。')) return; await api('/api/host/restart', { method: 'POST' }); toast('正在重启，几秒后自动恢复'); });
+document.getElementById('level').onchange = () => loadEvents().catch(fail);
+TK.onLive((e) => e.kind === 'event', () => loadEvents().catch(() => {}), 1000);
+load().catch(fail); loadEvents().catch(fail);
+setInterval(() => { if (!document.hidden) load().catch(() => {}); }, 15000);
+</script>
+</body>
+</html>

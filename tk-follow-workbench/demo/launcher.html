@@ -1,0 +1,125 @@
+<title>后手跟款工作台演示</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="icon" href="favicon.svg">
+<link rel="stylesheet" href="app.css">
+<style>
+  /* 布局：单栏说明页，最宽 980px；颜色和字体全部沿用工作台 app.css 的令牌（浅色 / 深色都跟着系统） */
+  :root { --demo-max: 980px; --demo-amber: var(--orange-text); --demo-amber-fill: var(--orange-fill); }
+  body { background: var(--canvas); color: var(--text); font-family: var(--font-sans); margin: 0; }
+  .lp { max-width: var(--demo-max); margin: 0 auto; padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); padding-block: 28px 56px; display: flex; flex-direction: column; gap: 40px; }
+  .lp-top { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; letter-spacing: -.02em; }
+  .lp-top img { width: 22px; height: 22px; border-radius: 6px; }
+  .lp-badge { display: inline-flex; align-items: center; height: 22px; padding: 0 9px; border-radius: 980px; background: var(--demo-amber-fill); color: var(--demo-amber); font-size: 12px; font-weight: 600; letter-spacing: .02em; }
+  .lp-hero { display: flex; flex-direction: column; gap: 16px; padding-top: 8px; }
+  .lp-hero h1 { margin: 0; font-size: clamp(34px, 6vw, 52px); line-height: 1.07; font-weight: 700; letter-spacing: -.03em; text-wrap: balance; }
+  .lp-hero p { margin: 0; max-width: 40em; font-size: 18px; line-height: 1.6; color: var(--text-2); }
+  .lp-cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 6px; }
+  .lp-btn { display: inline-flex; align-items: center; height: 44px; padding: 0 22px; border-radius: 980px; font-size: 16px; font-weight: 500; text-decoration: none; transition: background-color .2s ease; }
+  .lp-btn.pri { background: var(--accent-fill); color: #fff; }
+  .lp-btn.pri:hover { background: var(--accent-fill-hover); }
+  .lp-btn.sec { color: var(--link); box-shadow: inset 0 0 0 1px var(--separator); }
+  .lp-btn.sec:hover { background: var(--accent-tint); }
+  .lp-btn:focus-visible, .lp-step a:focus-visible { outline: none; box-shadow: 0 0 0 1.5px var(--accent), 0 0 0 4.5px var(--ring); }
+  .lp-meta { font-size: 13px; color: var(--text-3); }
+  .lp-trio { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+  .lp-trio > div { background: var(--surface); border-radius: 18px; box-shadow: var(--shadow-card); padding: 20px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .lp-trio b { font-size: 16px; letter-spacing: -.01em; }
+  .lp-trio span { color: var(--text-2); font-size: 14px; line-height: 1.55; }
+  .lp h2 { margin: 0; font-size: 26px; line-height: 1.2; letter-spacing: -.02em; text-wrap: balance; }
+  .lp-sec { display: flex; flex-direction: column; gap: 16px; }
+  .lp-sec > p { margin: 0; color: var(--text-2); font-size: 15px; line-height: 1.6; max-width: 42em; }
+  .lp-phase { background: var(--surface); border-radius: 18px; box-shadow: var(--shadow-card); overflow: hidden; }
+  .lp-phase h3 { margin: 0; padding: 14px 20px; font-size: 13px; font-weight: 600; color: var(--text-2); letter-spacing: .02em; border-bottom: 1px solid var(--hairline); }
+  .lp-step { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 4px 14px; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--hairline); }
+  .lp-step:last-child { border-bottom: 0; }
+  .lp-num { width: 28px; height: 28px; border-radius: 50%; background: var(--fill); display: grid; place-items: center; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text-2); }
+  .lp-step .t { font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
+  .lp-step .d { grid-column: 2; font-size: 13.5px; color: var(--text-2); line-height: 1.5; }
+  .lp-step .pg { display: inline-flex; align-items: center; height: 20px; margin-left: 8px; padding: 0 8px; border-radius: 980px; background: var(--fill); color: var(--text-2); font-size: 11.5px; font-weight: 500; vertical-align: 2px; white-space: nowrap; }
+  .lp-step a { grid-row: 1 / span 2; grid-column: 3; color: var(--link); font-size: 13.5px; font-weight: 500; text-decoration: none; white-space: nowrap; padding: 6px 10px; border-radius: 980px; }
+  .lp-step a:hover { background: var(--accent-tint); }
+  .lp-diff { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 28px; margin: 0; padding: 0; list-style: none; }
+  .lp-diff li { display: flex; flex-direction: column; gap: 2px; font-size: 14px; line-height: 1.55; color: var(--text-2); min-width: 0; }
+  .lp-diff b { color: var(--text); font-weight: 600; }
+  .lp-foot { font-size: 12.5px; color: var(--text-3); border-top: 1px solid var(--hairline); padding-top: 16px; line-height: 1.6; }
+  @media (max-width: 760px) {
+    .lp { gap: 32px; padding-block: 20px 40px; }
+    .lp-hero p { font-size: 16px; }
+    .lp-trio, .lp-diff { grid-template-columns: minmax(0, 1fr); }
+    .lp-step { grid-template-columns: 30px minmax(0, 1fr); padding: 14px 16px; }
+    .lp-step a { grid-row: auto; grid-column: 2; justify-self: start; padding: 4px 0; }
+  }
+</style>
+
+<main class="lp">
+  <div class="lp-top"><img src="favicon.svg" alt=""><span>后手跟款工作台</span><span class="lp-badge">演示版</span></div>
+
+  <section class="lp-hero">
+    <h1>先在演示版里把测试流程走一遍</h1>
+    <p>这是选品流程第二部分「后手跟随爆款」的工作台。页面和真机上的一模一样，背后换成了录制好的模拟数据：可以随便点，采集、漏斗、生图这些任务会按录制的进度跑。演示不连任何主机，也不会花钱。</p>
+    <div class="lp-cta">
+      <a class="lp-btn pri" id="start" href="login.html">从第 1 步开始</a>
+      <a class="lp-btn sec" id="enter" href="home.html">直接进工作台</a>
+    </div>
+    <div class="lp-meta">{{BUILD}} · 每个页面右下角有演示向导，跟着它一步步点。</div>
+  </section>
+
+  <section class="lp-trio" aria-label="演示怎么运作">
+    <div><b>真实页面</b><span>按钮、表格、任务日志都和 Mac 主机上的工作台相同，熟悉了演示就会用真机。</span></div>
+    <div><b>录制的数据和进度</b><span>数据由真实服务端程序跑出来，商品、品牌、评论都是虚构的。任务进度按录制加速回放。</span></div>
+    <div><b>进度只存在这台电脑</b><span>做到哪一步记在这个浏览器里，换电脑从头开始。向导里点「重置演示」可以重来。</span></div>
+  </section>
+
+  <section class="lp-sec" id="steps">
+    <h2>测试流程</h2>
+    <p>和真机测试的顺序一样：先确认环境，再导入 EchoTik 官方导出、试采 1 款、小批量采 3 款，然后过漏斗、做打样名单，最后用 Seedream 溶图。每一步都可以单独跳进去看。</p>
+    <div id="phases" class="lp-sec"></div>
+  </section>
+
+  <section class="lp-sec">
+    <h2>演示和真机不一样的地方</h2>
+    <ul class="lp-diff">
+      <li><b>选文件</b>不会弹出系统窗口，自动放入示例文件（导出表、竞品表、参考图）。</li>
+      <li><b>下载</b>资料包、详情表、诊断包这些下载按钮只提示文件内容，不真的下载。</li>
+      <li><b>确认框</b>页面要你确认的地方（比如加入打样名单）自动按“确定”处理。</li>
+      <li><b>图片</b>商品封面和 Seedream 生成图都是示意图，真机上是真实图片。</li>
+      <li><b>终端</b>单商品试采是在 Mac 终端里跑的命令，演示里在向导面板展示命令和输出。</li>
+      <li><b>异常</b>向导面板可以模拟“连不上主机”和“Ego Lite 没响应”，看页面怎么提示。</li>
+    </ul>
+  </section>
+
+  <div class="lp-foot">数据都是虚构的，品牌名、店铺名、商品 ID 和评论都不对应真实商品。真机部署和测试步骤见仓库里的 tk-follow-workbench/docs/真机核对清单.md。</div>
+</main>
+
+<script src="demo-tour.js"></script>
+<script>
+  (() => {
+    const PID = '{{PROJECT_ID}}';
+    const SEL = '{{SELECTION_ID}}';
+    try { localStorage.setItem('tkdemo:home', location.href); } catch { /* 无痕窗口等情况拿不到，不影响 */ }
+    const NAMES = { 'home.html': '流程看板', 'login.html': '登录', 'brands.html': '1 品牌语言', 'products.html': '2 榜单', 'grid.html': '3 格子', 'funnel.html': '4 漏斗', 'selections.html': '5·6·8 打样名单', 'studio.html': '7 溶图', 'jobs.html': '任务', 'host.html': '主机' };
+    const tour = window.TKDEMO_TOUR || [];
+    const url = (s, n) => `${s.page}?${s.page === 'login.html' ? '' : `project=${encodeURIComponent(PID)}&`}${s.withSelection && SEL ? `selection=${encodeURIComponent(SEL)}&` : ''}demoStep=${n}${s.hash ? `#${s.hash}` : ''}`;
+    const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+    const phases = [];
+    tour.forEach((s, i) => { let p = phases.find((x) => x.name === s.phase); if (!p) phases.push(p = { name: s.phase, steps: [] }); p.steps.push({ s, n: i + 1 }); });
+    const root = document.getElementById('phases');
+    for (const p of phases) {
+      const box = el('div', 'lp-phase');
+      box.append(el('h3', '', p.name));
+      for (const { s, n } of p.steps) {
+        const row = el('div', 'lp-step');
+        const t = el('div', 't', s.title);
+        t.append(el('span', 'pg', NAMES[s.page] || s.page));
+        const a = el('a', '', n === 1 ? '开始' : '从这里开始');
+        a.href = url(s, n);
+        a.setAttribute('aria-label', `从第 ${n} 步开始：${s.title}`);
+        row.append(el('span', 'lp-num', String(n)), t, a, el('div', 'd', s.do[0]));
+        box.append(row);
+      }
+      root.append(box);
+    }
+    document.getElementById('start').href = url(tour[0], 1);
+    document.getElementById('enter').href = `home.html?project=${encodeURIComponent(PID)}`;
+  })();
+</script>
