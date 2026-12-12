@@ -14,7 +14,7 @@ import { makePng } from './helpers/mock-upstream.mjs';
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const jsonRes = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-test('局域网地址、思考档位、默认配置：局域网 OpenAI 接口默认关思考、超时 300 秒；方舟不变', () => {
+test('局域网地址、思考档位、默认配置：局域网 OpenAI 接口默认关思考、超时 300 秒；方舟 Key 不给大模型兜底', () => {
   for (const u of ['http://192.168.1.218:8080/v1', 'http://10.0.0.5:1236/v1', 'http://172.20.1.2:8080', 'http://127.0.0.1:8080/v1', 'http://localhost:8080', 'http://gpu-box.local:8080/v1']) assert.ok(isLanUrl(u), u);
   for (const u of ['https://ark.cn-beijing.volces.com/api/v3', 'http://111.10.161.1:1236/v1', 'http://172.32.0.1', '', 'not a url']) assert.ok(!isLanUrl(u), u);
   assert.equal(reasoningEffort('off'), 'none');
@@ -26,9 +26,18 @@ test('局域网地址、思考档位、默认配置：局域网 OpenAI 接口默
   assert.equal(strata.llm.reasoning, 'off');
   assert.equal(strata.llm.timeoutMs, 300_000);
   assert.equal(loadConfig({ LLM_BASE_URL: 'http://192.168.1.218:8080/v1', LLM_REASONING: 'default' }).llm.reasoning, '', 'default = 用模型自己的设置');
-  const ark = loadConfig({ ARK_API_KEYS: 'a', LLM_MODEL: 'doubao' });
-  assert.equal(ark.llm.reasoning, '', '云端不传思考设置');
-  assert.equal(ark.llm.timeoutMs, 90_000);
+  const cloud = loadConfig({ LLM_BASE_URL: 'https://api.example.com/v1', LLM_API_KEY: 'k', LLM_MODEL: 'm' });
+  assert.equal(cloud.llm.reasoning, '', '公网地址不传思考设置');
+  assert.equal(cloud.llm.timeoutMs, 90_000);
+  // 火山方舟只给溶图的 Seedream 用：只填了 ARK Key、没填 LLM_BASE_URL，大模型就是没配，不会拿方舟地址和 Key 去调
+  const arkOnly = loadConfig({ ARK_API_KEYS: 'ark-key', LLM_MODEL: 'qwen' });
+  assert.equal(arkOnly.llm.baseUrl, '');
+  assert.equal(arkOnly.llm.apiKey, '');
+  assert.equal(arkOnly.seedream.keys[0], 'ark-key');
+  assert.equal(arkOnly.llm.priceIn, 0);
+  assert.equal(createLlm(arkOnly.llm).configured, false);
+  const vlmArk = loadConfig({ ARK_API_KEYS: 'ark-key', LLM_BASE_URL: 'http://192.168.1.218:8080/v1', LLM_API_KEY: 'k', LLM_MODEL: 'q', VLM_BASE_URL: 'https://ark.cn-beijing.volces.com/api/v3' });
+  assert.equal(vlmArk.llm.vision.apiKey, '', '看图也不会自动拿方舟 Key');
 });
 
 test('OpenAI 兼容接口关思考：带 reasoning_effort:"none"；读 timings 的 token/秒；不认就去掉重试并记住', async () => {

@@ -1,9 +1,9 @@
 // 对话大模型：图片打标（视觉模型）、卖点文案。两种接口：
-//  - openai：OpenAI 兼容 /chat/completions（局域网 Strata、火山方舟、千问 DashScope 兼容模式、LM Studio 的 /v1 都是这种）；
+//  - openai：OpenAI 兼容 /chat/completions（局域网 Strata、LM Studio 的 /v1 都是这种）；
 //    LLM_REASONING=off 时带 reasoning_effort:"none" 关思考（Strata / llama.cpp 认），返回里的 timings 算 token/秒；
 //  - lmstudio：LM Studio 原生 /api/v1/chat。能用 reasoning:"off" 关掉思考（本地模型 20–30 token/秒，思考一次就要几十秒），
 //    返回里有 tokens_per_second 等统计；图片只收 base64 Data URL。
-// 文字模型和视觉模型可以走不同的服务（例如本地模型不能看图时，视觉改走方舟）。同一个服务同时在途的请求数受 concurrency 限制，
+// 文字模型和视觉模型可以走不同的服务（VLM_BASE_URL）。火山方舟只给溶图的 Seedream 用，不在这里。同一个服务同时在途的请求数受 concurrency 限制，
 // 几个任务一起跑也不会把本地模型压垮。
 
 export function parseJsonLoose(text) {

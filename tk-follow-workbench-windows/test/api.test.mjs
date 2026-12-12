@@ -38,7 +38,7 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   const mock = await startMockUpstream();
   const img = (id) => `${mock.url.replace('/api/v3', '')}/img/${id}.png`;
   const dir = mkdtempSync(join(tmpdir(), 'tkf-api-'));
-  const config = loadConfig({ DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), ARK_API_KEYS: 'test-key-1', ARK_BASE_URL: mock.url, LLM_MODEL: 'mock-text', VLM_MODEL: 'mock-vision', PORT: '0', TRUST_LOOPBACK: '0' });
+  const config = loadConfig({ DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), ARK_API_KEYS: 'test-key-1', ARK_BASE_URL: mock.url, LLM_BASE_URL: mock.url, LLM_API_KEY: 'test-llm-key', LLM_PRICE_IN: '0.8', LLM_PRICE_OUT: '8', LLM_MODEL: 'mock-text', VLM_MODEL: 'mock-vision', PORT: '0', TRUST_LOOPBACK: '0' });
   const titles = ['Floral Lace Puff Sleeve Mini Dress V Neck', 'Ditsy Floral Flutter Sleeve Mini Dress', 'Solid Satin Maxi Slip Dress Wedding Guest', 'Bodycon Club Party Dress', 'Plus Size Crochet Lace Mini Dress Brunch'];
   const rows = (page) => (page > 2 ? [] : titles.map((title, i) => ({ pid: `17320000000000${page}${i}`, title, price: '$29.99', sales_nd: String(3000 - page * 100 - i), sales_30d: String(900 - i), gmv_30d: '$2.5万', creators: '25', videos: '40', cover: img(`p${page}${i}`), shop: `Shop${i}` })));
   const egoCalls = [];

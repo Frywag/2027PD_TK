@@ -300,7 +300,7 @@ if (chosen.suffix) result.advice.push('只有提示词加 /no_think 能关思考
 if (nativeModel && nativeModel.key !== L.model && !(nativeModel.variants || []).includes(L.model) && nativeModel.selected_variant !== L.model) lines.push(`LLM_MODEL=${nativeModel.key}`);
 const visionCap = nativeModel ? nativeModel.capabilities?.vision !== false : true;
 if (!inlineOk && !remoteOk) {
-  result.advice.push(visionCap ? '看图没通：把第 3 步的报错发回来' : '这个模型不能看图：看图打标改走方舟（VLM_API=openai、VLM_BASE_URL=https://ark.cn-beijing.volces.com/api/v3、VLM_MODEL=方舟里开通的视觉模型），文案仍用本地模型');
+  result.advice.push(visionCap ? '看图没通：把第 3 步的报错发回来' : '这个模型不能看图：看图打标要换成能看图的本地模型（或用 VLM_BASE_URL / VLM_MODEL 让看图走另一个本地服务），文案仍用现在的模型');
 } else if (inlineOk) lines.push('VLM_IMAGE_TRANSPORT=inline');
 else if (remoteOk) { lines.push('LLM_API=openai', 'VLM_IMAGE_TRANSPORT=host'); result.advice.push('base64 图片不通、图床链接能通：看图走图床'); }
 if (inlineOk && result.steps.imageHost?.uploaded && !remoteOk) result.advice.push('这个模型服务只收 base64 图片，不能用图床链接：保持 VLM_IMAGE_TRANSPORT=inline（图床留给以后换云端模型时用）');

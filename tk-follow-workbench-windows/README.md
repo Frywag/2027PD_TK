@@ -38,7 +38,7 @@ VLM_IMAGE_TRANSPORT=auto
 - **网络**：Strata 只在局域网里开（明文 http，不做公网映射）。跑工作台的主机必须和 4090 在同一个局域网；以前通过 `111.x` 这类地址连 LM Studio 的主机，换过来后可能连不上。
 - **一定要 `LLM_REASONING=off`**：Strata 默认深度思考，不关的话打标又慢、又可能只出思考不出结果。
 - 4090 的 IP 变了改 `LLM_BASE_URL`；Strata 换了预设（槽数）改 `LLM_CONCURRENCY`；4090 上不要同时开 LM Studio。
-- 想改回云端（火山方舟）：`LLM_BASE_URL` 留空，`LLM_MODEL` 填方舟的模型名，`LLM_REASONING`、`LLM_TIMEOUT_MS`、`LLM_CONCURRENCY` 留空，价格按方舟填，说明见 [.env.example](.env.example)。
+- 火山方舟（`ARK_API_KEYS`）只用于第 7 步溶图的 Seedream，和这里的大模型无关，不用动；大模型没配好时也不会改用方舟，而是打标只做关键词、文案用模板草稿。
 
 ## 8 个步骤在哪里做
 
@@ -65,7 +65,8 @@ VLM_IMAGE_TRANSPORT=auto
 │   （不装任何程序）      │   SSE        │  ├ 后台任务：按车道限并发、可停下/继续/取消   │
 └───────────────────────┘              │  ├ SQLite（data/workbench.sqlite）          │
                                        │  ├ ego-browser ─▶ Ego Lite ─▶ echotik.live  │
-                                       │  ├ 火山方舟：Seedream 5.5、视觉/文字模型      │
+                                       │  ├ 局域网 Strata：看图打标、卖点文案的大模型  │
+                                       │  ├ 火山方舟：Seedream 5.5（只用于溶图）       │
                                        │  └ python ─▶ 仓库里已有的 skill 脚本          │
                                        └──────────────────────────────────────────┘
 ```
@@ -109,7 +110,7 @@ npm start
 全部在 `.env`，说明见 [.env.example](.env.example)。要点：
 
 - **Seedream**：`ARK_API_KEYS`（逗号分隔，按请求轮询）、`SEEDREAM_MODEL=doubao-seedream-5-5-261028`、档位 `1K/1.5K/2K`、总像素 `921600–4624220`（官方 5.5 上限 8294400，扩大前先验证费用）、参考图 ≤10 张 ≤25MB、`watermark=false`、PNG、`b64_json`。Key 只在主机上，不下发到浏览器、不进日志和诊断包。
-- **大模型**：默认用局域网 4090 主机上的 Strata（Qwen3.8-Flash-Next，文本 + 看图，OpenAI 兼容接口，`.env.example` 里已填好地址和模型，只要填 `LLM_API_KEY`）：`LLM_REASONING=off` 时带 `reasoning_effort:"none"` 关思考，局域网地址默认关思考、超时 300 秒、图片下载后 base64 放进请求，读返回里的 `timings` 算 token/秒；当前预设 2 槽，`LLM_CONCURRENCY=2`。两种接口：`LLM_API=openai`：OpenAI 兼容 `/chat/completions`（`LLM_BASE_URL` 留空时用方舟地址和第一条 ARK Key）；`LLM_API=lmstudio`：LM Studio 原生 `/api/v1/chat`，用 `reasoning:"off"` 关掉思考、返回速度统计，图片只能 base64。视觉模型可以单独走另一个服务（`VLM_API` / `VLM_BASE_URL` / `VLM_API_KEY`）。同一服务所有任务合计最多 `LLM_CONCURRENCY` 路在途。模型名必须按控制台或 `/v1/models` 填写。没配时：打标只做关键词，文案用模板草稿。
+- **大模型**：默认用局域网 4090 主机上的 Strata（Qwen3.8-Flash-Next，文本 + 看图，OpenAI 兼容接口，`.env.example` 里已填好地址和模型，只要填 `LLM_API_KEY`）：`LLM_REASONING=off` 时带 `reasoning_effort:"none"` 关思考，局域网地址默认关思考、超时 300 秒、图片下载后 base64 放进请求，读返回里的 `timings` 算 token/秒；当前预设 2 槽，`LLM_CONCURRENCY=2`。火山方舟只用于第 7 步溶图（Seedream），大模型不走方舟。两种接口：`LLM_API=openai`：OpenAI 兼容 `/chat/completions`；`LLM_API=lmstudio`：LM Studio 原生 `/api/v1/chat`，用 `reasoning:"off"` 关掉思考、返回速度统计，图片只能 base64。视觉模型可以单独走另一个服务（`VLM_API` / `VLM_BASE_URL` / `VLM_API_KEY`）。同一服务所有任务合计最多 `LLM_CONCURRENCY` 路在途。模型名必须按控制台或 `/v1/models` 填写。没配时：打标只做关键词，文案用模板草稿。
 - **品类标签库 + 标题优先打标（v3）**：每个品类一份标签库（`taxonomies/*.json`，页面「标签库」可以上传、在线编辑、用标题试打），写着这个品类的轴、取值、TikTok 标题里的英文说法（连衣裙库 20 个轴、900 多个关键词）和看图要点。打标先用关键词从标题取值：标题写明的轴直接定下来，不问模型；标题没写的才让本地视觉模型看图补，只输出还没定的短键（1197 款真实标题上平均每款从十六七个轴降到 11.7 个）；标题只说到大类的（floral 不分大花小花）只让模型在候选里选。模型拿不准的核心轴 ≥2 个才用大图复核；按图片内容缓存；品牌商品按品牌轮流看、分布稳定就停；跑之前估分钟数，可设“最多跑几分钟”。新品类可以照 `docs/标签库说明.md` 让 Claude 生成库文件再上传，新建项目时选库。图片默认下载后转 JPEG、长边 640，base64 放进请求；`VLM_IMAGE_TRANSPORT=host` 改走图床（`GEEKAI_API_KEY`）。探针 `scripts/llm-probe.mjs` 测连通、关思考、看图、图床、并发；双击 `deploy/windows/测试看图打标.bat` 用 10 张真实商品图测“只看图 / 标题优先”的准确率和速度（报告在 `logs/vision-check-*.html`）。
 - **Ego / Echotik**：`EGO_DISABLED=1` 时只能用导入功能；接口翻榜（实验）的节奏 `ECHOTIK_PACE_MS`、`ECHOTIK_PAGES_PER_REST`、`ECHOTIK_REST_MS`；详情页采集 `ECHOTIK_DETAIL_BATCH`（每批款数，默认 10）、`ECHOTIK_DETAIL_REST_MS`（批间休息，默认 20000，±20%）、`ECHOTIK_DETAIL_ITEM_TIMEOUT_MS`（每款超时，默认 90000）、`ECHOTIK_DETAIL_MAX_DAYS`（区间最长天数，默认 183）。详情页采集要 Ego Lite 2.0 接口（`taskSpace` / `task.page`），主机页会显示有没有。
 

@@ -84,17 +84,18 @@ export function loadConfig(env = process.env) {
       timeoutMs: num(env.IMAGE_GENERATE_TIMEOUT_SECONDS, 600) * 1000,
     },
     llm: {
-      // openai = OpenAI 兼容 /chat/completions（Strata、方舟…）；lmstudio = LM Studio 原生 /api/v1/chat
+      // openai = OpenAI 兼容 /chat/completions（局域网 Strata 等）；lmstudio = LM Studio 原生 /api/v1/chat
+      // 大模型只走这里配的服务。火山方舟（ARK_*）只给第 7 步溶图的 Seedream 用，不给大模型兜底：没配 LLM_BASE_URL 就是没配
       api: (env.LLM_API || 'openai').toLowerCase(),
-      baseUrl: (env.LLM_BASE_URL || arkBase).replace(/\/$/, ''),
-      apiKey: env.LLM_API_KEY || (env.LLM_BASE_URL ? '' : arkKeys[0]) || '',
+      baseUrl: (env.LLM_BASE_URL || '').replace(/\/$/, ''),
+      apiKey: env.LLM_API_KEY || '',
       model: env.LLM_MODEL || '',
       visionModel: env.VLM_MODEL || env.LLM_MODEL || '',
-      // 视觉模型走另一个服务时才填（例如本地模型不能看图，视觉改走方舟）
+      // 视觉模型走另一个服务时才填（例如文字和看图用两个不同的本地服务）
       vision: {
         api: env.VLM_API ? env.VLM_API.toLowerCase() : '',
         baseUrl: (env.VLM_BASE_URL || '').replace(/\/$/, ''),
-        apiKey: env.VLM_API_KEY || (env.VLM_BASE_URL && /volces\.com/.test(env.VLM_BASE_URL) ? arkKeys[0] : '') || '',
+        apiKey: env.VLM_API_KEY || '',
       },
       // 思考开关：off / low / medium / high / on。LM Studio 原生接口传 reasoning，OpenAI 兼容接口传 reasoning_effort（off → none）。打标一定要 off。
       // 留空时本地模型（lmstudio 或局域网地址）默认 off、云端不传；想用模型默认设置就填 default
@@ -107,8 +108,8 @@ export function loadConfig(env = process.env) {
       // 同一个模型服务同时在途的请求数（所有任务合计）；本地模型按服务的并行槽数填（Strata 2 槽预设填 2）
       concurrency: Math.max(1, num(env.LLM_CONCURRENCY, 4)),
       // 元/百万 tokens，只用来做花费预估；本地模型填 0，界面改为估时间
-      priceIn: num(env.LLM_PRICE_IN, 0.8),
-      priceOut: num(env.LLM_PRICE_OUT, 8),
+      priceIn: num(env.LLM_PRICE_IN, 0),
+      priceOut: num(env.LLM_PRICE_OUT, 0),
     },
     // 看图打标的图片：inline = 下载后缩成 JPEG、base64 放进请求（本地模型用这个）；url = 直接给原链接（云端模型自己去取）；
     // host = 下载缩图后传到图床（GEEKAI），把图床链接给模型；auto = LM Studio 原生接口 inline，其余 url
@@ -140,8 +141,8 @@ export function publicConfig(config) {
       concurrency: config.seedream.concurrency,
     },
     llm: {
-      configured: Boolean((config.llm.apiKey || config.llm.api === 'lmstudio') && config.llm.model), model: config.llm.model,
-      visionConfigured: Boolean((config.llm.vision.apiKey || config.llm.apiKey || (config.llm.vision.api || config.llm.api) === 'lmstudio') && config.llm.visionModel), visionModel: config.llm.visionModel,
+      configured: Boolean(config.llm.baseUrl && (config.llm.apiKey || config.llm.api === 'lmstudio') && config.llm.model), model: config.llm.model,
+      visionConfigured: Boolean((config.llm.vision.baseUrl || config.llm.baseUrl) && (config.llm.vision.apiKey || config.llm.apiKey || (config.llm.vision.api || config.llm.api) === 'lmstudio') && config.llm.visionModel), visionModel: config.llm.visionModel,
       api: config.llm.api, local: config.llm.priceIn === 0 && config.llm.priceOut === 0, concurrency: config.llm.concurrency,
     },
     imageHost: { configured: Boolean(config.imageHost.apiKey), transport: config.vlm.imageTransport },
