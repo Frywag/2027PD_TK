@@ -1,0 +1,17 @@
+{
+  "name": "tk-follow-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "description": "后手跟随爆款工作台：串联品牌设计语言 → Echotik 榜单 → 人群×场景格子 → 8 轮漏斗 → 竞品定价 → TK 素材 → 溶图（Seedream 5.5）→ 卖点文案",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.mjs",
+    "test": "node --test test/*.test.mjs",
+    "check": "node --check src/server.mjs",
+    "import:existing": "node --env-file-if-exists=.env scripts/import-existing.mjs",
+    "seedream:dry-run": "node scripts/seedream-example.mjs --dry-run"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}
