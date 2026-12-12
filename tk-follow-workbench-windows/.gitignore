@@ -1,0 +1,12 @@
+.env
+data/
+logs/
+node_modules/
+*.log
+
+# 演示版：dist 每次打包生成；录制数据要提交（打包不用再开浏览器录）
+demo/dist/
+!demo/data/
+
+# Windows 版：open-workbench 记下的主机地址
+deploy/windows/host.txt

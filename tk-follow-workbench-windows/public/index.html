@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="renderer" content="webkit"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>流程看板 · 后手跟款工作台</title>
+<link rel="icon" href="/favicon.svg"><link rel="stylesheet" href="/app.css">
+<script src="/common.js"></script><script src="/shell.js" defer></script>
+<style>
+/* 步骤 2 卡片上的详情页覆盖行 */
+.detail-cov{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:inherit;border-radius:10px;padding:6px 8px;margin:0 -8px;transition:background-color .15s ease}
+.detail-cov:hover{background:var(--fill-soft);text-decoration:none}
+#projectBar>#picker{min-width:0;max-width:100%}
+#flowLegend{margin-top:12px}
+</style>
+</head>
+<body>
+<main>
+  <header class="page-head">
+    <div class="grow"><p class="eyebrow">流程看板</p><h1>后手跟随爆款</h1>
+      <p class="lead">确定性来自 TikTok 已验证的爆款：品牌设计语言 → Echotik 榜单 top1000 → 格子矩阵（硬门 → 264 格 → lang_k → 机会格 → 格内择优 → 配额）→ 名单验证前筛选 → 竞品定价 → TK 素材 → 溶图 → 卖点文案。每一步的状态都从数据里算出来，后台任务实时推送。</p></div>
+  </header>
+  <section class="toolbar raised" id="projectBar">
+    <div id="picker"></div>
+      <button class="btn" id="btnSettings">项目设置</button>
+      <button class="btn" id="btnNew">新建项目</button>
+      <span class="grow"></span>
+      <button class="btn primary" id="btnChainA" title="筛选 top1000 → 打标 → 建矩阵（硬门、落格、语言、机会格、择优、配额、验证前筛选），到人工复核停下">一键推进：筛选 → 矩阵名单</button>
+      <button class="btn" id="btnChainB" title="以图搜款补竞品 → 整理素材 → 文案草稿">选品后推进：竞品 → 素材 → 文案</button>
+  </section>
+  <section id="onboard" class="block hidden"></section>
+  <section id="flowBox" class="block hidden">
+    <header><div><h2>这批款怎么筛到名单</h2><p id="flowSub"></p></div><div class="actions"><a class="btn small" id="flowLink" href="/grid.html">看格子矩阵 →</a></div></header>
+    <div id="flow3d" class="short"></div>
+    <div class="legend" id="flowLegend"></div>
+  </section>
+  <section class="steps" id="steps"></section>
+  <div class="grid2">
+    <section class="block"><header><div><h2>这个项目的后台任务</h2><p>采集、打标、漏斗、生图都在主机上跑；关掉网页不影响。</p></div><a href="/jobs.html" class="btn small">全部任务</a></header><div id="jobs" class="col"></div></section>
+    <section class="block"><header><div><h2>动态</h2><p>谁在什么时候做了什么。</p></div></header><div id="events" class="feed"></div></section>
+  </div>
+</main>
+<script>
+const { h, api, act, toast, fail } = TK;
+let project = null;
+let config = null;
+
+async function load() {
+  const id = TK.projectId();
+  if (!id) return renderEmpty();
+  try {
+    const data = await api(`/api/projects/${id}`);
+    project = data.project;
+    renderSteps(data.steps, data.brands);
+    renderFlow(project.stepState?.matrix).catch((e) => console.warn('漏斗图', e));
+    renderJobs();
+    renderEvents();
+  } catch (e) { fail(e); }
+}
+
+// ---- 粒子漏斗（viz3d.js）：最近一次建矩阵的三次砍款。没建过、旧版本建的、浏览器不支持 WebGL2 都不显示 ----
+let flow = null;
+async function renderFlow(mx) {
+  const box = document.getElementById('flowBox');
+  const sm = mx?.summary;
+  if (!sm || sm.candidates == null || sm.oppRows == null || !sm.total) { box.classList.add('hidden'); return; }
+  let mod;
+  try { mod = await import('./viz3d.js'); } catch { box.classList.add('hidden'); return; }
+  if (!mod.supported()) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const d = sm.doorCut || {};
+  const n = (v) => Number(v) || 0;
+  const stages = [
+    { n: n(sm.total), label: '款进来' },
+    { n: n(sm.cleaned), label: '清洁后', cut: { n: n(sm.total) - n(sm.cleaned), label: '重复并掉', tone: 'grey' } },
+    { n: n(sm.pool), label: '过硬门', cut: { n: n(sm.cleaned) - n(sm.pool), label: '硬门', detail: `价格 ${n(d.price)} · 品类 ${n(d.category)} · 贴身 ${n(d.fit)} · 尺码 ${n(d.size)}`, tone: 'red' } },
+    { n: n(sm.placed), label: '落进 264 格', cut: { n: n(sm.pool) - n(sm.placed), label: '未看图', detail: '风格判不出，等看图打标', tone: 'grey' } },
+    { n: n(sm.oppRows), label: '在机会格里', sub: `${n(sm.opportunities)} 个机会格`, cut: { n: n(sm.placed) - n(sm.oppRows), label: '别的格', detail: '格没达标，款留在库里', tone: 'grey' } },
+    { n: n(sm.picked), label: '格内入选', cut: { n: n(sm.oppRows) - n(sm.picked), label: '格内择优', detail: `备选 ${n(sm.reserve)} 款进观察池`, tone: 'orange' } },
+    { n: n(sm.candidates), label: '名单', sub: `正式 ${n(sm.formal)} · 探索 ${n(sm.explore)}`, cut: { n: n(sm.picked) - n(sm.candidates), label: '配额', detail: '方向 / 元素 / 同店上限', tone: 'orange' } },
+  ];
+  document.getElementById('flowSub').textContent = `最近一次建矩阵（${TK.time(mx.builtAt)}）：一个点是一款商品，从左边进来，砍掉的从漏斗上掉出去——红色是硬门出局，橙色是格内择优和配额落选（进观察池），灰色是暂时没进机会格、留在库里的。拖动可以转一转。`;
+  document.getElementById('flowLink').href = `/grid.html?project=${project.id}`;
+  const dot = (c) => h('i', { style: `background:var(${c});border-radius:50%;width:9px;height:9px;margin-top:5px` });
+  document.getElementById('flowLegend').replaceChildren(
+    h('span', dot('--accent'), '筛选中的款'), h('span', dot('--red-solid'), '硬门出局'), h('span', dot('--orange-solid'), '格内择优 / 配额落选'),
+    h('span', dot('--text-3'), '重复、未看图、格没达标'), h('span', dot('--green-solid'), `正式位 ${n(sm.formal)}`), h('span', dot('--purple-solid'), `探索位 ${n(sm.explore)}`));
+  flow ||= mod.funnel3d(document.getElementById('flow3d'));
+  flow.update({ stages, finals: [{ n: n(sm.formal), tone: 'green', label: '正式位' }, { n: n(sm.explore), tone: 'purple', label: '探索位' }] });
+}
+
+function renderEmpty() {
+  const box = document.getElementById('onboard');
+  box.classList.remove('hidden');
+  document.getElementById('flowBox').classList.add('hidden');
+  box.replaceChildren(
+    h('h2', '第一次使用'),
+    h('ol', h('li', '到「1 品牌语言」页导入 24 个种子品牌（P5 品牌清单 + 官网中位价），确认中位价门槛（默认 $180）。'),
+      h('li', '点上面的「新建项目」，一个项目就是一批跟款（例如“2027 春夏连衣裙”）。'),
+      h('li', '到「2 榜单」采集或导入 Echotik 商品榜，然后点「一键推进」。')),
+    h('div.row', h('button.btn.primary', { onclick: act(null, async () => { const r = await api('/api/brands/seed', { method: 'POST' }); toast(`导入 ${r.added} 个品牌`); }) }, '导入种子品牌'), h('button.btn', { onclick: () => openSettings(true) }, '新建项目')));
+  document.getElementById('steps').replaceChildren();
+}
+
+const QUICK = {
+  brands: [['算设计语言', () => TK.runJob('brand.language', { params: { brandIds: project.brandIds } })]],
+  echotik: [['筛选 top1000', () => TK.runJob('products.filter')], ['打标', () => TK.runJob('products.tag')], ['采详情', collectDetail]],
+  grid: [['重建矩阵', () => TK.runJob('matrix.build')]],
+  funnel: [['重建矩阵', () => TK.runJob('matrix.build')], ['旧漏斗对照', () => TK.runJob('funnel.run')]],
+  competitors: [['以图搜款补竞品', () => TK.runJob('competitors.collect')]],
+  assets: [['整理素材', () => TK.runJob('assets.collect')]],
+  fusion: [],
+  copy: [['生成文案草稿', () => TK.runJob('copy.generate')]],
+};
+
+/** 步骤 2：对漏斗候选（走到需求证据的款）采详情页，区间用项目默认；没跑过漏斗时接口会说先跑步骤 4。 */
+async function collectDetail() {
+  const r = await api(`/api/projects/${project.id}/echotik/detail`, { method: 'POST', body: { target: 'funnel', chain: true } });
+  if (r.job.status === 'blocked') toast('同样的采集任务停在“待人工处理”，处理完点“已处理，继续”', { error: true });
+  else toast(`已排队采详情：${r.queued} 款${r.alreadyComplete ? `（${r.alreadyComplete} 款已采齐跳过）` : ''}，采完重建矩阵`);
+}
+const DETAIL_KEYS = ['已采详情', '详情待补'];
+/** 步骤 2 卡片上的详情页覆盖：三项齐的款数、没采齐的款数（项目默认区间）。 */
+function detailLine(s) {
+  if (s.key !== 'echotik' || !('已采详情' in (s.metrics || {}))) return null;
+  const full = parseInt(s.metrics['已采详情'], 10) || 0;
+  const partial = Number(s.metrics['详情待补']) || 0;
+  const range = project.params?.echotikDetail;
+  return h('a.detail-cov', { href: `/products.html?project=${project.id}#detail`, title: range ? `区间 ${range.start} 至 ${range.end}` : '' },
+    h('span.small.muted', '详情页'), h('span.tag.green', `三项齐 ${full} 款`), partial ? h('span.tag.orange', `待补 ${partial}`) : null, !full && !partial ? h('span.small.muted', '还没采') : null);
+}
+
+function renderSteps(steps, brands) {
+  document.getElementById('onboard').classList.add('hidden');
+  const box = document.getElementById('steps');
+  box.replaceChildren(...steps.map((s) => h(`div.step.${s.state}`,
+    h('div.row', h('span.no', h('small', '步骤'), s.no), h(`span.state.${s.state}.right`, TK.STATE[s.state] || s.state)),
+    h('h3', s.title),
+    h('div.goal', s.goal),
+    h('div.metrics', Object.entries(s.metrics || {}).filter(([k]) => s.key !== 'echotik' || !DETAIL_KEYS.includes(k)).map(([k, v]) => h('span.tag', `${k} ${v}`))),
+    detailLine(s),
+    ...(s.hints || []).slice(0, 2).map((t) => h('div.hint', t)),
+    s.runningJob ? TK.jobLine(s.runningJob) : null,
+    s.blockedJob ? h('div.row', h('button.btn.small.primary', { onclick: act(null, async () => { await api(`/api/jobs/${s.blockedJob.id}/resume`, { method: 'POST' }); toast('已重新排队'); load(); }) }, '已处理，继续'), h('a.small', { href: `/jobs.html?id=${s.blockedJob.id}` }, '看日志')) : null,
+    h('div.row', h('a.btn.small', { href: `${s.page.split('#')[0]}?project=${project.id}${s.page.includes('#') ? `#${s.page.split('#')[1]}` : ''}` }, '打开'),
+      ...(QUICK[s.key] || []).map(([label, fn]) => h('button.btn.small', { onclick: act(null, async () => { await fn(); load(); }) }, label))))));
+  const brandNames = brands.map((b) => b.name).join('、') || '未选';
+  document.getElementById('btnSettings').title = `目标品牌：${brandNames}`;
+}
+
+async function renderJobs() {
+  const { jobs } = await api(`/api/jobs?projectId=${project.id}&limit=12`);
+  document.getElementById('jobs').replaceChildren(...(jobs.length ? jobs.map(TK.jobLine) : [h('div.empty', '还没有任务')]));
+}
+async function renderEvents() {
+  const { events } = await api(`/api/events?projectId=${project.id}&limit=60`);
+  document.getElementById('events').replaceChildren(...events.map((e) => h(`div.${e.level}`, h('span.muted', TK.time(e.createdAt)), ' ', e.actor ? h('b', `${e.actor} `) : null, e.detail || e.type)));
+}
+
+async function openSettings(isNew = false) {
+  config = config || await api('/api/config');
+  const { brands, threshold } = await api('/api/brands');
+  const libs = config.taxonomies || [];
+  const p = isNew ? { name: '', category: '连衣裙', brandIds: brands.filter((b) => b.target).map((b) => b.id), params: { taxonomy: config.defaultTaxonomy } } : project;
+  // 项目用哪个品类标签库：存了 id 用 id，老项目按品类名/别名认
+  const libOf = (x) => libs.find((t) => t.id === x.params?.taxonomy) || libs.find((t) => [t.id, t.name, ...(t.aliases || [])].includes(x.category)) || libs.find((t) => t.id === config.defaultTaxonomy);
+  const f = { ...{ window: 90, topN: 1000, minSales: 1, minSales30d: 1, priceMin: '', priceMax: '' }, ...(p.params.filter || {}) };
+  const fu = { ...config.funnel.defaults, ...(p.params.funnel || {}) };
+  const mx = { ...config.matrix.defaults, ...(p.params.matrix || {}) };
+  const input = (name, value, type = 'text', extra = {}) => h('input', { name, value: value ?? '', type, ...extra });
+  const form = h('form.col',
+    h('div.grid2', h('label.field', h('span', '项目名'), input('name', p.name)),
+      h('label.field', h('span', '品类（打标用哪个标签库）'), h('select', { name: 'taxonomy' }, libs.map((t) => h('option', { value: t.id, selected: libOf(p)?.id === t.id }, t.name))),
+        h('span.small.muted', '没有想要的品类？去 ', h('a', { href: '/taxonomies.html', target: '_blank' }, '标签库'), ' 加一个'))),
+    h('div.field', h('span.small.muted', `目标品牌（中位价 ≥ $${threshold} 的默认勾选；旧漏斗每个品牌各跑一遍。矩阵不看这里：所有有设计语言的品牌都参与，中位价 ≥ $150 的计 lang_k）`),
+      h('div.chips', brands.map((b) => h('label.inline.tag', { title: b.languageSummary?.text || '还没有设计语言' }, h('input', { type: 'checkbox', name: 'brand', value: b.id, checked: p.brandIds.includes(b.id) }), `${b.name} $${b.medianPrice ?? '?'}${b.languageSummary ? ' ✓' : ''}`)))),
+    h('h3', '步骤 2 筛选'),
+    h('div.row', h('label.inline', '窗口', h('select', { name: 'window' }, [7, 30, 90].map((d) => h('option', { value: d, selected: Number(f.window) === d }, `近 ${d} 天`)))),
+      h('label.inline', 'top', input('topN', f.topN, 'number')), h('label.inline', '窗口销量 ≥', input('minSales', f.minSales, 'number')), h('label.inline', '近 30 天销量 ≥', input('minSales30d', f.minSales30d, 'number')),
+      h('label.inline', '价格 $', input('fPriceMin', f.priceMin, 'number', { placeholder: '不限' }), '–', input('fPriceMax', f.priceMax, 'number', { placeholder: '不限' }))),
+    h('h3', '步骤 3 矩阵（规则 v1.2；价格带用下面漏斗阈值里的）'),
+    h('div.row', h('label.inline', '名单', input('listTarget', mx.listTarget, 'number'), '款'), h('label.inline', '探索位', input('explorePct', Math.round(mx.exploreShare * 100), 'number'), '%'),
+      h('label.inline', '持久款：上架 ≥', input('durableDays', mx.durableDays, 'number'), '天'), h('label.inline', '潜力款：近 30 天成交 ≥ $', input('potentialGmv', mx.potentialGmv, 'number')),
+      h('label.inline', { title: 'v1.2 原文只查标题里的紧身/束腰/修身/戏服词；勾上后看图判成「贴身包住」的也按贴身出局' }, h('input', { type: 'checkbox', name: 'fitByImage', checked: mx.fitByImage }), '看图贴身也出局')),
+    h('p.small.muted', '上架 ≥ 天数的款要证明还在卖（持久款），可以进正式位；更新的款要证明在起量（近 30 天占累计一半以上，冲量新品），只进探索位——首测的 30 天替它补持久性证据。'),
+    h('h3', '步骤 4 漏斗阈值（选品漏斗规则与工作流 · 阈值参数）'),
+    h('div.row', h('label.inline', '价格带 $', input('priceMin', fu.priceMin, 'number'), '–', input('priceMax', fu.priceMax, 'number')),
+      h('label.inline', '价差 ≥', input('priceGap', fu.priceGap, 'number'), '倍'), h('label.inline', '达人 ≥', input('creatorsMin', fu.creatorsMin, 'number')),
+      h('label.inline', '上架 ≥', input('listedDaysMin', fu.listedDaysMin, 'number'), '天'), h('label.inline', '2–5 月销量 ≥', input('springMin', fu.springMin, 'number')),
+      h('label.inline', '差评占比 ≥', input('badShareMax', fu.badShareMax, 'number', { step: '0.05' }), '出局'),
+      h('label.inline', h('input', { type: 'checkbox', name: 'vetoHolidays', checked: fu.vetoHolidays }), '节日款否决'),
+      h('label.inline', h('input', { type: 'checkbox', name: 'twoMediumToPool', checked: fu.twoMediumToPool }), '两项“中”回池'),
+      h('label.inline', '上架晚截止', input('lateListingCutoff', fu.lateListingCutoff, 'date'))),
+    h('h3', '款号'),
+    h('label.inline', '前缀', input('styleCodePrefix', p.params.styleCodePrefix || 'QYFTK')),
+    h('div.row', h('button.btn.primary', { type: 'submit' }, isNew ? '创建' : '保存')));
+  const m = TK.modal(isNew ? '新建项目' : '项目设置', form);
+  form.addEventListener('submit', act(null, async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    const n = (k) => (fd.get(k) === '' || fd.get(k) == null ? null : Number(fd.get(k)));
+    const body = {
+      name: fd.get('name'), category: libs.find((t) => t.id === fd.get('taxonomy'))?.name || p.category, brandIds: fd.getAll('brand'),
+      params: {
+        taxonomy: fd.get('taxonomy') || undefined,
+        filter: { window: n('window'), topN: n('topN'), minSales: n('minSales'), minSales30d: n('minSales30d'), priceMin: n('fPriceMin'), priceMax: n('fPriceMax') },
+        funnel: { priceMin: n('priceMin'), priceMax: n('priceMax'), priceGap: n('priceGap'), creatorsMin: n('creatorsMin'), listedDaysMin: n('listedDaysMin'), springMin: n('springMin'), badShareMax: n('badShareMax'), vetoHolidays: fd.get('vetoHolidays') === 'on', twoMediumToPool: fd.get('twoMediumToPool') === 'on', lateListingCutoff: fd.get('lateListingCutoff') || '' },
+        matrix: { ...(p.params.matrix || {}), listTarget: n('listTarget') ?? mx.listTarget, exploreShare: n('explorePct') == null ? mx.exploreShare : Math.min(1, Math.max(0, n('explorePct') / 100)), durableDays: n('durableDays') ?? mx.durableDays, potentialGmv: n('potentialGmv') ?? mx.potentialGmv, fitByImage: fd.get('fitByImage') === 'on' },
+        styleCodePrefix: fd.get('styleCodePrefix') || 'QYFTK',
+      },
+    };
+    if (isNew) { const r = await api('/api/projects', { method: 'POST', body }); TK.setProject(r.project.id); await TK.projectPicker(document.getElementById('picker')); }
+    else await api(`/api/projects/${project.id}`, { method: 'PUT', body });
+    m.close(); toast('已保存'); load();
+  }));
+}
+
+document.getElementById('btnNew').onclick = () => openSettings(true);
+document.getElementById('btnSettings').onclick = () => project && openSettings(false);
+document.getElementById('btnChainA').onclick = act(document.getElementById('btnChainA'), async () => { await TK.runJob('products.filter', { chain: true }); load(); });
+document.getElementById('btnChainB').onclick = act(document.getElementById('btnChainB'), async () => { await TK.runJob('competitors.collect', { chain: true }); load(); });
+window.addEventListener('tk:project', load);
+window.addEventListener('shell:reconnected', load);
+TK.onLive((evt) => Boolean(project) && (evt.projectId === project.id || evt.kind === 'brand' || (evt.kind === 'selection' && evt.projectId === project.id)), () => load(), 600);
+TK.projectPicker(document.getElementById('picker')).then((list) => { if (!list.length) renderEmpty(); }).catch(fail);
+</script>
+</body>
+</html>
