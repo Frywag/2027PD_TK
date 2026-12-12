@@ -1,6 +1,7 @@
 // 所有可配置项都从环境变量读（.env 由 node --env-file 载入）。这里只放默认值和解析。
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isLanUrl } from './providers/llm.mjs';
 
 export const APP_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const REPO_DIR = resolve(APP_DIR, '..');
@@ -21,6 +22,8 @@ export function loadConfig(env = process.env) {
   const dataDir = resolve(APP_DIR, env.DATA_DIR || 'data');
   const arkKeys = [...new Set([...list(env.ARK_API_KEYS), ...list(env.ARK_API_KEY)])];
   const arkBase = (env.ARK_BASE_URL || 'https://ark.cn-beijing.volces.com/api/v3').replace(/\/$/, '');
+  // 本地模型（LM Studio 原生接口，或局域网地址上的 Strata 等）：默认关思考、超时放长
+  const localLlm = (env.LLM_API || '').toLowerCase() === 'lmstudio' || isLanUrl(env.LLM_BASE_URL);
   return {
     port: num(env.PORT, 4320),
     host: env.HOST || '0.0.0.0',
@@ -81,7 +84,7 @@ export function loadConfig(env = process.env) {
       timeoutMs: num(env.IMAGE_GENERATE_TIMEOUT_SECONDS, 600) * 1000,
     },
     llm: {
-      // openai = OpenAI 兼容 /chat/completions；lmstudio = LM Studio 原生 /api/v1/chat（能关思考、带速度统计）
+      // openai = OpenAI 兼容 /chat/completions（Strata、方舟…）；lmstudio = LM Studio 原生 /api/v1/chat
       api: (env.LLM_API || 'openai').toLowerCase(),
       baseUrl: (env.LLM_BASE_URL || arkBase).replace(/\/$/, ''),
       apiKey: env.LLM_API_KEY || (env.LLM_BASE_URL ? '' : arkKeys[0]) || '',
@@ -93,15 +96,15 @@ export function loadConfig(env = process.env) {
         baseUrl: (env.VLM_BASE_URL || '').replace(/\/$/, ''),
         apiKey: env.VLM_API_KEY || (env.VLM_BASE_URL && /volces\.com/.test(env.VLM_BASE_URL) ? arkKeys[0] : '') || '',
       },
-      // LM Studio 原生接口的思考开关：off / low / medium / high / on；留空 = 模型默认。打标一定要 off。
-      // 留空时 lmstudio 默认 off；想用模型默认设置就填 default
-      reasoning: ((r) => (r === 'default' ? '' : r || ((env.LLM_API || '').toLowerCase() === 'lmstudio' ? 'off' : '')))(String(env.LLM_REASONING || '').trim().toLowerCase()),
+      // 思考开关：off / low / medium / high / on。LM Studio 原生接口传 reasoning，OpenAI 兼容接口传 reasoning_effort（off → none）。打标一定要 off。
+      // 留空时本地模型（lmstudio 或局域网地址）默认 off、云端不传；想用模型默认设置就填 default
+      reasoning: ((r) => (r === 'default' ? '' : r || (localLlm ? 'off' : '')))(String(env.LLM_REASONING || '').trim().toLowerCase()),
       // OpenAI 兼容接口附加到请求体的字段（JSON），例如 {"chat_template_kwargs":{"enable_thinking":false}}
       extraBody: parseJsonEnv(env.LLM_EXTRA_BODY),
       // auto：有 schema 用 json_schema，否则 json_object；接口不认时自动降级
       jsonMode: (env.LLM_JSON_MODE || 'auto').toLowerCase(),
-      timeoutMs: num(env.LLM_TIMEOUT_MS, (env.LLM_API || '').toLowerCase() === 'lmstudio' ? 300_000 : 90_000),
-      // 同一个模型服务同时在途的请求数（所有任务合计）；本地模型按 LM Studio 的 parallel 设置填
+      timeoutMs: num(env.LLM_TIMEOUT_MS, localLlm ? 300_000 : 90_000),
+      // 同一个模型服务同时在途的请求数（所有任务合计）；本地模型按服务的并行槽数填（Strata 2 槽预设填 2）
       concurrency: Math.max(1, num(env.LLM_CONCURRENCY, 4)),
       // 元/百万 tokens，只用来做花费预估；本地模型填 0，界面改为估时间
       priceIn: num(env.LLM_PRICE_IN, 0.8),

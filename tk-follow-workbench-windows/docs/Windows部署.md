@@ -41,7 +41,7 @@ git lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4"
 
 可以重复双击：改了 `.env`、`git pull` 了新代码，都再双击一次（会先停掉旧的再起）。
 
-然后用记事本打开 `tk-follow-workbench-windows\.env`，填 `ARK_API_KEYS`（Seedream 溶图）和模型（`LLM_*` / `VLM_*`，本地 LM Studio 的写法在文件里有例子），保存后再双击一次安装脚本。浏览器打开 `http://127.0.0.1:4320`，第一个注册的账号是管理员。
+然后用记事本打开 `tk-follow-workbench-windows\.env`，填 `ARK_API_KEYS`（Seedream 溶图）和 `LLM_API_KEY`（局域网 4090 主机上 Strata 的 Key，在 4090 上运行 `strata launch --show-key --preset "4090-LAN-2x-128K"` 获取；地址和模型已经默认填好，这台主机要和 4090 在同一个局域网），保存后再双击一次安装脚本，再跑一次 `node --env-file=.env scripts/llm-probe.mjs` 核对。浏览器打开 `http://127.0.0.1:4320`，第一个注册的账号是管理员。
 
 ## 4. 日常
 
