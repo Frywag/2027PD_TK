@@ -1,5 +1,6 @@
 // 对话大模型：图片打标（视觉模型）、卖点文案。两种接口：
-//  - openai：OpenAI 兼容 /chat/completions（火山方舟、千问 DashScope 兼容模式、LM Studio 的 /v1 都是这种）；
+//  - openai：OpenAI 兼容 /chat/completions（局域网 Strata、火山方舟、千问 DashScope 兼容模式、LM Studio 的 /v1 都是这种）；
+//    LLM_REASONING=off 时带 reasoning_effort:"none" 关思考（Strata / llama.cpp 认），返回里的 timings 算 token/秒；
 //  - lmstudio：LM Studio 原生 /api/v1/chat。能用 reasoning:"off" 关掉思考（本地模型 20–30 token/秒，思考一次就要几十秒），
 //    返回里有 tokens_per_second 等统计；图片只收 base64 Data URL。
 // 文字模型和视觉模型可以走不同的服务（例如本地模型不能看图时，视觉改走方舟）。同一个服务同时在途的请求数受 concurrency 限制，
@@ -37,6 +38,17 @@ function createSemaphore(limit) {
     get waiting() { return waiting.length; },
   };
 }
+
+/** 局域网 / 本机地址（本地模型）：图片要 base64、默认关思考、超时放长。 */
+export function isLanUrl(url) {
+  let host = '';
+  try { host = new URL(String(url || '')).hostname.toLowerCase().replace(/^\[|\]$/g, ''); } catch { return false; }
+  return host === 'localhost' || host === '::1' || /\.local$/.test(host)
+    || /^(127|10)\./.test(host) || /^192\.168\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
+}
+
+/** LLM_REASONING → OpenAI 兼容接口的 reasoning_effort：off → none；on / 空 = 不传（模型默认）。 */
+export const reasoningEffort = (r) => ({ off: 'none', none: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high' })[String(r || '').toLowerCase()] || '';
 
 /** LM Studio 原生接口的地址：.../v1 → .../api/v1/chat。 */
 export const lmstudioOrigin = (baseUrl) => String(baseUrl || '').replace(/\/+$/, '').replace(/\/v1$/, '').replace(/\/api\/v1$/, '');
@@ -104,7 +116,8 @@ export function createLlm({
 
   async function callOpenai(ep, messages, { json, schema, temperature, maxTokens, signal, modelName }) {
     const state = memo(ep);
-    const body = { model: modelName, messages, temperature, max_tokens: maxTokens, ...(extraBody || {}) };
+    const effort = reasoningEffort(state.reasoning);
+    const body = { model: modelName, messages, temperature, max_tokens: maxTokens, ...(effort ? { reasoning_effort: effort } : {}), ...(extraBody || {}) };
     let mode = 'none';
     if (json) {
       mode = state.jsonMode === 'auto' ? (schema ? 'json_schema' : 'json_object') : state.jsonMode;
@@ -119,6 +132,12 @@ export function createLlm({
         state.jsonMode = mode === 'json_schema' ? 'json_object' : 'none';
         return callOpenai(ep, messages, { json, schema, temperature, maxTokens, signal, modelName });
       }
+      // 不认 reasoning_effort（有的云端模型）：去掉再试，记住
+      if (effort && error.status === 400 && /reasoning/i.test(error.detail || '')) {
+        state.reasoning = '';
+        state.reasoningRejected = error.detail;
+        return callOpenai(ep, messages, { json, schema, temperature, maxTokens, signal, modelName });
+      }
       throw error;
     }
     const choice = data?.choices?.[0] || {};
@@ -126,11 +145,13 @@ export function createLlm({
     const text = Array.isArray(content) ? content.map((p) => p.text || '').join('') : String(content || '');
     const reasoningText = choice.message?.reasoning_content || choice.message?.reasoning || '';
     const usage = data?.usage || {};
+    // llama.cpp 系（Strata）另外回 timings：读入 / 生成 token 数和生成速度
+    const timings = data?.timings || {};
     return {
       text, model: data?.model || modelName, finishReason: choice.finish_reason || '',
-      inputTokens: Number(usage.prompt_tokens) || 0, outputTokens: Number(usage.completion_tokens) || 0,
+      inputTokens: Number(usage.prompt_tokens) || Number(timings.prompt_n) || 0, outputTokens: Number(usage.completion_tokens) || Number(timings.predicted_n) || 0,
       reasoningTokens: Number(usage.completion_tokens_details?.reasoning_tokens) || (reasoningText ? Math.round(reasoningText.length / 2) : 0),
-      tokensPerSecond: null, jsonMode: mode,
+      tokensPerSecond: Number(timings.predicted_per_second) ? Math.round(Number(timings.predicted_per_second) * 10) / 10 : null, jsonMode: mode,
     };
   }
 
@@ -192,7 +213,7 @@ export function createLlm({
     totals.lastTokensPerSecond = r.tokensPerSecond || (seconds > 0 ? Math.round((r.outputTokens / seconds) * 10) / 10 : null);
     totals.lastOkAt = new Date().toISOString();
     if (!r.text.trim() && (r.reasoningTokens > 0 || /length|max/i.test(r.finishReason))) {
-      const error = new Error(`LLM_REASONING_OVERFLOW：模型没有输出正文（思考用了 ${r.reasoningTokens} token，输出上限 ${maxTokens}）。把思考关掉：LM Studio 原生接口设 LLM_REASONING=off，或按 scripts/llm-probe.mjs 的建议设 LLM_EXTRA_BODY`);
+      const error = new Error(`LLM_REASONING_OVERFLOW：模型没有输出正文（思考用了 ${r.reasoningTokens} token，输出上限 ${maxTokens}）。把思考关掉：.env 里设 LLM_REASONING=off（Strata、LM Studio 都认），或按 scripts/llm-probe.mjs 的建议设 LLM_EXTRA_BODY`);
       totals.lastError = error.message;
       throw error;
     }

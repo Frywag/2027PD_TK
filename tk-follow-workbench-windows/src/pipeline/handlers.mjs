@@ -8,6 +8,7 @@ import { validateRange, rangeDays, DETAIL_DATASETS } from '../providers/echotik-
 import { runPython } from '../providers/python-runner.mjs';
 import { downloadImage, shrinkForReference, toJpeg } from '../providers/fetch-image.mjs';
 import { SeedreamError } from '../providers/seedream.mjs';
+import { isLanUrl } from '../providers/llm.mjs';
 import { tagFromText, planFields, visionSystemPrompt, visionUserText, visionSchema, parseVisionTags, mergeTags, recheckPlan, needsVision, createConvergence, interleave, estimateVisionCost, estimateVisionMinutes, textSettled, TAG_PROMPT_VERSION } from '../domain/tagging.mjs';
 import { computeLanguage, scoreProduct, TIER } from '../domain/matching.mjs';
 import { assignGrid, opportunityCells, styleFor, seenImage } from '../domain/grid.mjs';
@@ -80,10 +81,10 @@ export function registerHandlers(runner, deps) {
   const contentKey = (tx, hash) => `vtag3:${tx.id}:${tx.visionHash}:c:${hash}`;
   const transport = () => {
     const t = config.vlm.imageTransport;
-    // LM Studio 只收 base64 图片（实测 /v1 也回 "'url' field must be a base64 encoded image"）
+    // 本地模型只收 base64 图片（LM Studio 实测 /v1 也回 "'url' field must be a base64 encoded image"；局域网的 Strata 也按 base64 传）
     if (t === 'host' && (!imageHost?.configured || llm.visionApi?.() === 'lmstudio' || /^http:\/\//.test(llm.visionBaseUrl?.() || ''))) return 'inline';
     if (t !== 'auto') return t;
-    return llm.visionApi?.() === 'lmstudio' ? 'inline' : 'url';
+    return llm.visionApi?.() === 'lmstudio' || isLanUrl(llm.visionBaseUrl?.() || '') ? 'inline' : 'url';
   };
   /** 缓存命中：缓存里问过的键覆盖这次要问的键才算。旧版缓存（vtag:）是全量输出，算全覆盖。 */
   const inflight = new Map();

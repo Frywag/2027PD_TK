@@ -6,6 +6,38 @@
 
 仓库里已有的阶段成果（`产品自动化文件整理/` 下的品牌清单、P5 采集结果、Echotik skill、格子标准、漏斗规则、BuddyLove 实跑结果、P001 算价模型、产品档案模板）都被接进来复用，见 [docs/流程与代码对照.md](docs/流程与代码对照.md)。
 
+## ⚠️ 升级提醒：大模型换成局域网 Strata，已有的 .env 要手动改（2026-12-12）
+
+图片打标、卖点文案用的大模型，从原来的 LM Studio（`LLM_API=lmstudio`）换成了局域网 4090 主机上的 **Strata（Qwen3.8-Flash-Next，文本 + 看图）**。
+
+- **新装的**：安装脚本从 `.env.example` 生成的 `.env` 已经是新设置，只要填 `LLM_API_KEY`。
+- **已经在用的主机**：`.env` **不会**自动更新，还指着旧的 LM Studio。拉完新代码后，用文本编辑器打开 `tk-follow-workbench/.env`，把大模型那几行改成下面这样（没有的行加上，`LLM_API_KEY` 换成真实的 Key）：
+
+```
+LLM_API=openai
+LLM_BASE_URL=http://192.168.1.218:8080/v1
+LLM_API_KEY=<Strata API Key>
+LLM_MODEL=qwen3.8-flash-next-unsloth-ud-q4_k_xl
+VLM_MODEL=
+LLM_REASONING=off
+LLM_EXTRA_BODY=
+LLM_TIMEOUT_MS=300000
+LLM_CONCURRENCY=2
+LLM_PRICE_IN=0
+LLM_PRICE_OUT=0
+VLM_IMAGE_TRANSPORT=auto
+```
+
+改完重新双击 `deploy/mac/安装并启动.command`，再在 `tk-follow-workbench` 目录里跑 `node --env-file=.env scripts/llm-probe.mjs` 核对（第 1 步连通、第 2 步 `reasoning_effort=none` 那行没有思考、第 3 步能看图）。
+
+注意：
+
+- **Key** 在 4090 主机上运行 `strata launch --show-key --preset "4090-LAN-2x-128K"` 获取；不要写进 git，只放在 `.env` 里。
+- **网络**：Strata 只在局域网里开（明文 http，不做公网映射）。跑工作台的主机必须和 4090 在同一个局域网；以前通过 `111.x` 这类地址连 LM Studio 的主机，换过来后可能连不上。
+- **一定要 `LLM_REASONING=off`**：Strata 默认深度思考，不关的话打标又慢、又可能只出思考不出结果。
+- 4090 的 IP 变了改 `LLM_BASE_URL`；Strata 换了预设（槽数）改 `LLM_CONCURRENCY`；4090 上不要同时开 LM Studio。
+- 想改回云端（火山方舟）：`LLM_BASE_URL` 留空，`LLM_MODEL` 填方舟的模型名，`LLM_REASONING`、`LLM_TIMEOUT_MS`、`LLM_CONCURRENCY` 留空，价格按方舟填，说明见 [.env.example](.env.example)。
+
 ## 8 个步骤在哪里做
 
 | # | 思维导图 | 页面 | 后台任务 | 做法 |
@@ -53,7 +85,7 @@
 1. 装 Node.js 22.13+；装好 Ego Lite 并启用命令行工具，在 Ego Lite 里登录 echotik.live。
 2. 装 git-lfs（`brew install git-lfs`，再 `git lfs install`）；`git clone` 本仓库，放在“桌面 / 文稿 / 下载”**以外**的位置；`git lfs pull --exclude="*.jpg,*.jpeg,*.png,*.webp,*.mp4"` 拉下数据文件（约 100 MB，安装脚本也会尝试）。没拉下来时这些文件只是一百多字节的指针，「导入仓库里的 P5 结果」等按钮会直接报“还是 Git LFS 指针”并给出命令。
 3. 双击 `tk-follow-workbench/deploy/mac/安装并启动.command`：检查环境、生成 `.env` 和邀请码、装成 launchd 后台服务、等服务起来、打印给同事的地址。
-4. 编辑 `tk-follow-workbench/.env`：填 `ARK_API_KEYS`（Seedream），按控制台实际开通的模型填 `LLM_MODEL` / `VLM_MODEL`（本地 LM Studio 见下面“配置”），再双击一次安装脚本。填完模型先跑 `node --env-file=.env scripts/llm-probe.mjs` 核对。
+4. 编辑 `tk-follow-workbench/.env`：填 `ARK_API_KEYS`（Seedream），填 `LLM_API_KEY`（局域网 Strata 的 Key，在 4090 主机上 `strata launch --show-key --preset "4090-LAN-2x-128K"` 获取；地址和模型 `.env` 里已经默认填好，见下面“配置”），再双击一次安装脚本。填完模型先跑 `node --env-file=.env scripts/llm-probe.mjs` 核对。
 5. 浏览器打开 `http://127.0.0.1:4320`，注册第一个账号（管理员）。想先看已有成果：`npm run import:existing`。
 6. 其他脚本：`停止并卸载.command`、`导出诊断包.command`（打码后的日志、任务、异常，发给维护的人）。
 
@@ -73,7 +105,7 @@ npm start
 全部在 `.env`，说明见 [.env.example](.env.example)。要点：
 
 - **Seedream**：`ARK_API_KEYS`（逗号分隔，按请求轮询）、`SEEDREAM_MODEL=doubao-seedream-5-5-261028`、档位 `1K/1.5K/2K`、总像素 `921600–4624220`（官方 5.5 上限 8294400，扩大前先验证费用）、参考图 ≤10 张 ≤25MB、`watermark=false`、PNG、`b64_json`。Key 只在主机上，不下发到浏览器、不进日志和诊断包。
-- **大模型**：两种接口。`LLM_API=openai`（默认）：OpenAI 兼容 `/chat/completions`，默认用方舟地址和第一条 ARK Key；`LLM_API=lmstudio`：LM Studio 原生 `/api/v1/chat`，用 `reasoning:"off"` 关掉思考、返回速度统计，图片只能 base64。视觉模型可以单独走另一个服务（`VLM_API` / `VLM_BASE_URL` / `VLM_API_KEY`）。同一服务所有任务合计最多 `LLM_CONCURRENCY` 路在途。模型名必须按控制台或 `/v1/models` 填写。没配时：打标只做关键词，文案用模板草稿。
+- **大模型**：默认用局域网 4090 主机上的 Strata（Qwen3.8-Flash-Next，文本 + 看图，OpenAI 兼容接口，`.env.example` 里已填好地址和模型，只要填 `LLM_API_KEY`）：`LLM_REASONING=off` 时带 `reasoning_effort:"none"` 关思考，局域网地址默认关思考、超时 300 秒、图片下载后 base64 放进请求，读返回里的 `timings` 算 token/秒；当前预设 2 槽，`LLM_CONCURRENCY=2`。两种接口：`LLM_API=openai`：OpenAI 兼容 `/chat/completions`（`LLM_BASE_URL` 留空时用方舟地址和第一条 ARK Key）；`LLM_API=lmstudio`：LM Studio 原生 `/api/v1/chat`，用 `reasoning:"off"` 关掉思考、返回速度统计，图片只能 base64。视觉模型可以单独走另一个服务（`VLM_API` / `VLM_BASE_URL` / `VLM_API_KEY`）。同一服务所有任务合计最多 `LLM_CONCURRENCY` 路在途。模型名必须按控制台或 `/v1/models` 填写。没配时：打标只做关键词，文案用模板草稿。
 - **品类标签库 + 标题优先打标（v3）**：每个品类一份标签库（`taxonomies/*.json`，页面「标签库」可以上传、在线编辑、用标题试打），写着这个品类的轴、取值、TikTok 标题里的英文说法（连衣裙库 20 个轴、900 多个关键词）和看图要点。打标先用关键词从标题取值：标题写明的轴直接定下来，不问模型；标题没写的才让本地视觉模型看图补，只输出还没定的短键（1197 款真实标题上平均每款从十六七个轴降到 11.7 个）；标题只说到大类的（floral 不分大花小花）只让模型在候选里选。模型拿不准的核心轴 ≥2 个才用大图复核；按图片内容缓存；品牌商品按品牌轮流看、分布稳定就停；跑之前估分钟数，可设“最多跑几分钟”。新品类可以照 `docs/标签库说明.md` 让 Claude 生成库文件再上传，新建项目时选库。图片默认下载后转 JPEG、长边 640，base64 放进请求；`VLM_IMAGE_TRANSPORT=host` 改走图床（`GEEKAI_API_KEY`）。探针 `scripts/llm-probe.mjs` 测连通、关思考、看图、图床、并发；双击 `deploy/mac/测试看图打标.command` 用 10 张真实商品图测“只看图 / 标题优先”的准确率和速度（报告在 `logs/vision-check-*.html`）。
 - **Ego / Echotik**：`EGO_DISABLED=1` 时只能用导入功能；接口翻榜（实验）的节奏 `ECHOTIK_PACE_MS`、`ECHOTIK_PAGES_PER_REST`、`ECHOTIK_REST_MS`；详情页采集 `ECHOTIK_DETAIL_BATCH`（每批款数，默认 10）、`ECHOTIK_DETAIL_REST_MS`（批间休息，默认 20000，±20%）、`ECHOTIK_DETAIL_ITEM_TIMEOUT_MS`（每款超时，默认 90000）、`ECHOTIK_DETAIL_MAX_DAYS`（区间最长天数，默认 183）。详情页采集要 Ego Lite 2.0 接口（`taskSpace` / `task.page`），主机页会显示有没有。
 

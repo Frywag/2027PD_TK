@@ -150,7 +150,7 @@ for (const v of variants) {
     if (r.status !== 200) { bad(`${v.name}：HTTP ${r.status} ${short(r.json?.error?.message || r.json?.error || r.text, 100)}`); result.steps.thinking.push({ ...v, status: r.status }); continue; }
     const reasoning = reasoningOf(r.json);
     const out = outTokensOf(r.json);
-    const tps = r.json?.stats?.tokens_per_second;
+    const tps = r.json?.stats?.tokens_per_second || r.json?.timings?.predicted_per_second;
     const content = textOf(r.json);
     // 有的接口把思考吃掉不返回：输出 token 远多于正文的长度，也算在思考
     const hidden = !reasoning && out > Math.max(40, content.length * 2.5) ? out - content.length : 0;
@@ -163,14 +163,16 @@ for (const v of variants) {
 }
 const noThink = result.steps.thinking.filter((r) => r.outputTokens && !r.reasoningTokens && r.content);
 const bestNative = noThink.find((r) => r.kind === 'native' && r.body.reasoning === 'off');
-const bestOpenai = noThink.filter((r) => r.kind === 'openai').sort((a, b) => a.seconds - b.seconds)[0];
+// 都能关思考时优先 reasoning_effort=none（第 1 个请求可能带着冷启动，比秒数不准）
+const bestOpenai = noThink.find((r) => r.kind === 'openai' && r.body.reasoning_effort === 'none') || noThink.filter((r) => r.kind === 'openai').sort((a, b) => a.seconds - b.seconds)[0];
 const genSpeed = result.steps.thinking.find((r) => r.tokensPerSecond)?.tokensPerSecond || null;
 if (genSpeed) info(`实测生成速度约 ${genSpeed.toFixed(1)} token/秒`);
 
 // 选定后面测试用的调用方式
 let chosen = null;
 if (bestNative) chosen = { api: 'lmstudio', reasoning: 'off', extra: null };
-else if (bestOpenai) chosen = { api: 'openai', reasoning: '', extra: bestOpenai.extra, suffix: bestOpenai.suffix };
+// reasoning_effort=none 最好用：工作台用 LLM_REASONING=off 直接传它，不用 LLM_EXTRA_BODY
+else if (bestOpenai) chosen = bestOpenai.body.reasoning_effort === 'none' ? { api: 'openai', reasoning: 'off', extra: null } : { api: 'openai', reasoning: '', extra: bestOpenai.extra, suffix: bestOpenai.suffix };
 else chosen = { api: nativeModel ? 'lmstudio' : 'openai', reasoning: nativeModel ? 'off' : '', extra: null };
 result.chosen = chosen;
 const mkLlm = (over = {}) => createLlm({ ...L, api: chosen.api, reasoning: chosen.reasoning, extraBody: chosen.extra, concurrency: 8, timeoutMs: 300_000, vision: { api: L.vision.api || '', baseUrl: L.vision.baseUrl, apiKey: L.vision.apiKey }, ...over });
@@ -268,7 +270,7 @@ try {
 // ---------------------------------------------------------------- 6 并发
 let bestLevel = 1;
 if (!opt.quick && perItem) {
-  head('6. 并发：同时发几路最快（LM Studio 加载模型时的“并行”设置决定上限）');
+  head('6. 并发：同时发几路最快（上限是模型服务的并行槽数：Strata 看启动预设，LM Studio 看加载时的“并行”）');
   result.steps.concurrency = [];
   let base = null;
   for (const n of opt.levels) {
@@ -292,7 +294,7 @@ if (!opt.quick && perItem) {
 head('建议写进 .env 的设置（在 .env 末尾追加或修改这些行，然后重新双击“安装并启动.command”）：');
 const lines = [];
 lines.push(`LLM_API=${chosen.api}`);
-if (chosen.api === 'lmstudio') lines.push('LLM_REASONING=off');
+if (chosen.reasoning === 'off') lines.push('LLM_REASONING=off');
 if (chosen.extra) lines.push(`LLM_EXTRA_BODY=${JSON.stringify(chosen.extra)}`);
 if (chosen.suffix) result.advice.push('只有提示词加 /no_think 能关思考：工作台目前没有这个开关，把结果发回来再改');
 if (nativeModel && nativeModel.key !== L.model && !(nativeModel.variants || []).includes(L.model) && nativeModel.selected_variant !== L.model) lines.push(`LLM_MODEL=${nativeModel.key}`);
