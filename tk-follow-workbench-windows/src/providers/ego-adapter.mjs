@@ -16,6 +16,73 @@ export function parseEgoResult(output) {
   return JSON.parse(line.slice(RESULT_MARKER.length));
 }
 
+/**
+ * 送进页面执行：用浏览器自己的同源 Cookie 取图，缩到 side 以内转 JPEG，返回 base64。
+ * 给 403 防盗链站点的图片下载做兜底（例如 Madewell：服务端 fetch 403，但 Ego 真浏览器能取到）。
+ * 不能引用外部变量；结果写进 window.__tkfImg，外面轮询。
+ */
+export function brandImageGrab(u, side) {
+  window.__tkfImg = { state: 'running' };
+  (async () => {
+    const toJpeg = (source, w, h) => {
+      const long = Math.max(w, h) || 0;
+      const scale = long > side ? side / long : 1;
+      const cw = Math.max(1, Math.round(w * scale));
+      const ch = Math.max(1, Math.round(h * scale));
+      const c = document.createElement('canvas');
+      c.width = cw; c.height = ch;
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff'; g.fillRect(0, 0, cw, ch);
+      g.drawImage(source, 0, 0, cw, ch);
+      return c.toDataURL('image/jpeg', 0.85);
+    };
+    let lastError = '';
+    let dataUrl = '';
+    let width = 0, height = 0, mime = 'image/jpeg';
+    try {
+      const r = await fetch(u, { credentials: 'include', cache: 'no-store' });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const blob = await r.blob();
+      if (!/^image\//i.test(blob.type || '')) throw new Error(`not-image:${blob.type || ''}`);
+      try {
+        const bmp = await createImageBitmap(blob);
+        width = bmp.width; height = bmp.height;
+        dataUrl = toJpeg(bmp, width, height);
+      } catch (_) {
+        width = 1; height = 1; mime = blob.type || 'application/octet-stream';
+        dataUrl = await new Promise((resolve, reject) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(String(fr.result || ''));
+          fr.onerror = () => reject(fr.error || new Error('FileReader failed'));
+          fr.readAsDataURL(blob);
+        });
+      }
+    } catch (error) {
+      lastError = String((error && error.message) || error);
+    }
+    if (!dataUrl) {
+      // 有些站的图片接口只认页面 <img> 的请求方式（fetch 会 404）：用真图片元素加载，再画到同源 canvas 导出
+      const img = await new Promise((resolve) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => resolve(null);
+        im.src = u;
+      });
+      if (!img) throw new Error(lastError || 'image-load-failed');
+      width = img.naturalWidth || 0;
+      height = img.naturalHeight || 0;
+      if (!width || !height) throw new Error('image-size-0');
+      dataUrl = toJpeg(img, width, height);
+    }
+    const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    return { ok: true, mime, width, height, bytes: base64.length, base64 };
+  })().then(
+    (value) => { window.__tkfImg = { state: 'done', value }; },
+    (error) => { window.__tkfImg = { state: 'error', error: String((error && error.message) || error) }; },
+  );
+  return true;
+}
+
 export function createKeyedLock() {
   const tails = new Map();
   return async function withLock(key, fn) {
@@ -368,6 +435,45 @@ if (payload.shopifyHandle && !(pages[0] && pages[0].blocked)) {
 }
 try { for (const t of await safeTabs()) if (tabUrlOf(t).startsWith(origin) && typeof closeTab === 'function') await closeTab(tabIdOf(t)); } catch (_) {}
 `,
+  // 浏览器取图（服务端下载被 403 拦时兜底）：用 Ego 真浏览器的同源 Cookie 取图，缩到 side 转 JPEG base64 回传。
+  'brand-image': () => `
+const grabSource = ${JSON.stringify(String(brandImageGrab))};
+const grabInPage = async (u) => {
+  await js('window.__tkfImg = { state: "running" }');
+  await js('(' + grabSource + ')(' + JSON.stringify(u) + ',' + Number(payload.side || 640) + ')');
+  for (let i = 0; i < 160; i++) {
+    const st = await js('window.__tkfImg ? { state: window.__tkfImg.state, error: window.__tkfImg.error } : null');
+    if (st && st.state !== 'running') {
+      if (st.state === 'error') return { ok: false, error: st.error || 'error' };
+      const value = await js('window.__tkfImg.value');
+      try { await js('window.__tkfImg = null'); } catch (_) {}
+      return value || { ok: false, error: 'empty' };
+    }
+    await wait(0.25);
+  }
+  return { ok: false, error: 'timeout' };
+};
+const pageUrl = payload.pageUrl || '';
+const origin = pageUrl ? new URL(pageUrl).origin : ((payload.urls || [])[0] ? new URL(payload.urls[0]).origin : '');
+const images = [];
+if (pageUrl) {
+  try { await openOrReuseTab(pageUrl, { wait: true, timeout: 45 }); await wait(2); } catch (_) {}
+}
+for (const url of payload.urls || []) {
+  let r = pageUrl ? await grabInPage(url) : null;
+  if (!r || !r.ok) {
+    try {
+      await openOrReuseTab(url, { wait: true, timeout: 45 });
+      await wait(1.2);
+      const r2 = await grabInPage(url);
+      if (r2) r = r2;
+    } catch (e) { if (!r) r = { ok: false, error: String((e && e.message) || e) }; }
+  }
+  images.push({ ...(r || { ok: false, error: 'no-result' }), url });
+}
+result.images = images;
+try { for (const t of await safeTabs()) if (origin && tabUrlOf(t).startsWith(origin) && typeof closeTab === 'function') await closeTab(tabIdOf(t)); } catch (_) {}
+`,
 };
 
 export function buildActionScript(action, payload = {}) {
@@ -503,6 +609,8 @@ export function createEgoAdapter({
     echotikProductMedia: (o) => run('echotik-product-media', o, { timeoutMs: 60_000 + (o.productIds || []).length * 90_000 }),
     // 品牌官网类目页：每页约 30 秒，Shopify 页内接口再给 3 分钟
     brandCatalog: (o) => run('brand-catalog', o, { timeoutMs: 90_000 + (o.pages || 1) * 40_000 + (o.shopifyHandle ? 180_000 : 0) }),
+    // 浏览器取图（服务端下载 403 时兜底）：每张最多约 60 秒
+    brandImage: (o) => run('brand-image', o, { timeoutMs: 60_000 + (o.urls || []).length * 60_000 }),
     // 详情页 UI 采集一批：每款约 90 秒 + 60 秒余量；onItem(item) 每采完一款回调一次（服务端当场落库）
     echotikDetail: (o, { onItem = null, onLog = null, itemTimeoutMs = 90_000 } = {}) => run('echotik-detail', o, { timeoutMs: 60_000 + (o.targets || []).length * itemTimeoutMs, onItem, onLog }),
   };

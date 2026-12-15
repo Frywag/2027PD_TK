@@ -54,10 +54,29 @@ export function registerHandlers(runner, deps) {
   const hasCover = (p) => { const f = p?.cover_file ? safeJoin(paths.data, p.cover_file) : null; return Boolean(f && existsSync(f)); };
   /** 这款封面图从哪读：存在主机上的写成 local:covers/<文件名>，没存的用原链接。 */
   const coverRef = (p) => (hasCover(p) ? `local:${p.cover_file}` : p?.cover_url || '');
+  /** 服务端下载图片；遇到 HTTP 403（防盗链 / 风控站点，如 Madewell）且 Ego 可用时，改由 Ego 浏览器同源取图兜底。 */
+  async function fetchImageWithFallback(url, { space = '', side = 0 } = {}) {
+    try {
+      return await fetchRemote(url);
+    } catch (error) {
+      if (!/HTTP 403/.test(error.message) || !/^https?:\/\//i.test(url) || !ego || config.ego.disabled) throw error;
+      try {
+        const out = await ego.brandImage({ taskSpace: space || brandSpaceFor({}), background: true, urls: [url], side: Number(side) || 640 });
+        const im = (out.images || [])[0];
+        if (!im || !im.ok || !im.base64) throw new Error((im && im.error) || '没有返回图片');
+        const buffer = Buffer.from(im.base64, 'base64');
+        const info = imageInfo(buffer);
+        if (!info) throw new Error('返回内容不是图片');
+        return { buffer, info };
+      } catch (egoError) {
+        throw new Error(`${error.message}；Ego 浏览器兜底失败：${egoError.message}`);
+      }
+    }
+  }
   /** 读图：local:covers/… 只从 data/covers/ 读，其余按链接下载。返回 { buffer, info }。 */
-  async function loadImage(ref) {
+  async function loadImage(ref, space = '', side = 0) {
     const s = String(ref || '');
-    if (!s.startsWith('local:')) return fetchRemote(s);
+    if (!s.startsWith('local:')) return fetchImageWithFallback(s, { space, side });
     const name = s.match(/^local:covers\/(\w[\w.-]*)$/)?.[1];
     if (!name) throw new Error(`不认识的本地图片：${s.slice(0, 80)}`);
     const buffer = readFileSync(join(coversDir, name));
@@ -91,8 +110,8 @@ export function registerHandlers(runner, deps) {
   const fromCache = (entry, fields) => (entry?.tags && Array.isArray(entry.fields) && fields.every((k) => ['d', 'sp', 'u'].includes(k) || entry.fields.includes(k)) ? entry.tags : null);
 
   /** 下载图片，转 JPEG 缩到 side，返回给模型的图片地址（Data URL 或图床链接）和原图内容 hash。 */
-  async function imageForModel(url, side, mode, signal) {
-    const { buffer } = await loadImage(url);
+  async function imageForModel(url, side, mode, signal, space = '') {
+    const { buffer } = await loadImage(url, space, side);
     const hash = sha1(buffer);
     const jpg = await toJpeg(buffer, { maxSide: side });
     if (mode === 'host') {
@@ -111,7 +130,7 @@ export function registerHandlers(runner, deps) {
   }
 
   /** 第一轮看图：只问 fields 里的键。返回 { tags, cached, seconds, outputTokens }。 */
-  async function visionTag({ imageUrl, title, description, text, fields, signal, tx }) {
+  async function visionTag({ imageUrl, title, description, text, fields, signal, tx, space = '' }) {
     // 有候选限制（标题只说到大类）的款不走缓存：同一张图在别的标题下问出来的答案可能不在这次的候选里
     const constrained = fields.some((k) => tx.keys[k] && text?.all?.[tx.keys[k][1]]?.candidates);
     const byUrl = constrained ? null : fromCache(store.getSetting(urlKey(tx, imageUrl), null), fields);
@@ -127,11 +146,11 @@ export function registerHandlers(runner, deps) {
       try { result = await ask([imageUrl]); } catch (error) {
         // 云端模型取不到外链图（防盗链）：服务端下载后用 Data URL 再问一次
         if (!/HTTP 4\d\d/.test(error.message) || !/^https?:/.test(imageUrl)) throw error;
-        image = await imageForModel(imageUrl, config.vlm.imageSide, 'inline', signal);
+        image = await imageForModel(imageUrl, config.vlm.imageSide, 'inline', signal, space);
         result = await ask([image.url]);
       }
     } else {
-      image = await imageForModel(imageUrl, config.vlm.imageSide, mode, signal);
+      image = await imageForModel(imageUrl, config.vlm.imageSide, mode, signal, space);
       const byContent = constrained ? null : fromCache(store.getSetting(contentKey(tx, image.hash), null), fields);
       if (byContent) { store.setSetting(urlKey(tx, imageUrl), { tags: byContent, fields, at: new Date().toISOString() }); return { tags: byContent, cached: true }; }
       // 同一张图正在被另一路看：等它的结果，不重复问
@@ -151,10 +170,10 @@ export function registerHandlers(runner, deps) {
   }
 
   /** 复核轮：争议的轴用大图（最多 2 张）再问一次，只输出这几个键。 */
-  async function recheckTag({ imageUrls, title, description, plan, signal, tx, text }) {
+  async function recheckTag({ imageUrls, title, description, plan, signal, tx, text, space = '' }) {
     const mode = transport() === 'url' ? 'url' : transport();
     const urls = [];
-    for (const u of imageUrls.slice(0, 2)) urls.push(mode === 'url' && isRemote(u) ? u : (await imageForModel(u, config.vlm.recheckSide, mode === 'url' ? 'inline' : mode, signal)).url);
+    for (const u of imageUrls.slice(0, 2)) urls.push(mode === 'url' && isRemote(u) ? u : (await imageForModel(u, config.vlm.recheckSide, mode === 'url' ? 'inline' : mode, signal, space)).url);
     const fields = [...plan.map((p) => p.key), 'u'];
     const { parsed, reply } = await askVision({ imageUrls: urls, userText: visionUserText({ title, description, recheck: plan, tx }), fields, maxTokens: 80, signal, tx, text });
     return { tags: parsed, outputTokens: reply.outputTokens };
@@ -236,7 +255,7 @@ export function registerHandlers(runner, deps) {
       if (conv?.converged(g)) { stats.converged += 1; saveTags(item, prev, 'text'); return; }
       try {
         const fields = planFields(text, { tx });
-        const r = await visionTag({ imageUrl: getImage(item), title: getTitle(item), description: getDescription(item), text, fields, signal: ctx.signal, tx });
+        const r = await visionTag({ imageUrl: getImage(item), title: getTitle(item), description: getDescription(item), text, fields, signal: ctx.signal, tx, space: brandSpaceFor(ctx.job) });
         if (r.cached) stats.cached += 1; else { stats.modelCalls += 1; stats.modelSeconds += r.seconds || 0; stats.outputTokens += r.outputTokens || 0; }
         const merged = mergeTags(text, r.tags, prev, null, tx);
         saveTags(item, merged, 'vision');
@@ -264,7 +283,7 @@ export function registerHandlers(runner, deps) {
         if (Date.now() > deadline) return;
         const plan = recheckPlan(merged, tx);
         try {
-          const r = await recheckTag({ imageUrls: getImages(item).filter(Boolean), title: getTitle(item), description: getDescription(item), plan, signal: ctx.signal, tx, text });
+          const r = await recheckTag({ imageUrls: getImages(item).filter(Boolean), title: getTitle(item), description: getDescription(item), plan, signal: ctx.signal, tx, text, space: brandSpaceFor(ctx.job) });
           const next = mergeTags(text, null, merged, r.tags, tx);
           stats.rechecked += 1;
           if (plan.some((p) => next.axes[p.axis]?.value !== merged.axes[p.axis]?.value)) stats.recheckFixed += 1;

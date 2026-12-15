@@ -21,6 +21,25 @@ export function catalogExtractor(opts = {}) {
   const money = (v) => { if (v == null || v === '') return null; const n = Number(String(v).replace(/[^0-9.]/g, '')); return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null; };
   const push = (it) => { if (it && it.url && it.title) out.items.push(it); };
 
+  // 商品图过滤：只按明确信号判断（SVG、占位图、wishlist 等），不按文件名关键词猜图标，
+  // 避免误杀 ditsy-heart / Icon-Bias-Dress / logo-stripe 这类真实商品图；与 normalizeBrowserItem 的规则保持一致
+  const imgBad = (u) => !u || /^data:/.test(u) || /\{width\}|\{size\}/.test(u) || /\.svg(?:[?#]|$)|(?:wishlist|favicon|sprite|placeholder|spacer|no[-_]?image)/i.test(u);
+  const iconLike = (im) => {
+    const cls = `${typeof im.className === 'string' ? im.className : ''} ${im.id || ''}`;
+    if (/(?:^|[^a-z])(?:wishlist|heart|icon|logo|badge|swatch|sprite)(?:[^a-z]|$)/i.test(cls)) return true;
+    const label = String(im.getAttribute('alt') || im.getAttribute('aria-label') || '').trim();
+    return /^(?:add to |save to |add to my )?(?:wishlist|favorites?|favourites?)$/i.test(label);
+  };
+  const lastOf = (set) => ((set || '').split(',').map((x) => x.trim().split(' ')[0]).filter(Boolean).pop() || '');
+  const srcOf = (im) => [im.currentSrc, im.getAttribute('src'), im.getAttribute('data-src'), im.getAttribute('data-original'), im.getAttribute('data-lazy-src'),
+    lastOf(im.getAttribute('srcset')), lastOf(im.getAttribute('data-srcset')), lastOf(im.getAttribute('cl-data-srcset'))].find((u) => !imgBad(u)) || '';
+  const imgScore = (im) => {
+    const w = Number(im.naturalWidth || im.getAttribute('width') || 0) || 0;
+    const h = Number(im.naturalHeight || im.getAttribute('height') || 0) || 0;
+    const inButton = im.closest && im.closest('button, [role="button"]') ? 0 : 1;
+    return (inButton ? 1e9 : 0) + Math.min(w, 4000) * Math.min(h, 4000);
+  };
+
   // 1. URBN
   let pinia = window.urbnInitialPiniaState;
   if (!pinia) {
@@ -124,7 +143,11 @@ export function catalogExtractor(opts = {}) {
       if (tile.querySelector('img') && hasPrice(tile)) { found = tile; break; }
     }
     if (!found) continue;
-    const img = found.querySelector('img');
+    // 商品格子里可能先出现收藏心形 / 图标 img（如 Madewell 的 wishlist.svg）：按体积、是否在按钮里挑真正的商品图
+    const imgPick = [...found.querySelectorAll('img')].map((im) => ({ im, src: srcOf(im) }))
+      .filter((x) => x.src && !iconLike(x.im))
+      .sort((a, b) => imgScore(b.im) - imgScore(a.im))[0];
+    const img = imgPick ? imgPick.im : null;
     const text = (found.innerText || found.textContent || '').replace(/\s+/g, ' ').trim();
     const matches = [...text.matchAll(priceRe)];
     const prices = matches.map((m) => money(m[2])).filter(Boolean);
@@ -137,12 +160,9 @@ export function catalogExtractor(opts = {}) {
       .map(clean).filter((t) => t.length > 2 && t.length < 150 && !/^(quick ?(add|shop|view)|add to (bag|cart)|shop now|view|new|sale|sold out)$/i.test(t));
     const title = names[0] || clean(img && img.getAttribute('alt'));
     // 懒加载的图：currentSrc 常是占位的 data: 图，真地址在 src / data-src / 各种 srcset / meta itemprop=image 里
-    const lastOf = (set) => ((set || '').split(',').map((x) => x.trim().split(' ')[0]).filter(Boolean).pop() || '');
     const meta = found.querySelector('meta[itemprop="image"]');
     const source = found.querySelector('picture source[srcset], picture source[data-srcset]');
-    const src = [img.currentSrc, img.getAttribute('src'), img.getAttribute('data-src'), img.getAttribute('data-original'), img.getAttribute('data-lazy-src'),
-      lastOf(img.getAttribute('srcset')), lastOf(img.getAttribute('data-srcset')), lastOf(img.getAttribute('cl-data-srcset')), meta && meta.getAttribute('content'),
-      source && lastOf(source.getAttribute('srcset') || source.getAttribute('data-srcset'))].find((u) => u && !/^data:/.test(u) && !/\{width\}|\{size\}/.test(u)) || '';
+    const src = (imgPick && imgPick.src) || [meta && meta.getAttribute('content'), source && lastOf(source.getAttribute('srcset') || source.getAttribute('data-srcset'))].find((u) => u && !imgBad(u)) || '';
     const others = prices.filter((p) => p !== struckPrice);
     const current = struckPrice && others.length ? Math.min(...others) : prices[0];
     items.push({
@@ -157,6 +177,10 @@ export function catalogExtractor(opts = {}) {
   return out;
 }
 
+// 商品图兜底过滤：SVG 图标、收藏心形、占位图等非商品图不进入品牌商品库（避免后续打标下载 403）
+const BAD_IMAGE_URL = /\.svg(?:[?#]|$)|(?:wishlist|favicon|sprite|placeholder|spacer|no[-_]?image)/i;
+const isProductImageUrl = (u) => typeof u === 'string' && /^(?:https?:)?\/\//i.test(u) && !BAD_IMAGE_URL.test(u);
+
 /** 浏览器读到的一款 → 品牌商品（和 normalizeShopify 同样的形状；没有尺码信息）。externalId 用去掉参数的链接。 */
 export function normalizeBrowserItem(raw = {}, { currency: fallbackCurrency = 'USD', via = '' } = {}) {
   const currency = raw.currency || fallbackCurrency;
@@ -164,7 +188,7 @@ export function normalizeBrowserItem(raw = {}, { currency: fallbackCurrency = 'U
   try { const u = new URL(url); url = `${u.origin}${u.pathname.replace(/\/+$/, '')}`; } catch { /* 原样 */ }
   const price = raw.price ?? null;
   const compareAt = raw.compareAt ?? null;
-  const images = [...new Set([raw.image, ...(raw.images || [])].filter(Boolean))];
+  const images = [...new Set([raw.image, ...(raw.images || [])].filter(isProductImageUrl))];
   return {
     externalId: url, title: String(raw.title || '').trim(), url, price, compareAt,
     regularPrice: compareAt && price != null && compareAt > price ? compareAt : price,
