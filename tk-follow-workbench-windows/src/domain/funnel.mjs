@@ -122,7 +122,7 @@ export function evaluateProduct(input, params = {}, { now = Date.now() } = {}) {
   if (mx) {
     // 1 矩阵名单：正式位 / 探索位、上架时间那条路、格内排名；人工放行的非名单款也从这里往下走
     const released = mx.status !== 'candidate';
-    r = push(R1, { result: 'pass', reason: released ? `人工放行（矩阵里：${mx.reason || mx.status}）` : `${mx.quota === '探索' ? '探索位' : '正式位'} · ${LANE_NAMES[mx.lane] || mx.lane || ''} · ${String(mx.cell3 || '').replaceAll('|', ' · ')} · ${mx.pickNote || ''}` });
+    r = push(R1, { result: 'pass', reason: mx.fallback ? mx.reason : released ? `人工放行（矩阵里：${mx.reason || mx.status}）` : `${mx.quota === '探索' ? '探索位' : '正式位'} · ${LANE_NAMES[mx.lane] || mx.lane || ''} · ${String(mx.cell3 || '').replaceAll('|', ' · ')} · ${mx.pickNote || ''}` });
     // 人工把名单里的款剔掉（第 1 轮改成出局/观察池）
     if (r.result !== 'pass') return finish(rounds, r.result === 'pool' ? '观察池' : '出局', r.reason || '人工剔除');
     // 2 品牌语言：lang_k 只记录，不淘汰——探索位的新品没有语言照样往下走

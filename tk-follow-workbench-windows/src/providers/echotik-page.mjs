@@ -9,16 +9,35 @@
 // 验证情况：接口地址、返回结构、错误码按两个 skill 的录制写；在 Ego Lite 真机上**未验证**，
 // 先跑 scripts/echotik-probe.mjs 看一遍（docs/真机核对清单.md）。
 
+/** 只认当前商品详情页、带同一商品 ID 的已加载主图，排除头像/店铺图/推荐商品。 */
+export function echotikCoverFromPage(productId) {
+  const id = String(productId || '');
+  if (!/^\d{10,25}$/.test(id) || location.pathname.replace(/\/$/, '') !== `/products/${id}`) return null;
+  for (const image of document.images) {
+    const src = image.currentSrc || image.src || '';
+    let u;
+    try { u = new URL(src); } catch { continue; }
+    if (u.protocol !== 'https:' || u.hostname !== 'cdn.echotik.live') continue;
+    if (!u.pathname.includes('/product-cover/') || !new RegExp(`/${id}_0\\.(?:webp|jpe?g|png)$`, 'i').test(u.pathname)) continue;
+    if (image.naturalWidth < 200 || image.naturalHeight < 200) continue;
+    return { productId: id, coverUrl: src, width: image.naturalWidth, height: image.naturalHeight };
+  }
+  return null;
+}
+
 /** 页面任务包：记录请求头、节流请求、长任务轮询。 */
 export function echotikKitFactory() {
   const kit = { v: 0, headers: null, headerSource: '', tasks: {}, lastRequestAt: 0, log: [] };
-  const KEEP = ['authorization', 'x-user-id', 'x-region', 'x-lang', 'x-currency', 'accept', 'x-timezone', 'x-device-id'];
+  // x-7f3a9c 是 Echotik 页面请求里带的自定义签名头（缺少时 403/10016）；content-type（缺时返回 HTML 错误页）和 x-secondary-currency 也要保留
+  const KEEP = ['authorization', 'x-user-id', 'x-region', 'x-lang', 'x-currency', 'x-secondary-currency', 'accept', 'content-type', 'x-timezone', 'x-device-id', 'x-7f3a9c'];
   const remember = (url, headers, via) => {
     if (!/\/api\/v1\//.test(String(url || ''))) return;
     const picked = {};
     for (const [k, v] of Object.entries(headers || {})) if (KEEP.includes(String(k).toLowerCase())) picked[String(k).toLowerCase()] = String(v);
     if (Object.keys(picked).length) { kit.headers = { ...(kit.headers || {}), ...picked }; kit.headerSource = via; }
   };
+  // 热更新时 hook 不应继续写旧闭包里的任务包。
+  window.__tkfRememberHeaders = remember;
   try {
     const OrigOpen = XMLHttpRequest.prototype.open;
     const OrigSet = XMLHttpRequest.prototype.setRequestHeader;
@@ -26,7 +45,7 @@ export function echotikKitFactory() {
     if (!XMLHttpRequest.prototype.__tkfHooked) {
       XMLHttpRequest.prototype.open = function open(method, url, ...rest) { this.__tkfUrl = url; this.__tkfHeaders = {}; return OrigOpen.call(this, method, url, ...rest); };
       XMLHttpRequest.prototype.setRequestHeader = function setRequestHeader(k, v) { try { this.__tkfHeaders[k] = v; } catch (_) {} return OrigSet.call(this, k, v); };
-      XMLHttpRequest.prototype.send = function send(body) { try { remember(this.__tkfUrl, this.__tkfHeaders, 'xhr'); } catch (_) {} return OrigSend.call(this, body); };
+      XMLHttpRequest.prototype.send = function send(body) { try { window.__tkfRememberHeaders(this.__tkfUrl, this.__tkfHeaders, 'xhr'); } catch (_) {} return OrigSend.call(this, body); };
       XMLHttpRequest.prototype.__tkfHooked = true;
     }
     if (!window.__tkfFetchHooked) {
@@ -37,7 +56,7 @@ export function echotikKitFactory() {
           const url = typeof input === 'string' ? input : (input && input.url) || '';
           const h = init.headers || (input && input.headers) || {};
           const plain = typeof Headers !== 'undefined' && h instanceof Headers ? Object.fromEntries(h.entries()) : h;
-          remember(url, plain, 'fetch');
+          window.__tkfRememberHeaders(url, plain, 'fetch');
         } catch (_) {}
         return origFetch(input, init);
       };
@@ -82,7 +101,7 @@ export function echotikKitFactory() {
   kit.api = async (path, { paceMs = 1000, method = 'GET', body = null } = {}) => {
     await kit.pace(paceMs);
     const headers = { accept: 'application/json, text/plain, */*', ...(kit.headers || {}) };
-    if (!headers.authorization) { const t = kit.storageToken(); if (t) headers.authorization = t.value; }
+    if (!headers.authorization || !['xhr', 'fetch'].includes(kit.headerSource)) throw new Error('ECHOTIK_HEADERS_NOT_CAPTURED');
     const doFetch = window.__tkfOrigFetch || window.fetch.bind(window);
     const res = await doFetch(path, { method, credentials: 'include', headers: body instanceof FormData ? Object.fromEntries(Object.entries(headers).filter(([k]) => k !== 'content-type')) : headers, body });
     let json = null;
@@ -102,10 +121,13 @@ export function echotikGate() {
   const captcha = /安全验证|拖动滑块|向右滑动|验证码|Security Check|captcha/i.test(text.slice(0, 1500)) || /captcha|punish/i.test(href)
     || [...document.querySelectorAll('iframe')].some((f) => /captcha|geetest|nc_/i.test(String(f.src || '')));
   const quota = /访问量已经达到限制|今日访问次数已用完|daily limit/i.test(text);
-  const rate = /访问频次异常|请求过于频繁|too many requests/i.test(text);
+  const rate = /访问频次异常|临时封禁|无访问权限|请求过于频繁|too many requests/i.test(text);
   const loginPage = /\/login(?:[/?#]|$)/.test(location.pathname) || /欢迎来到\s*EchoTik/.test(text.slice(0, 800));
   const loggedIn = Boolean(document.querySelector('img[alt=avatar]')) || /退出登录|Hi,\s*\S+/.test(text);
-  return { url: href, title: title.slice(0, 80), captcha, quota, rate, login: loginPage, loggedIn, blocked: captcha || quota || rate || loginPage };
+  // 详情页登录态失效时不会自动跳 /login，而是在概览/趋势位显示“登录可查看/免费注册”；不识别会把整批候选误判为“无数据”。
+  const guestWall = !loggedIn && /登录可查看|登录后查看|登录即可查看/.test(text);
+  const login = loginPage || guestWall;
+  return { url: href, title: title.slice(0, 80), captcha, quota, rate, login, loggedIn, guestWall, blocked: captcha || quota || rate || login };
 }
 
 /** 接口返回的一行商品 → 精简对象（只留后续要用的字段，免得输出太大）。 */
@@ -150,13 +172,15 @@ export function compactEchotikProduct(row) {
   };
 }
 
-/** 接口失败的归类：成功 / 没登录 / 过频 / 配额 / 其他。 */
+/** 接口失败的归类：成功 / 明确的登录失效 / 过频 / 配额 / 其他。 */
 export function echotikApiState(resp) {
   if (!resp) return 'error';
   const msg = String(resp.msg || '');
-  if (resp.code === 10008 || /访问频次异常|频繁/.test(msg)) return 'rate';
+  if (resp.code === 10008 || resp.status === 429 || /访问频次异常|临时封禁|频繁/.test(msg)) return 'rate';
   if (/访问量已经达到限制|limit/i.test(msg) && resp.code !== 0) return 'quota';
-  if (resp.status === 401 || resp.status === 403 || /未登录|请登录|login|unauthor/i.test(msg)) return 'login';
+  // 10016 是会话校验/请求签名拒绝，不足以证明账号未登录。
+  if (resp.status === 403 && resp.code === 10016) return 'error';
+  if (resp.status === 401 || /未登录|请登录|login|sign[\s-]*in|unauthor/i.test(msg)) return 'login';
   if (resp.status >= 200 && resp.status < 300 && (resp.code === 0 || resp.code === 200 || resp.code == null) && resp.data != null) return 'ok';
   return 'error';
 }
@@ -183,9 +207,12 @@ export function readEchotikTable() {
 /** 让页面自己发一次接口请求（点第 2 页或排序），任务包借此记下请求头。返回点了什么。 */
 export function triggerPageRequest() {
   const buttons = [...document.querySelectorAll('.et-pagination-bar button.et-pagination-page, .et-pagination button, [class*=pagination] button, [class*=pagination] li')];
-  const next = buttons.find((b) => (b.innerText || '').trim() === '2')
-    || buttons.find((b) => /next|下一页|›/i.test(`${b.getAttribute('aria-label') || ''} ${b.innerText || ''}`));
-  if (next) { next.click(); return 'page-2'; }
+  const current = buttons.find((b) => b.getAttribute('aria-current') === 'page' || b.classList?.contains('et-pagination-page-active') || b.getAttribute('data-state') === 'active');
+  const currentText = (current?.innerText || '').trim();
+  const numeric = buttons.filter((b) => /^\d+$/.test((b.innerText || '').trim()) && !b.disabled);
+  const target = numeric.find((b) => (b.innerText || '').trim() !== currentText)
+    || buttons.find((b) => /next|下一页|›/i.test(`${b.getAttribute('aria-label') || ''} ${b.innerText || ''}`) && !b.disabled);
+  if (target) { target.click(); return `page-${(target.innerText || target.getAttribute('aria-label') || 'next').trim()}`; }
   const sortable = document.querySelector('th[class*=sort], [class*=sorter]');
   if (sortable) { sortable.click(); return 'sort'; }
   return '';

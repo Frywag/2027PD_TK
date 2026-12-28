@@ -28,6 +28,72 @@ export function isDress(p = {}) {
 /** 是真商品（不是礼品卡、运费险、色卡、捐款这些）。 */
 export const isRealProduct = (p = {}) => !NOT_PRODUCT.test(`${p.title || ''} ${p.product_type || p.productType || ''}`);
 
+// ---------------------------------------------------------------- 多品类（运动服饰 / 泳装）识别
+const SWIM_WORDS = /\b(bikini|swim|swimsuit|swimwear|one[\s-]piece|tankini|monokini|maillot|rash\s*guard|boardshort|cover[\s-]?up|sarong|beachwear|resort)\b/i;
+const SPORT_WORDS = /\b(sports?\s*bra|bra|active|activewear|yoga|workout|gym|legging|tight|short|tank|tee|top|hoodie|sweatshirt|pullover|jacket|quarter[\s-]zip|joggers?|sweatpant|track|run|running|tennis|skort|pilates|training|set|unitard|bodysuit|dress)\b/i;
+
+export function isSwimwear(p = {}) {
+  const title = String(p.title || '');
+  const type = String(p.product_type || p.productType || '');
+  const tags = Array.isArray(p.tags) ? p.tags.join(' ') : String(p.tags || '');
+  if (!isRealProduct(p)) return false;
+  return SWIM_WORDS.test(`${title} ${type} ${tags}`);
+}
+
+export function isSportswear(p = {}) {
+  const title = String(p.title || '');
+  const type = String(p.product_type || p.productType || '');
+  const tags = Array.isArray(p.tags) ? p.tags.join(' ') : String(p.tags || '');
+  if (!isRealProduct(p)) return false;
+  return SPORT_WORDS.test(`${title} ${type} ${tags}`);
+}
+
+export function isProductForCategory(p = {}, category = 'dress') {
+  if (category === 'swimwear') return isSwimwear(p);
+  if (category === 'sportswear') return isSportswear(p);
+  if (category === 'any') return isRealProduct(p);
+  return isDress(p);
+}
+
+/** 从品牌 meta.echotikCategoryIds 推断官网采集品类（默认 dress，不改变老逻辑）。 */
+export function inferBrandCategory(brand = {}) {
+  const ids = Array.isArray(brand?.meta?.echotikCategoryIds) ? brand.meta.echotikCategoryIds.map(String) : [];
+  if (ids.includes('834568')) return 'sportswear';
+  if (ids.includes('846224')) return 'swimwear';
+  if (ids.includes('842504') || ids.includes('601281')) return 'dress';
+  return 'dress';
+}
+
+const CAT_HANDLES = {
+  swimwear: ['swimwear', 'swim', 'all-swimwear', 'all-swim', 'bikinis', 'womens-swimwear', 'one-pieces', 'swim-tops', 'swim-bottoms'],
+  sportswear: ['womens-activewear', 'activewear', 'all-activewear', 'womens', 'women', 'all', 'bras', 'sports-bras', 'tops', 'leggings', 'new-arrivals', 'bestsellers'],
+};
+const CAT_RE = {
+  swimwear: /swim|bikini|maillot|one-?piece|beach|resort/i,
+  sportswear: /active|sport|yoga|workout|gym|bra|legging|run|pilates|womens|women|new|best|all/i,
+};
+
+export function pickCategoryCollection(collections = [], category = 'dress') {
+  if (category === 'dress') return pickDressCollection(collections);
+  const good = CAT_HANDLES[category] || [];
+  const matchRe = CAT_RE[category] || /./;
+  const ranked = collections
+    .map((c) => {
+      const handle = String(c.handle || '').toLowerCase();
+      const title = String(c.title || '').trim();
+      const count = Number(c.products_count ?? c.productsCount ?? 0);
+      if (!matchRe.test(`${handle} ${title}`) || BAD_COLLECTION.test(handle)) return null;
+      let score = 0;
+      const at = good.indexOf(handle);
+      if (at >= 0) score += 100 - at;
+      if (count) score += Math.min(30, Math.log10(count + 1) * 10);
+      return { handle: c.handle, title: c.title, count: count || null, score };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.score - a.score || (b.count || 0) - (a.count || 0));
+  return { best: ranked[0] || null, candidates: ranked.slice(0, 12) };
+}
+
 /** 只有款名时（浏览器读类目页）：不是礼品卡 / 配饰 / 上衣等就算连衣裙（类目页本来就是连衣裙类目）。 */
 export const looksLikeDress = (title = '') => !NOT_PRODUCT.test(title) && (DRESS_WORDS.test(title) || FOREIGN_DRESS.test(String(title).trim()) || !NOT_DRESS.test(title));
 

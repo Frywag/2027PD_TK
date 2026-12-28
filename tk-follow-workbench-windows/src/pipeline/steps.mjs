@@ -13,7 +13,7 @@ export const STEPS = [
   { no: 2, key: 'echotik', title: 'Echotik 商品榜抓取', page: '/products.html', goal: '导入 Echotik 商品库官方导出的 top1000（按导出顺序），按动销筛选；图片打标；对候选款采详情页（区间销量、每日销量、低星评论）', jobs: ['echotik.collect', 'products.import', 'products.filter', 'products.covers', 'products.tag', 'echotik.detail'] },
   { no: 3, key: 'grid', title: '格子矩阵', page: '/grid.html', goal: '矩阵版筛选 v1.2：硬门（价格 / 品类 / 贴身词 / 尺码）→ 落进 264 格（人群 × 场景 × 风格）→ lang_k → 六个读数判机会格 → 格内择优 → 配额出约 20 款', jobs: ['matrix.build', 'grid.assign'] },
   { no: 4, key: 'funnel', title: '候选与验证前筛选', page: '/funnel.html', goal: '矩阵名单（正式位 + 探索位）再过当季 / 平替 / 需求 / 能拍 / 分档 / 供应链；旧的“每个品牌 8 轮漏斗”留作对照', jobs: ['funnel.run'] },
-  { no: 5, key: 'competitors', title: '竞品数据与定价', page: '/selections.html#pricing', goal: '对选出的款补一轮竞品数据，给定价和成本核算做参考', jobs: ['competitors.collect', 'competitors.python'] },
+  { no: 5, key: 'competitors', title: '竞品数据与定价', page: '/selections.html#pricing', goal: '融合 EchoTik 多路召回/366天补数清洗（流程A）+ TK 详情页一手现价运费对账与高清交互报告（流程B），给出到手价、全年均价与 C_max/P001 成本上限', jobs: ['competitors.collect', 'competitors.python', 'competitors.year', 'competitors.recall', 'competitors.pricing', 'competitors.tk_verify', 'competitors.replay'] },
   { no: 6, key: 'assets', title: 'TK 图片视频与链接', page: '/selections.html#assets', goal: '整理对应产品的 TK 详细图片、视频和链接，方便开品和图片视频同事', jobs: ['assets.collect'] },
   { no: 7, key: 'fusion', title: '溶图（Seedream 5.5）', page: '/studio.html', goal: '产品开发同事完成溶图：保存大牌参考链接，出对照图和单独图', jobs: ['seedream.generate'] },
   { no: 8, key: 'copy', title: '卖点文案', page: '/selections.html#copy', goal: '根据 TK 产品和参考大牌整理卖点文案，给图片、视频、运营准备前置资料', jobs: ['copy.generate'] },
@@ -52,8 +52,11 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
   for (const step of STEPS) {
     const stepJobs = jobs.filter((j) => step.jobs.includes(j.type));
     const running = stepJobs.find((j) => ['running', 'queued'].includes(j.status));
-    const blocked = stepJobs.find((j) => j.status === 'blocked');
-    const failed = stepJobs.find((j) => j.status === 'failed' && !stepJobs.some((k) => k.type === j.type && k.createdAt > j.createdAt && k.status === 'done'));
+    // 历史遗留的阻塞/失败任务：只要之后同一步骤已有成功、运行中或排队中的任务，就不再算当前卡点（历史记录保留在库里）
+    const superseded = (j, statuses) => stepJobs.some((k) => k.createdAt > j.createdAt && statuses.includes(k.status));
+    const blocked = stepJobs.find((j) => j.status === 'blocked' && !superseded(j, ['done', 'running', 'queued']));
+    const failed = stepJobs.find((j) => j.status === 'failed' && !superseded(j, ['done', 'running', 'queued', 'blocked'])
+      && !stepJobs.some((k) => k.type === j.type && k.createdAt > j.createdAt && k.status === 'done'));
     let state = 'todo';
     let metrics = {};
     const hints = [];
@@ -79,7 +82,7 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
     } else if (step.key === 'grid') {
       const mx = project.stepState?.matrix;
       const s = mx?.summary;
-      metrics = s ? { 过硬门: `${s.pool ?? s.placed}/${s.cleaned}`, 风格未看图: s.unjudged, 带语言: s.lang, 机会格: s.opportunities, 名单: s.formal != null ? `${s.candidates}（探索 ${s.explore}）` : s.candidates } : { 已归格: counts.gridded };
+      metrics = s ? { 过硬门: `${s.pool ?? s.placed}/${s.cleaned}`, 风格未看图: s.unjudged, 带语言: s.lang, 机会格: s.opportunities, 名单: s.formal != null ? `${s.candidates}（${s.fallbackCandidates ? `兜底验证 ${s.fallbackCandidates}` : `探索 ${s.explore}`}）` : s.candidates } : { 已归格: counts.gridded };
       // 矩阵建过、且之后没有新导入/新打标（版本由任务完成时间判断：最近一次 matrix.build 成功之后没有 products.tag 再成功）
       const lastBuild = stepJobs.find((j) => j.type === 'matrix.build' && j.status === 'done');
       const lastTag = jobs.find((j) => ['products.tag', 'products.import', 'products.filter'].includes(j.type) && j.status === 'done');
@@ -101,9 +104,19 @@ export function projectSteps({ store, repo, project, threshold = 180 }) {
       state = !s ? 'todo' : (dest['稳妥款'] || dest['可做款'] || dest['待供应链审查'] || dest['保留']) && selections.length ? 'done' : 'partial';
       if (s && !selections.length) hints.push('人工复核候选后把款加入打样名单');
     } else if (step.key === 'competitors') {
-      const done = selections.filter((s) => s.competitors?.stats?.n || s.pricing?.decision).length;
-      metrics = { 打样名单: selections.length, 已补竞品: done, 已定价: selections.filter((s) => s.pricing?.decision).length };
-      state = status(done, selections.length);
+      const hasComp = (s) => Boolean(s.competitors?.stats?.n || s.competitors?.rows?.length || s.pricing?.decision);
+      const hasReport = (s) => Boolean(s.competitors?.workdir || hasComp(s));
+      const done = selections.filter(hasComp).length;
+      const reported = selections.filter(hasReport).length;
+      const priced = selections.filter((s) => Boolean(s.pricing?.decision)).length;
+      const suggested = selections.filter((s) => s.pricing?.suggestedPrice != null).length;
+      metrics = { 打样名单: selections.length, 已出报告: reported, 已补竞品: done, 已定价: priced };
+      state = done > 0
+        ? status(done, selections.length, reported > 0 || suggested > 0)
+        : (reported > 0 || suggested > 0 ? 'partial' : 'todo');
+      if (reported > 0 && done === 0) hints.push(`已生成 ${reported}/${selections.length} 份报告，但核心轨 L1 同款为 0（竞品已进 L2 参考轨，点「打开」看详情）`);
+      const flowPricing = project.stepState?.workflow12?.pricing;
+      if (state !== 'done' && flowPricing && flowPricing.complete === false && flowPricing.message) hints.push(flowPricing.message);
     } else if (step.key === 'assets') {
       // 有本地 TK 参考图，并且有商品链接或视频，算整理好了
       const ready = selections.filter((s) => {

@@ -1,7 +1,7 @@
 // 矩阵版筛选（规则 v1.2）的纯函数：清洁、硬门、落格、lang_k、六个读数与六条、格内择优、配额。数据都是编的。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { cleanProducts, placeRow, injectRow, brandLayers, hardGate, sizeEvidence, laneOf, isPotential, slotOf, cellReadings, judgeCell, judgeCells, pickInCells, allocateQuota, buildMatrix, gmv30, MATRIX_DEFAULTS, UNJUDGED } from '../src/domain/matrix.mjs';
+import { cleanProducts, placeRow, injectRow, brandLayers, hardGate, sizeEvidence, laneOf, isPotential, slotOf, cellReadings, judgeCell, judgeCells, pickInCells, allocateQuota, buildMatrix, gmv30, MATRIX_DEFAULTS, UNJUDGED, applyZeroCandidateFallback } from '../src/domain/matrix.mjs';
 import { assignGrid } from '../src/domain/grid.mjs';
 import { computeLanguage } from '../src/domain/matching.mjs';
 import { normalizeProduct } from '../src/domain/products.mjs';
@@ -12,6 +12,65 @@ const NOW = Date.parse('2026-12-04T00:00:00Z');
 const daysAgo = (d) => new Date(NOW - d * 86_400_000).toISOString().slice(0, 10);
 const seen = (axes) => ({ axes: Object.fromEntries(Object.entries(axes).map(([k, v]) => [k, { value: v, conf: 0.9, source: 'vision' }])), rulers: {}, vision: true });
 const P = MATRIX_DEFAULTS;
+
+test('零候选兜底：最多20款、保留原判格、硬门/格门/店铺/元素/方向约束、正常名单不补', () => {
+  const rows = [], cells = [];
+  for (let c = 0; c < 5; c += 1) {
+    const cell = `标准码|场景${c}|S3`;
+    cells.push({ cell, style: 'S3', judged: true, G: 20, H: 20, I: 20000, K: 20000, jLang: 1000, N: 20, checks: { C1: true, C2: true, C3: true, C4: false, C5: false, C6: true } });
+    for (let i = 0; i < 20; i += 1) rows.push({ id: `c${c}p${i}`, cell3: cell, style: 'S3', inPool: true, styleJudged: true, gmv: 1000 + i, langK: 1, potential: true, listedDays: 200, lane: 'durable', shop: `shop${c}-${i}`, element: `element${c}-${i}` });
+  }
+  const params = { ...P, pickShare: 0.4, fallbackLimit: 99 };
+  const originalCells = structuredClone(cells);
+  const result = applyZeroCandidateFallback(rows, cells, params);
+  const list = rows.filter(r => r.fallback);
+  assert.equal(result.selected, 20);
+  assert.equal(result.limit, 20);
+  assert.deepEqual(cells, originalCells, '兜底不修改C4/C5和机会格结论');
+  assert.ok(list.every(r => r.fallback.failed.join(',') === 'C4,C5'));
+  const again = rows.map(r => { const x = { ...r }; delete x.quota; delete x.fallback; return x; });
+  applyZeroCandidateFallback(again, cells, params);
+  assert.deepEqual(again.filter(r => r.fallback).map(r => r.id), list.map(r => r.id));
+  const normal = [{ ...rows[0], quota: '正式', fallback: undefined }];
+  assert.equal(applyZeroCandidateFallback(normal, cells, params).active, false);
+  const blocked = structuredClone(originalCells); blocked.forEach(c => c.checks.C2 = false);
+  const fresh = rows.map(r => ({ ...r, quota: undefined, fallback: undefined }));
+  assert.equal(applyZeroCandidateFallback(fresh, blocked, params).selected, 0);
+  const hard = fresh.map(r => ({ ...r, inPool: false }));
+  assert.equal(applyZeroCandidateFallback(hard, cells, params).selected, 0);
+  const same = fresh.map(r => ({ ...r, shop: 'one shop', element: 'one element' }));
+  assert.ok(applyZeroCandidateFallback(same, cells, { ...params, minPerDirection: 1 }).selected <= 2);
+  assert.equal(applyZeroCandidateFallback(fresh, cells, { ...params, fallbackLimit: 0 }).active, false);
+});
+
+test('buildMatrix兜底候选进入第4步：不会重拦C4/C5，季节否决和人工剔除仍有效', () => {
+  const products = Array.from({ length: 60 }, (_, i) => {
+    const tags = { ...seen({ motif: ['小碎花', '大花卉', '条纹', '格纹', '波点', '佩斯利'][Math.floor(i / 10)], texture: '镂空花型', dress_shape: '收腰扩摆', length: '及膝', sleeve_length: '短袖' }), rulers: { line: '柔', decoration: '繁', era: '经典' } };
+    const p = { id: `fallback-${i}`, title: `Floral Dress Unique${i}`, shop: `shop${i}`, price: 35, gmv_30d: 1000 + i, gmv_total: 50000, listed_at: daysAgo(200), tags };
+    p.grid = assignGrid(p); return p;
+  });
+  const inject = () => ({ lang: { hit: true, k: 1, best: { brandId: 'hi', name: 'Highbrand', tier: 'A 同语言', score: 0.8, elements: ['a','b','c'] }, brands: [] }, matches: [] });
+  const m = buildMatrix({ products, brands: [HI], inject, now: NOW });
+  assert.equal(m.summary.opportunities, 0);
+  assert.equal(m.summary.normalCandidates, 0);
+  assert.ok(m.summary.fallbackCandidates > 0);
+  assert.ok(m.summary.fallbackCandidates <= 20);
+  assert.equal(m.summary.formal, 0, '兜底不能计入正常正式款');
+  const cand = m.rows.find(r => r.fallback);
+  assert.equal(cand.status, 'candidate');
+  assert.ok(m.cells.every(c => !c.checks.C4 && !c.checks.C5));
+  const p = products.find(p => p.id === cand.id);
+  const input = { product: p, tags: p.tags, grid: p.grid, match: {}, brand: {}, matrix: cand };
+  const res = evaluateProduct(input, {}, { now: NOW });
+  assert.equal(res.rounds[0].result, 'pass');
+  assert.match(res.rounds[0].reason, /兜底验证款/);
+  assert.ok(res.rounds.length >= 3);
+  const holiday = evaluateProduct({ ...input, product: { ...p, title: 'Christmas Dress' } }, {}, { now: NOW });
+  assert.equal(holiday.destination, '出局');
+  assert.match(holiday.reason, /节日款/);
+  const manual = evaluateProduct({ ...input, manual: { candidate: { result: 'fail', note: '人工剔除' } } }, {}, { now: NOW });
+  assert.equal(manual.destination, '出局');
+});
 
 test('近 30 天成交：Echotik 导出只有 7 天时按 ×30/7 折算，并认导出表的列名', () => {
   const p = normalizeProduct({ 商品Id: '1732000000000001', 商品名称: 'x', '近7天GMV($)': '7000', '总销售额($)': '90000' });

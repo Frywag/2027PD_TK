@@ -24,9 +24,13 @@
       <button class="btn" id="btnSettings">项目设置</button>
       <button class="btn" id="btnNew">新建项目</button>
       <span class="grow"></span>
-      <button class="btn primary" id="btnChainA" title="筛选 top1000 → 打标 → 建矩阵（硬门、落格、语言、机会格、择优、配额、验证前筛选），到人工复核停下">一键推进：筛选 → 矩阵名单</button>
-      <button class="btn" id="btnChainB" title="以图搜款补竞品 → 整理素材 → 文案草稿">选品后推进：竞品 → 素材 → 文案</button>
+      <select id="wfMode" aria-label="推进模式" style="width:auto">
+        <option value="gated">报告闸门审核（默认）</option>
+        <option value="auto">全自动 1–6 步</option>
+      </select>
+      <button class="btn primary" id="btnFlow12" title="从第 1 步推进到第 6 步：默认在第 3/4/5 步报告后暂停等你勾选，也可切全自动">开始</button>
   </section>
+  <section id="flow12Box" class="block hidden"></section>
   <section id="onboard" class="block hidden"></section>
   <section id="flowBox" class="block hidden">
     <header><div><h2>这批款怎么筛到名单</h2><p id="flowSub"></p></div><div class="actions"><a class="btn small" id="flowLink" href="/grid.html">看格子矩阵 →</a></div></header>
@@ -51,6 +55,7 @@ async function load() {
     const data = await api(`/api/projects/${id}`);
     project = data.project;
     renderSteps(data.steps, data.brands);
+    renderFlow12(project);
     renderFlow(project.stepState?.matrix).catch((e) => console.warn('漏斗图', e));
     renderJobs();
     renderEvents();
@@ -88,10 +93,58 @@ async function renderFlow(mx) {
   flow.update({ stages, finals: [{ n: n(sm.formal), tone: 'green', label: '正式位' }, { n: n(sm.explore), tone: 'purple', label: '探索位' }] });
 }
 
+const FLOW12_STAGE = {
+  'brand.prepare-language': '第 1 步 · 准备品牌设计语言',
+  'echotik.collect': '第 2 步 · 采 Echotik 榜单',
+  'products.filter': '第 2 步 · 筛选 top 商品',
+  'products.covers': '第 2 步 · 保存封面图',
+  'products.tag': '第 2 步 · 商品打标',
+  'matrix.build': '第 3～4 步 · 格子矩阵与候选筛选',
+  'gate.step3': '闸门 ① · 第 3 步报告待审核',
+  'gate.step4': '闸门 ② · 第 4 步打样报告待审核',
+  'selections.covers': '第 4 步 · 补齐入选款主图',
+  'competitors.recall': '第 5 步 · 竞品多路召回',
+  'competitors.pricing': '第 5 步 · 366 天总销售额核验与定价报告',
+  'gate.step5': '闸门 ③ · 第 5 步定价报告待审核',
+  'assets.collect': '第 6 步 · 整理 TK 图片与视频',
+  complete: '第 1～6 步全部完成',
+};
+const FLOW12_STATUS = { queued: ['running', '排队中'], running: ['running', '运行中'], waiting_approval: ['blocked', '待你审核'], done: ['done', '已完成'], blocked: ['blocked', '待人工处理'], failed: ['blocked', '失败'], canceled: ['todo', '已取消'], interrupted: ['blocked', '被中断'] };
+function renderFlow12(p) {
+  const box = document.getElementById('flow12Box');
+  const gates = p?.stepState?.workflow12?.gates || p?.params?.workflowGates || { step3: 'manual', step4: 'manual', step5: 'manual' };
+  const allAuto = gates.step3 === 'auto' && gates.step4 === 'auto' && gates.step5 === 'auto';
+  const modeSel = document.getElementById('wfMode');
+  if (modeSel) modeSel.value = allAuto ? 'auto' : 'gated';
+  const f = p?.stepState?.workflow12;
+  if (!f) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const [tone, label] = FLOW12_STATUS[f.status] || ['todo', f.status];
+  const canResume = f.jobId && ['blocked', 'failed', 'canceled', 'interrupted'].includes(f.status);
+  const title = (Number(f.toStep) >= 6 || f.verifySelectionId)
+    ? (allAuto ? '全自动推进（第 1～6 步）' : '阶段闸门推进（第 1～6 步）')
+    : '自动推进（第 1～2 步）';
+  const progressText = Array.isArray(f.selectionIds) && f.selectionIds.length ? ` · 进度 ${Math.min((Number(f.selectionIdx) || 0) + (f.status === 'done' ? 0 : 1), f.selectionIds.length)}/${f.selectionIds.length} 款` : '';
+  const gateHost = h('div.hidden', { style: { marginTop: '14px', paddingTop: '14px', borderTop: '1px solid var(--hairline)' } });
+  box.replaceChildren(
+    h('header', h('div', h('h2', title), h('p', f.message || '')),
+      h('div.actions',
+        f.jobId ? h('a.btn.small', { href: `/jobs.html?id=${f.jobId}` }, '看日志') : null,
+        canResume ? h('button.btn.small.primary', { onclick: act(null, async () => { await api(`/api/jobs/${f.jobId}/resume`, { method: 'POST' }); toast('已重新排队'); load(); }) }, '处理好了，继续') : null)),
+    h('div.row', h(`span.state.${tone}`, label), h('span.small.muted', `${FLOW12_STAGE[f.stage] || f.stage || '未开始'}${progressText}${f.startedAt ? ` · 开始于 ${TK.time(f.startedAt)}` : ''}`)),
+    TK.gateSwitchBar(p.id, gates, load),
+    gateHost,
+  );
+  if (f.status === 'waiting_approval') {
+    TK.mountGatePanel(gateHost, { projectId: p.id, onChange: load });
+  }
+}
+
 function renderEmpty() {
   const box = document.getElementById('onboard');
   box.classList.remove('hidden');
   document.getElementById('flowBox').classList.add('hidden');
+  document.getElementById('flow12Box').classList.add('hidden');
   box.replaceChildren(
     h('h2', '第一次使用'),
     h('ol', h('li', '到「1 品牌语言」页导入 24 个种子品牌（P5 品牌清单 + 官网中位价），确认中位价门槛（默认 $180）。'),
@@ -158,66 +211,155 @@ async function renderEvents() {
 
 async function openSettings(isNew = false) {
   config = config || await api('/api/config');
-  const { brands, threshold } = await api('/api/brands');
-  const libs = config.taxonomies || [];
-  const p = isNew ? { name: '', category: '连衣裙', brandIds: brands.filter((b) => b.target).map((b) => b.id), params: { taxonomy: config.defaultTaxonomy } } : project;
-  // 项目用哪个品类标签库：存了 id 用 id，老项目按品类名/别名认
-  const libOf = (x) => libs.find((t) => t.id === x.params?.taxonomy) || libs.find((t) => [t.id, t.name, ...(t.aliases || [])].includes(x.category)) || libs.find((t) => t.id === config.defaultTaxonomy);
+  const [{ brands }, etData] = await Promise.all([api('/api/brands'), api('/api/echotik/categories').catch(() => ({ categories: [] }))]);
+  const etTree = Array.isArray(etData.categories) ? etData.categories : [];
+  const brandEtIdsOf = (b) => (Array.isArray(b.meta?.echotikCategoryIds) ? b.meta.echotikCategoryIds.map(String) : []);
+  const p = isNew ? { name: '', category: '', brandIds: [], params: {} } : project;
   const f = { ...{ window: 90, topN: 1000, minSales: 1, minSales30d: 1, priceMin: '', priceMax: '' }, ...(p.params.filter || {}) };
-  const fu = { ...config.funnel.defaults, ...(p.params.funnel || {}) };
-  const mx = { ...config.matrix.defaults, ...(p.params.matrix || {}) };
+  const initCat = Array.isArray(f.echotikCategoryIds) && f.echotikCategoryIds.length ? f.echotikCategoryIds.map(String) : ['601152', '842504', '601281'];
+  const catState = { l1: initCat[0] || '', l2: initCat[1] || '', l3: initCat[2] || '' };
+  const sL1 = h('select', { name: 'etL1', required: true, style: { width: 'auto' } });
+  const sL2 = h('select', { name: 'etL2', required: true, style: { width: 'auto' } });
+  const sL3 = h('select', { name: 'etL3', required: true, style: { width: 'auto' } });
+  const selectedCatLabel = () => {
+    const n1 = etTree.find((x) => x.id === catState.l1);
+    const n2 = n1?.children?.find((x) => x.id === catState.l2);
+    const n3 = n2?.children?.find((x) => x.id === catState.l3);
+    return (n3 || n2 || n1)?.label || '';
+  };
+  const syncCat = () => {
+    sL1.replaceChildren(h('option', { value: '' }, '选择一级类目'), ...etTree.map((n) => h('option', { value: n.id, selected: catState.l1 === n.id }, n.label)));
+    const n1 = etTree.find((x) => x.id === catState.l1);
+    const l2List = n1?.children || [];
+    sL2.disabled = !l2List.length;
+    sL2.replaceChildren(h('option', { value: '' }, l2List.length ? '选择二级类目' : '先选一级'), ...l2List.map((n) => h('option', { value: n.id, selected: catState.l2 === n.id }, n.label)));
+    const n2 = l2List.find((x) => x.id === catState.l2);
+    const l3List = n2?.children || [];
+    sL3.disabled = !l3List.length;
+    sL3.required = l3List.length > 0;
+    sL3.replaceChildren(h('option', { value: '' }, l3List.length ? '请选择三级类目（必选）' : (n2 ? '无三级' : '先选二级')), ...l3List.map((n) => h('option', { value: n.id, selected: catState.l3 === n.id }, n.label)));
+  };
+  sL1.onchange = () => { catState.l1 = sL1.value; catState.l2 = ''; catState.l3 = ''; syncCat(); };
+  sL2.onchange = () => { catState.l2 = sL2.value; catState.l3 = ''; syncCat(); };
+  sL3.onchange = () => { catState.l3 = sL3.value; };
+  syncCat();
+  const cp = config.categoryProfiles || { profiles: {}, l2Map: {} };
+  const profileForCat = () => {
+    const pid = cp.l2Map?.[catState.l2] || (catState.l2 === '842504' ? 'dress' : catState.l2 === '846224' ? 'swimwear' : catState.l2 === '834568' ? 'sportswear' : 'default');
+    return cp.profiles?.[pid] || cp.profiles?.default || {};
+  };
+  const initProf = profileForCat();
+  const fu = { ...config.funnel.defaults, ...(isNew ? { priceMin: initProf.priceMin ?? config.funnel.defaults.priceMin, priceMax: initProf.priceMax ?? config.funnel.defaults.priceMax } : {}), ...(p.params.funnel || {}) };
+  const mx = { ...config.matrix.defaults, ...(isNew ? initProf : initProf), ...(p.params.matrix || {}) };
   const input = (name, value, type = 'text', extra = {}) => h('input', { name, value: value ?? '', type, ...extra });
   const form = h('form.col',
-    h('div.grid2', h('label.field', h('span', '项目名'), input('name', p.name)),
-      h('label.field', h('span', '品类（打标用哪个标签库）'), h('select', { name: 'taxonomy' }, libs.map((t) => h('option', { value: t.id, selected: libOf(p)?.id === t.id }, t.name))),
-        h('span.small.muted', '没有想要的品类？去 ', h('a', { href: '/taxonomies.html', target: '_blank' }, '标签库'), ' 加一个'))),
-    h('div.field', h('span.small.muted', `目标品牌（中位价 ≥ $${threshold} 的默认勾选；旧漏斗每个品牌各跑一遍。矩阵不看这里：所有有设计语言的品牌都参与，中位价 ≥ $150 的计 lang_k）`),
-      h('div.chips', brands.map((b) => h('label.inline.tag', { title: b.languageSummary?.text || '还没有设计语言' }, h('input', { type: 'checkbox', name: 'brand', value: b.id, checked: p.brandIds.includes(b.id) }), `${b.name} $${b.medianPrice ?? '?'}${b.languageSummary ? ' ✓' : ''}`)))),
-    h('h3', '步骤 2 筛选'),
-    h('div.row', h('label.inline', '窗口', h('select', { name: 'window' }, [7, 30, 90].map((d) => h('option', { value: d, selected: Number(f.window) === d }, `近 ${d} 天`)))),
-      h('label.inline', 'top', input('topN', f.topN, 'number')), h('label.inline', '窗口销量 ≥', input('minSales', f.minSales, 'number')), h('label.inline', '近 30 天销量 ≥', input('minSales30d', f.minSales30d, 'number')),
-      h('label.inline', '价格 $', input('fPriceMin', f.priceMin, 'number', { placeholder: '不限' }), '–', input('fPriceMax', f.priceMax, 'number', { placeholder: '不限' }))),
-    h('h3', '步骤 3 矩阵（规则 v1.2；价格带用下面漏斗阈值里的）'),
-    h('div.row', h('label.inline', '名单', input('listTarget', mx.listTarget, 'number'), '款'), h('label.inline', '探索位', input('explorePct', Math.round(mx.exploreShare * 100), 'number'), '%'),
-      h('label.inline', '持久款：上架 ≥', input('durableDays', mx.durableDays, 'number'), '天'), h('label.inline', '潜力款：近 30 天成交 ≥ $', input('potentialGmv', mx.potentialGmv, 'number')),
-      h('label.inline', { title: 'v1.2 原文只查标题里的紧身/束腰/修身/戏服词；勾上后看图判成「贴身包住」的也按贴身出局' }, h('input', { type: 'checkbox', name: 'fitByImage', checked: mx.fitByImage }), '看图贴身也出局')),
-    h('p.small.muted', '上架 ≥ 天数的款要证明还在卖（持久款），可以进正式位；更新的款要证明在起量（近 30 天占累计一半以上，冲量新品），只进探索位——首测的 30 天替它补持久性证据。'),
-    h('h3', '步骤 4 漏斗阈值（选品漏斗规则与工作流 · 阈值参数）'),
-    h('div.row', h('label.inline', '价格带 $', input('priceMin', fu.priceMin, 'number'), '–', input('priceMax', fu.priceMax, 'number')),
-      h('label.inline', '价差 ≥', input('priceGap', fu.priceGap, 'number'), '倍'), h('label.inline', '达人 ≥', input('creatorsMin', fu.creatorsMin, 'number')),
-      h('label.inline', '上架 ≥', input('listedDaysMin', fu.listedDaysMin, 'number'), '天'), h('label.inline', '2–5 月销量 ≥', input('springMin', fu.springMin, 'number')),
-      h('label.inline', '差评占比 ≥', input('badShareMax', fu.badShareMax, 'number', { step: '0.05' }), '出局'),
-      h('label.inline', h('input', { type: 'checkbox', name: 'vetoHolidays', checked: fu.vetoHolidays }), '节日款否决'),
-      h('label.inline', h('input', { type: 'checkbox', name: 'twoMediumToPool', checked: fu.twoMediumToPool }), '两项“中”回池'),
-      h('label.inline', '上架晚截止', input('lateListingCutoff', fu.lateListingCutoff, 'date'))),
-    h('h3', '款号'),
-    h('label.inline', '前缀', input('styleCodePrefix', p.params.styleCodePrefix || 'QYFTK')),
+    h('label.field', h('span', '项目名'), input('name', p.name, 'text', { required: true, placeholder: '例如：2027 春夏比基尼' })),
+    h('div.field', h('span', '品类（EchoTik 服装类目 · 统一选到三级，自动匹配词典与品类默认参数）'), h('div.row', sL1, sL2, sL3)),
+    h('details', { open: !isNew, style: { marginTop: '4px' } },
+      h('summary.small.muted', { style: { cursor: 'pointer' } }, '高级参数设置（榜单筛选、矩阵 P0/P1 阈值与漏斗）'),
+      h('div.col', { style: { marginTop: '10px', gap: '10px' } },
+        h('h3', '步骤 2 筛选（EchoTik 榜单参数）'),
+        h('div.row', h('label.inline', '窗口', h('select', { name: 'window' }, [7, 30, 90].map((d) => h('option', { value: d, selected: Number(f.window) === d }, `近 ${d} 天`)))),
+          h('label.inline', 'top', input('topN', f.topN, 'number')), h('label.inline', '窗口销量 ≥', input('minSales', f.minSales, 'number')), h('label.inline', '近 30 天销量 ≥', input('minSales30d', f.minSales30d, 'number')),
+          h('label.inline', '价格 $', input('fPriceMin', f.priceMin, 'number', { placeholder: '不限' }), '–', input('fPriceMax', f.priceMax, 'number', { placeholder: '不限' }))),
+        h('h3', '步骤 3 矩阵（规则 v1.2 · 品类档案初始值，可按项目覆盖）'),
+        h('div.row', h('label.inline', '名单', input('listTarget', mx.listTarget, 'number'), '款'), h('label.inline', '探索位', input('explorePct', Math.round(mx.exploreShare * 100), 'number'), '%'),
+          h('label.inline', '持久款：上架 ≥', input('durableDays', mx.durableDays, 'number'), '天'), h('label.inline', '潜力款：近 30 天成交 ≥ $', input('potentialGmv', mx.potentialGmv, 'number')),
+          h('label.inline', { title: '贴身类品类（泳装/文胸/内衣/瑜伽）由品类档案自动豁免；连衣裙等可按需开启' }, h('input', { type: 'checkbox', name: 'fitByImage', checked: mx.fitByImage }), '看图贴身也出局')),
+        h('div.row',
+          h('label.inline', { title: 'P0：品牌中位价 ≥ 此值才计入语言层（lang_k）' }, '语言层门槛 $', input('langPriceMin', mx.langPriceMin, 'number')),
+          h('label.inline', { title: 'P0：商品至少命中几个判别元素才算带语言' }, '最少元素', input('minElements', mx.minElements, 'number')),
+          h('label.inline', { title: 'P1：C1 格内至少有几款才判机会格' }, 'C1款数 ≥', input('minCount', mx.minCount, 'number')),
+          h('label.inline', { title: 'P1：C3 格内至少有几款带语言' }, 'C3带语言 ≥', input('minLanguage', mx.minLanguage, 'number')),
+          h('label.inline', { title: 'P1：C4/C5 语言款平均成交 ≥ 格均值 × 此倍数' }, 'C4/C5倍数 ≥', input('minLift', mx.minLift, 'number', { step: '0.1' })),
+          h('label.inline', { title: 'P1：C2 最高单款占全格成交不超过此比例' }, 'C2集中度 <', input('maxTopShare', mx.maxTopShare, 'number', { step: '0.05' }))),
+        h('h3', '步骤 4 漏斗阈值（价格带与步骤 3 硬门共用）'),
+        h('div.row', h('label.inline', '价格带 $', input('priceMin', fu.priceMin, 'number'), '–', input('priceMax', fu.priceMax, 'number')),
+          h('label.inline', '价差 ≥', input('priceGap', fu.priceGap, 'number'), '倍'), h('label.inline', '达人 ≥', input('creatorsMin', fu.creatorsMin, 'number')),
+          h('label.inline', '上架 ≥', input('listedDaysMin', fu.listedDaysMin, 'number'), '天'), h('label.inline', '2–5 月销量 ≥', input('springMin', fu.springMin, 'number')),
+          h('label.inline', '差评占比 ≥', input('badShareMax', fu.badShareMax, 'number', { step: '0.05' }), '出局'),
+          h('label.inline', h('input', { type: 'checkbox', name: 'vetoHolidays', checked: fu.vetoHolidays }), '节日款否决'),
+          h('label.inline', h('input', { type: 'checkbox', name: 'twoMediumToPool', checked: fu.twoMediumToPool }), '两项“中”回池'),
+          h('label.inline', '上架晚截止', input('lateListingCutoff', fu.lateListingCutoff, 'date'))),
+        h('label.inline', '款号前缀', input('styleCodePrefix', p.params.styleCodePrefix || 'QYFTK')))),
     h('div.row', h('button.btn.primary', { type: 'submit' }, isNew ? '创建' : '保存')));
+  const applyProfileToForm = () => {
+    if (!isNew) return;
+    const pr = profileForCat();
+    const setVal = (name, val) => { const el = form.elements[name]; if (el && val != null) el.value = val; };
+    setVal('priceMin', pr.priceMin); setVal('priceMax', pr.priceMax);
+    setVal('langPriceMin', pr.langPriceMin); setVal('minElements', pr.minElements);
+    setVal('minCount', pr.minCount); setVal('minLanguage', pr.minLanguage);
+    setVal('minLift', pr.minLift); setVal('maxTopShare', pr.maxTopShare);
+    if (form.elements.fitByImage && pr.fitByImage != null) form.elements.fitByImage.checked = Boolean(pr.fitByImage);
+  };
+  sL1.onchange = () => { catState.l1 = sL1.value; catState.l2 = ''; catState.l3 = ''; syncCat(); applyProfileToForm(); };
+  sL2.onchange = () => { catState.l2 = sL2.value; catState.l3 = ''; syncCat(); applyProfileToForm(); };
+  sL3.onchange = () => { catState.l3 = sL3.value; applyProfileToForm(); };
   const m = TK.modal(isNew ? '新建项目' : '项目设置', form);
   form.addEventListener('submit', act(null, async (e) => {
     e.preventDefault();
+    if (!catState.l1 || !catState.l2 || (!catState.l3 && !sL3.disabled)) {
+      toast('请选择到具体的三级类目', { error: true });
+      return;
+    }
     const fd = new FormData(form);
     const n = (k) => (fd.get(k) === '' || fd.get(k) == null ? null : Number(fd.get(k)));
+    const catIds = [catState.l1, catState.l2, catState.l3].filter(Boolean);
+    const leafId = catIds.at(-1) || '';
+    const autoBrandIds = isNew
+      ? (leafId ? brands.filter((b) => brandEtIdsOf(b).includes(leafId) && Boolean(b.languageSummary)).map((b) => b.id) : [])
+      : (p.brandIds || []);
     const body = {
-      name: fd.get('name'), category: libs.find((t) => t.id === fd.get('taxonomy'))?.name || p.category, brandIds: fd.getAll('brand'),
+      name: fd.get('name'),
+      category: selectedCatLabel() || p.category,
+      brandIds: autoBrandIds,
       params: {
-        taxonomy: fd.get('taxonomy') || undefined,
-        filter: { window: n('window'), topN: n('topN'), minSales: n('minSales'), minSales30d: n('minSales30d'), priceMin: n('fPriceMin'), priceMax: n('fPriceMax') },
+        filter: {
+          window: n('window'), topN: n('topN'), minSales: n('minSales'), minSales30d: n('minSales30d'), priceMin: n('fPriceMin'), priceMax: n('fPriceMax'),
+          echotikCategoryIds: catIds,
+        },
         funnel: { priceMin: n('priceMin'), priceMax: n('priceMax'), priceGap: n('priceGap'), creatorsMin: n('creatorsMin'), listedDaysMin: n('listedDaysMin'), springMin: n('springMin'), badShareMax: n('badShareMax'), vetoHolidays: fd.get('vetoHolidays') === 'on', twoMediumToPool: fd.get('twoMediumToPool') === 'on', lateListingCutoff: fd.get('lateListingCutoff') || '' },
-        matrix: { ...(p.params.matrix || {}), listTarget: n('listTarget') ?? mx.listTarget, exploreShare: n('explorePct') == null ? mx.exploreShare : Math.min(1, Math.max(0, n('explorePct') / 100)), durableDays: n('durableDays') ?? mx.durableDays, potentialGmv: n('potentialGmv') ?? mx.potentialGmv, fitByImage: fd.get('fitByImage') === 'on' },
+        matrix: {
+          ...(p.params.matrix || {}),
+          listTarget: n('listTarget') ?? mx.listTarget,
+          exploreShare: n('explorePct') == null ? mx.exploreShare : Math.min(1, Math.max(0, n('explorePct') / 100)),
+          durableDays: n('durableDays') ?? mx.durableDays,
+          potentialGmv: n('potentialGmv') ?? mx.potentialGmv,
+          fitByImage: fd.get('fitByImage') === 'on',
+          langPriceMin: n('langPriceMin') ?? mx.langPriceMin,
+          minElements: n('minElements') ?? mx.minElements,
+          minCount: n('minCount') ?? mx.minCount,
+          minLanguage: n('minLanguage') ?? mx.minLanguage,
+          minLift: n('minLift') ?? mx.minLift,
+          maxTopShare: n('maxTopShare') ?? mx.maxTopShare,
+        },
         styleCodePrefix: fd.get('styleCodePrefix') || 'QYFTK',
       },
     };
-    if (isNew) { const r = await api('/api/projects', { method: 'POST', body }); TK.setProject(r.project.id); await TK.projectPicker(document.getElementById('picker')); }
-    else await api(`/api/projects/${project.id}`, { method: 'PUT', body });
+    if (isNew) {
+      const r = await api('/api/projects', { method: 'POST', body });
+      TK.setProject(r.project.id);
+      await TK.projectPicker(document.getElementById('picker'));
+      m.close();
+      toast(autoBrandIds.length ? `已创建，自动带入 ${autoBrandIds.length} 个该三级类目已有语言品牌` : '已创建，可在步骤 1「品牌库」添加或搜索该三级类目品牌');
+      load();
+      return;
+    }
+    await api(`/api/projects/${project.id}`, { method: 'PUT', body });
     m.close(); toast('已保存'); load();
   }));
 }
 
 document.getElementById('btnNew').onclick = () => openSettings(true);
 document.getElementById('btnSettings').onclick = () => project && openSettings(false);
-document.getElementById('btnChainA').onclick = act(document.getElementById('btnChainA'), async () => { await TK.runJob('products.filter', { chain: true }); load(); });
-document.getElementById('btnChainB').onclick = act(document.getElementById('btnChainB'), async () => { await TK.runJob('competitors.collect', { chain: true }); load(); });
+document.getElementById('btnFlow12').onclick = act(document.getElementById('btnFlow12'), async () => {
+  if (!project) { toast('先新建或选择一个项目', { error: true }); return; }
+  const mode = document.getElementById('wfMode')?.value || 'gated';
+  await api(`/api/projects/${project.id}/run-steps16`, { method: 'POST', body: { mode } });
+  toast(mode === 'auto' ? '已开始：全自动从第 1 步推进到第 6 步' : '已开始：自动跑 1→3 步，出报告后暂停等你审核');
+  load();
+});
 window.addEventListener('tk:project', load);
 window.addEventListener('shell:reconnected', load);
 TK.onLive((evt) => Boolean(project) && (evt.projectId === project.id || evt.kind === 'brand' || (evt.kind === 'selection' && evt.projectId === project.id)), () => load(), 600);

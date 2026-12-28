@@ -131,7 +131,7 @@ export function createJobRunner({ store, lanes = {}, onFinished = () => {} }) {
     if (!job || running.has(id)) return job;
     if (!['failed', 'canceled', 'blocked', 'interrupted'].includes(job.status)) return job;
     store.jobLog(id, '人工点了继续，重新排队');
-    const next = store.updateJob(id, { status: 'queued', error: '', finishedAt: '', message: '重新排队' });
+    const next = store.updateJob(id, { status: 'queued', error: '', finishedAt: '', message: '重新排队（已允许收回 Ego 窗口）', params: { ...(job.params || {}), allowEgoClaim: true, resumedAt: nowIso() } });
     setImmediate(pump);
     return next;
   }

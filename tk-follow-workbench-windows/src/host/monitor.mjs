@@ -137,10 +137,8 @@ export function createMonitor({ ego, store, config, llm, seedream, jobs, platfor
     noteOk, noteFailure, launchEgo, checkEgo, status, anomalies,
     get egoOk() { return health.ok; },
     start() {
-      if (timer) return;
-      timer = setInterval(() => { checkEgo().catch(() => {}); }, 60_000);
-      timer.unref?.();
-      setTimeout(() => { checkEgo().catch(() => {}); }, 2000).unref?.();
+      // 改为按需探测：仅在执行浏览器任务、打开监控页手动检查或点「唤起 Ego」时调用 checkEgo，
+      // 避免空闲时后台定时器反复探测并自动拉起 Ego Lite 窗口。
     },
     stop() { if (timer) clearInterval(timer); timer = null; },
     restart(exit = (code) => process.exit(code)) {

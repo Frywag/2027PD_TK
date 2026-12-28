@@ -33,8 +33,15 @@
   <header class="page-head">
     <div class="grow"><p class="eyebrow">步骤 4</p><h1>候选与验证前筛选</h1>
   <p class="lead">「矩阵名单」是新算法（规则 v1.2）：步骤 3 在机会格里格内择优（潜力款优先 → lang_k → 成交，同店 ≤2），再按配额出约 20 款——方向（风格）≤3、每方向 ≥4、同元素 ≤4、同店 ≤2；正式位只收上架 ≥90 天、还在卖的持久款，探索位（25%）收 90 天内起量的冲量新品，首测 30 天替它验证持久性。名单再过当季 / 平替 / 需求 / 能拍 / 分档 / 供应链。品牌名页签是旧算法（每个品牌串行 8 轮漏斗），留作对照。需要人看的轮次可以逐项改；没进名单的款可以在第 1 轮人工放行。</p></div>
-    <div class="actions"><div id="picker"></div></div>
+    <div class="actions">
+      <div id="picker"></div>
+      <button class="btn" id="btnStep4Ai" title="用本地大模型生成第 4 步打样评审与风险提示，写入报告顶部">生成 AI 分析</button>
+      <a class="btn" id="btnStep4Report" target="_blank" rel="noreferrer">查看报告</a>
+      <a class="btn" id="btnStep4Html">导出 HTML</a>
+      <a class="btn" id="btnStep4Xlsx">导出 Excel</a>
+    </div>
   </header>
+  <section class="block hidden" id="gateBox"></section>
   <section class="block">
     <header><div><h2 id="tabTitle">名单</h2><p id="brandHint"></p></div><div class="row"><button class="btn primary" id="btnRun">重建矩阵</button></div></header>
     <div class="tabs" id="brandTabs"></div>
@@ -66,6 +73,14 @@ async function load() {
   const p = await api(`/api/projects/${pid}`);
   project = p.project;
   if (!isMatrix() && !project.brandIds.includes(brandId)) brandId = 'matrix';
+  const qBrand = encodeURIComponent(brandId);
+  const rpt = document.getElementById('btnStep4Report');
+  const dlHtml = document.getElementById('btnStep4Html');
+  const dlXlsx = document.getElementById('btnStep4Xlsx');
+  if (rpt) rpt.href = `/api/projects/${pid}/step4/report?brandId=${qBrand}`;
+  if (dlHtml) dlHtml.href = `/api/projects/${pid}/step4/report?brandId=${qBrand}&download=1`;
+  if (dlXlsx) dlXlsx.href = `/api/projects/${pid}/step4/export.xlsx?brandId=${qBrand}`;
+  TK.mountGatePanel(document.getElementById('gateBox'), { projectId: pid, onlyGate: 'step4', onChange: () => load().catch(fail) });
   document.getElementById('brandTabs').replaceChildren(h('button', { class: isMatrix() ? 'on' : '', onclick: () => { brandId = 'matrix'; load(); } }, '矩阵名单（新算法 v1.2）'),
     ...p.brands.map((b) => h('button', { class: b.id === brandId ? 'on' : '', onclick: () => { brandId = b.id; load(); } }, `旧漏斗 · ${b.name}${b.languageSummary ? '' : '（无画像）'}`)));
   const brand = p.brands.find((b) => b.id === brandId);
@@ -73,7 +88,7 @@ async function load() {
   document.getElementById('tabTitle').textContent = isMatrix() ? '矩阵名单' : `旧漏斗 · ${brand?.name || ''}`;
   document.getElementById('btnRun').textContent = isMatrix() ? '重建矩阵' : '重新比对 + 跑漏斗（全部品牌，旧算法）';
   document.getElementById('brandHint').textContent = isMatrix()
-    ? (sm?.formal != null ? `矩阵版本 ${project.stepState.matrix.version} · 名单 ${sm.candidates} 款（正式 ${sm.formal} / 探索 ${sm.explore}；方向 ${(sm.directions || []).join('、') || '无'}）· 硬门砍 ${sm.gateCut} · 机会格 ${sm.opportunities} · 格内入选 ${sm.picked}` : sm ? '矩阵是旧版本建的：点「重建矩阵」按规则 v1.2 重建' : '还没建矩阵：到步骤 3 点「重建矩阵」，或等导入打标后自动建')
+    ? (sm?.formal != null ? `矩阵版本 ${project.stepState.matrix.version} · 名单 ${sm.candidates} 款（正式 ${sm.formal} / 探索 ${sm.explore}${sm.fallbackCandidates ? ` / 兜底验证 ${sm.fallbackCandidates}` : ''}；方向 ${(sm.directions || []).join('、') || '无'}）· 硬门砍 ${sm.gateCut} · 机会格 ${sm.opportunities} · 格内入选 ${sm.picked}` : sm ? '矩阵是旧版本建的：点「重建矩阵」按规则 v1.2 重建' : '还没建矩阵：到步骤 3 点「重建矩阵」，或等导入打标后自动建')
     : brand ? `${brand.name} · 中位价 $${brand.medianPrice} · ${brand.languageSummary?.text || '还没有设计语言，先到步骤 1'}` : '项目还没有目标品牌';
   const dest = document.getElementById('destFilter').value;
   const data = await api(`/api/projects/${pid}/funnel?brandId=${brandId}&destination=${encodeURIComponent(dest)}&limit=600`);
@@ -96,7 +111,7 @@ function rowEl(r) {
     h('td', TK.coverImg(p)),
     h('td', h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || r.productId).slice(0, 80)), h('div.small.muted', isMatrix() && r.matrix ? `${TK.money(p.price)} · 30 天成交 ${TK.money(r.matrix.gmv)}${r.matrix.gmvBasis === '7d' ? '（7 天折算）' : ''} · ${(r.matrix.cell3 || '').replaceAll('|', '·')}` : `${TK.money(p.price)} · 30 天 ${TK.compact(p.sales_30d)} 件 · ${p.grid ? `${p.grid.crowd}·${p.grid.scene}` : ''}`), lacksDetail(r) ? h('span.tag', { title: '走到了需求证据，但还没采详情页（区间销量、每日销量、评论首页）' }, '缺详情页数据') : null),
     isMatrix() ? h('td.num', r.matrix ? String(r.matrix.langK ?? 0) : '') : h('td.num', r.match?.score ?? ''),
-    isMatrix() ? h('td', h('div.chips', r.matrix?.quota && r.matrix.quota !== '落选' ? h(`span.tag.${r.matrix.quota === '探索' ? 'violet' : 'green'}`, { title: r.matrix.quotaNote || '' }, `${r.matrix.quota}位`) : null,
+    isMatrix() ? h('td', h('div.chips', r.matrix?.fallback ? h('span.tag.orange', { title: r.matrix.reason }, `兜底验证 #${r.matrix.fallback.rank}`) : null, r.matrix?.quota && r.matrix.quota !== '落选' ? h(`span.tag.${r.matrix.quota === '探索' ? 'violet' : 'green'}`, { title: r.matrix.quotaNote || '' }, `${r.matrix.fallback ? '兜底·' : ''}${r.matrix.fallback && r.matrix.quota === '正式' ? '老款' : r.matrix.quota}位`) : null,
       r.matrix?.lane ? h(`span.tag${config.matrix.lanes[r.matrix.lane]?.potential ? '.blue' : ''}`, { title: `${config.matrix.lanes[r.matrix.lane]?.rule || ''}${r.matrix.listedDays != null ? `（上架 ${r.matrix.listedDays} 天）` : ''}` }, config.matrix.lanes[r.matrix.lane]?.name || r.matrix.lane) : null,
       r.matrix?.pick ? h('span.tag', { title: r.matrix.pickNote || '' }, `格内${r.matrix.pick}`) : null,
       r.matrix?.lang ? h(`span.tag.${TK.tierTone(r.matrix.lang.tier)}`, { title: (r.matrix.lang.elements || []).join('、') }, `${r.matrix.lang.name} ${r.matrix.lang.tier.slice(0, 1)}`) : r.matrix?.styleRef ? h('span.tag', `像 ${r.matrix.styleRef.name}（低价）`) : null))
@@ -187,6 +202,13 @@ async function saveManual(r, round, patch) {
 }
 
 document.getElementById('btnRun').onclick = act(document.getElementById('btnRun'), () => TK.runJob(isMatrix() ? 'matrix.build' : 'funnel.run'));
+document.getElementById('btnStep4Ai').onclick = act(document.getElementById('btnStep4Ai'), async () => {
+  const pid = TK.projectId();
+  if (!pid) return;
+  const r = await api(`/api/projects/${pid}/step4/analyze?brandId=${encodeURIComponent(brandId)}`, { method: 'POST', body: { force: true } });
+  toast(`第 4 步 AI 分析已写入报告（${r.analysis?.source === 'llm' ? '本地大模型' : '规则摘要'}），点「查看报告」可看`);
+  TK.mountGatePanel(document.getElementById('gateBox'), { projectId: pid, onlyGate: 'step4', onChange: () => load().catch(fail) });
+});
 document.getElementById('destFilter').onchange = () => load().catch(fail);
 document.getElementById('btnAddAll').onclick = act(document.getElementById('btnAddAll'), async () => {
   const picks = rows.filter((r) => ['稳妥款', '可做款', '待供应链审查', '保留'].includes(r.destination) && !r.selectionId).map((r) => r.productId);

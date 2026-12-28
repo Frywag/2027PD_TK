@@ -266,6 +266,7 @@ export function createRepo(store) {
     getProduct: (id) => parseProduct(db.prepare('SELECT * FROM tk_products WHERE id=?').get(id)),
     setProductTags(id, tags, source) { db.prepare('UPDATE tk_products SET tags_json=?, tag_source=?, tagged_at=?, updated_at=? WHERE id=?').run(toJson(tags), source, nowIso(), nowIso(), id); },
     setProductCover(id, file) { db.prepare('UPDATE tk_products SET cover_file=?, updated_at=? WHERE id=?').run(file, nowIso(), id); },
+    setProductCoverSource(id, { file, url }) { db.prepare('UPDATE tk_products SET cover_file=?, cover_url=?, updated_at=? WHERE id=?').run(file, url, nowIso(), id); },
     setProductGrid(id, grid) { db.prepare('UPDATE tk_products SET grid_json=?, updated_at=? WHERE id=?').run(toJson(grid), nowIso(), id); },
     mergeProductEnrichment(id, { monthly, reviews, media } = {}) {
       const p = repo.getProduct(id);

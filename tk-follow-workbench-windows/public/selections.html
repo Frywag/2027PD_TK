@@ -20,6 +20,7 @@
       <p class="lead">漏斗选出的款在这里补竞品数据和定价、整理 TK 图片视频和链接、写卖点文案，最后打包交给产品部和图片视频同事。溶图在「7 溶图」页。</p></div>
     <div class="actions"><div id="picker"></div></div>
   </header>
+  <section class="block hidden" id="gateBox"></section>
   <div class="split">
     <section class="block flush">
       <div class="toolbar"><b class="grow nowrap" id="listTitle">打样名单</b>
@@ -40,6 +41,7 @@ let config;
 async function loadList() {
   const pid = TK.projectId();
   if (!pid) return;
+  TK.mountGatePanel(document.getElementById('gateBox'), { projectId: pid, onlyGate: 'step5', onChange: () => { loadList(); if (current) loadDetail(); } });
   selections = (await api(`/api/projects/${pid}/selections`)).selections;
   document.getElementById('listTitle').textContent = `打样名单 ${selections.length} 款`;
   document.getElementById('list').replaceChildren(...(selections.length ? selections.map((s) => h(`div.list-item${s.id === current ? '.on' : ''}`, { onclick: () => { current = s.id; const u = new URL(location.href); u.searchParams.set('selection', s.id); history.replaceState(null, '', u); loadList(); loadDetail(); } },
@@ -91,12 +93,47 @@ function pricingTab() {
     await api(`/api/selections/${s.id}/pricing`, { method: 'POST', body: { price: n('price'), qualityCostCny: n('qualityCostCny'), weightKg: n('weightKg'), heightCm: n('heightCm'), formula: fd.get('formula') } });
     toast('已算价'); loadDetail(); loadList();
   });
+  const paidInput = h('input', {
+    placeholder: '已出收款同款 ID / 链接（可选，逗号或空格分隔，设为最高优先级锚点）',
+    value: (ctx.pricingExports?.paidIds || pr.paidIds || []).join(', '),
+    style: { flex: '1', minWidth: '280px' },
+  });
+  const getPaidIds = () => paidInput.value.split(/[\s,，]+/).map((x) => x.trim()).filter(Boolean);
   return h('div.col',
-    h('div.row', h('button.btn', { onclick: act(null, () => TK.runJob('competitors.collect', { params: { selectionIds: [s.id] } })) }, 'Echotik 以图搜款（Ego Lite）'),
-      h('label.btn', '导入竞品表', h('input.hidden', { type: 'file', accept: '.csv,.json,.xlsx', onchange: act(null, async (e) => { const fd = new FormData(); fd.append('file', e.target.files[0]); await api(`/api/selections/${s.id}/competitors/import`, { method: 'POST', form: fd }); toast('已导入'); loadDetail(); }) })),
-      h('button.btn', { title: '运行 echotik-pricing-workflow 的三步定价（需要主机上开着 9222 调试端口的 Edge/Chrome）', onclick: act(null, () => TK.runJob('competitors.python', { params: { selectionId: s.id } })) }, '三步定价（Python）'),
-      comp.collectedAt ? h('span.small.muted', `来源 ${comp.source} · ${TK.time(comp.collectedAt)}`) : null),
-    st.n ? h('div.grid4', [['相似款', st.n], ['到手价 P25 / P50 / P75', `$${st.landedP25} / $${st.landedP50} / $${st.landedP75}`], ['锚点（销量第一）', st.anchor ? `$${st.anchor.landed} · ${TK.compact(st.anchor.sales)} 件` : '–'], ['低于 $15 的卖家', `${st.cheapSellers}${st.crowded ? '（价格空间被挤压）' : ''}`]].map(([k, v]) => h('div.stat', h('b', v), h('span', k)))) : h('div.empty', '还没有竞品数据'),
+    h('div.block',
+      h('div.row',
+        h('b', '第五步流程（EchoTik 原款相似 + 全量图搜 → 直读页面366天总销售额 · 不导出文件 → 四维骨架清洗 → 决策报告）'),
+        comp.collectedAt ? h('span.small.muted', `来源 ${comp.source} · ${TK.time(comp.collectedAt)}`) : null),
+      h('div.row', { style: { marginTop: '8px' } }, paidInput),
+      h('div.row', { style: { marginTop: '8px', flexWrap: 'wrap' } },
+        h('button.btn.small', { onclick: act(null, () => TK.runJob('competitors.recall', { params: { selectionId: s.id, imagePages: 8 } })) }, '① 竞品召回（原款相似 + 全量图搜8页 + 核心词）'),
+        h('button.btn.small.primary', { onclick: act(null, () => TK.runJob('competitors.pricing', { params: { selectionId: s.id, paidIds: getPaidIds(), verifyTkPdp: false, includeTkSearch: false, includeTrend: false } })) }, '② 366天总销售额概览 + 四维骨架清洗 + 出报告'),
+        h('button.btn.small', { title: '复用本地已采 366 天断点，0 网络请求重新清洗并产出报告', onclick: act(null, () => TK.runJob('competitors.replay', { params: { selectionId: s.id, paidIds: getPaidIds() } })) }, '本地重算并生成报告（0重爬）'),
+        h('button.btn.small.ghost', { onclick: act(null, () => TK.runJob('competitors.collect', { params: { selectionIds: [s.id] } })) }, '简易以图搜款(90天)'),
+        h('label.btn.small.ghost', '导入竞品表', h('input.hidden', { type: 'file', accept: '.csv,.json,.xlsx', onchange: act(null, async (e) => { const fd = new FormData(); fd.append('file', e.target.files[0]); await api(`/api/selections/${s.id}/competitors/import`, { method: 'POST', form: fd }); toast('已导入'); loadDetail(); }) })))),
+    st.n ? h('div.grid4', [['相似款', st.n], ['到手价 P25 / P50 / P75', `$${st.landedP25} / $${st.landedP50} / $${st.landedP75}`], ['锚点（销量第一）', st.anchor ? `$${st.anchor.landed} · ${TK.compact(st.anchor.sales)} 件` : '–'], ['低于 $15 的卖家', `${st.cheapSellers}${st.crowded ? '（价格空间被挤压）' : ''}`]].map(([k, v]) => h('div.stat', h('b', v), h('span', k)))) : h('div.empty', '还没有竞品数据（先点上方 ① → ②，或对已有 366 天缓存点「本地重算并生成报告」）'),
+    ctx.pricingExports?.available ? h('div.block',
+      h('div.row',
+        h('b', '第 5 步定价决策报告与导出'),
+        h('span.tag.blue', `${ctx.pricingExports.window?.start_date || ''} ~ ${ctx.pricingExports.window?.end_date || ''} · ${ctx.pricingExports.n} 款`),
+        h('span.tag.green', `实测运费 ${ctx.pricingExports.shippingMeasured}/${ctx.pricingExports.n}`)),
+      h('div.row', { style: { marginTop: '8px', flexWrap: 'wrap' } },
+        h('a.btn.small.primary', { href: `/api/selections/${s.id}/pricing/report`, target: '_blank', rel: 'noreferrer' }, '查看报告'),
+        h('button.btn.small', {
+          onclick: act(null, async () => {
+            const r = await api(`/api/selections/${s.id}/pricing/analyze`, { method: 'POST', body: { force: true } });
+            toast(`第 5 步 AI 定价分析已写入报告（${r.analysis?.source === 'llm' ? '本地大模型' : '规则摘要'}）`);
+            loadList();
+          }),
+        }, '生成 AI 分析'),
+        h('a.btn.small', { href: `/api/selections/${s.id}/pricing/report?download=1` }, '导出 HTML'),
+        h('a.btn.small', { href: `/api/selections/${s.id}/pricing/export.xlsx` }, '导出 Excel'),
+        ctx.pricingExports.hasFunnelVisual ? h('a.btn.small.ghost', { href: `/api/selections/${s.id}/pricing/report?type=funnel`, target: '_blank', rel: 'noreferrer' }, '全漏斗可视化') : null)) : null,
+    comp.yearReference ? h('div.block',
+      h('div.row', h('b', '近一年竞品核验'), h('span.tag', '仅供参考 · 不参与定价'),
+        h('button.btn', { onclick: act(null, () => TK.runJob('competitors.year', { params: { selectionId: s.id, candidateId: comp.yearReference.productId, start: comp.yearReference.start.replaceAll('-', '/'), end: comp.yearReference.end.replaceAll('-', '/') } })) }, '重新采集并核验')),
+      h('p.small', `${comp.yearReference.start} 至 ${comp.yearReference.end} · ${comp.yearReference.grade} · ${comp.yearReference.activeMonths} 个活跃月（按规则封顶）`),
+      h('p.small', h('a', { href: `https://echotik.live/products/${encodeURIComponent(comp.yearReference.productId)}`, target: '_blank', rel: 'noreferrer' }, comp.yearReference.title || comp.yearReference.productId), ` · 概览销量约 ${comp.yearReference.salesDisplay} 件 · 预估销售额约 ${comp.yearReference.gmvUsdDisplay} · 逐日趋势合计 ${comp.yearReference.trendSales} 件`)) : null,
     form,
     d ? h('div.block', h('div.row', h('b', `售价 $${d.price}`), h('span', `${{ P001: 'P001', echotik: 'Echotik', tk: 'TK 旧公式' }[d.formula]} 采购价上限 ¥${d.limitCny}`), d.go == null ? h('span.tag', '填“做好一件的成本”给出 Go/No-Go') : h(`span.tag.${d.go ? 'green' : 'red'}`, d.go ? 'Go' : 'No-Go')),
       h('dl.kv', { style: { marginTop: '8px' } }, h('dt', 'P001'), h('dd', `采购价 ≤ ¥${d.p001.purchaseCny}（${d.p001.formula}）`), h('dt', 'Echotik C_max'), h('dd', `$${d.echotik.cmaxUsd} ≈ ¥${d.echotik.cmaxCny}`), h('dt', 'TK 旧公式'), h('dd', d.tk.map((x) => `退货 ${x.returnRate * 100}%：$${x.cmaxUsd}`).join('；')))) : null,

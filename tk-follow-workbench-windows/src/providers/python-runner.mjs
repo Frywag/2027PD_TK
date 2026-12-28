@@ -36,6 +36,67 @@ export function runPython({ bin = process.platform === 'win32' ? 'python' : 'pyt
   });
 }
 
+const PRICING_MODULES = { PIL: 'Pillow', 'playwright.sync_api': 'playwright' };
+const PRICING_PROBE = `import importlib, json, sys
+result = {"executable": sys.executable, "version": sys.version.split()[0], "modules": {}}
+for name in ["PIL", "playwright.sync_api"]:
+    try:
+        importlib.import_module(name)
+        result["modules"][name] = {"ok": True}
+    except Exception:
+        result["modules"][name] = {"ok": False}
+print(json.dumps(result))`;
+
+// 只导入依赖；不打开浏览器、不执行采集脚本。超时和取消都会结束子进程。
+function probePricingPython(bin, { signal, timeoutMs = 10000 } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(new Error('已取消')); return; }
+    let child;
+    try { child = spawnCli(bin, ['-c', PRICING_PROBE], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PYTHONIOENCODING: 'utf-8' } }); }
+    catch (error) { reject(error); return; }
+    let stdout = '';
+    const timer = setTimeout(() => { killTree(child); reject(new Error('Python 依赖检查超时')); }, timeoutMs);
+    const abort = () => { killTree(child); reject(new Error('已取消')); };
+    const clean = () => { clearTimeout(timer); signal?.removeEventListener('abort', abort); };
+    signal?.addEventListener('abort', abort, { once: true });
+    child.stdout.on('data', (c) => { stdout += c.toString(); });
+    child.stderr.on('data', () => {});
+    child.on('error', (error) => { clean(); reject(error); });
+    child.on('close', (code) => {
+      clean();
+      if (code !== 0) { reject(new Error(`Python 依赖检查退出码 ${code}`)); return; }
+      try { resolve(JSON.parse(stdout.trim().split(/\r?\n/).at(-1))); }
+      catch { reject(new Error('Python 没有返回有效的依赖检查结果')); }
+    });
+  });
+}
+
+/** 旧三步定价入口预检：先检查解释器及真实模块导入，再仅访问本机 CDP 端口。 */
+export async function pricingPythonPreflight({ bin = process.platform === 'win32' ? 'python' : 'python3', exec = probePricingPython, fetchImpl = fetch, signal } = {}) {
+  if (signal?.aborted) throw new Error('已取消');
+  let python;
+  try { python = await exec(bin, { signal }); }
+  catch (error) {
+    if (signal?.aborted) throw new Error('已取消');
+    return { ok: false, code: 'PYTHON_UNAVAILABLE', error: `无法运行配置的 Python（${bin}）：${error.message}。请核对 PYTHON_BIN。` };
+  }
+  const missing = Object.entries(PRICING_MODULES).filter(([mod]) => !python.modules?.[mod]?.ok).map(([, pkg]) => pkg);
+  const info = { executable: python.executable || bin, version: python.version || '' };
+  if (missing.length) return { ok: false, code: 'PYTHON_DEPENDENCIES_MISSING', ...info, missing, error: `Python 环境缺少或无法导入：${missing.join('、')}。请在 ${info.executable} 对应环境安装依赖；预检已停止，尚未启动采集。` };
+  try {
+    const abortSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000);
+    const response = await fetchImpl('http://127.0.0.1:9222/json/version', { signal: abortSignal, redirect: 'error' });
+    if (!response.ok) throw new Error('调试端口返回错误');
+    const data = await response.json();
+    const ws = new URL(data.webSocketDebuggerUrl);
+    if (!['ws:', 'wss:'].includes(ws.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(ws.hostname) || !data.Browser) throw new Error('不是有效的本机浏览器调试服务');
+    return { ok: true, ...info, browser: data.Browser };
+  } catch {
+    if (signal?.aborted) throw new Error('已取消');
+    return { ok: false, code: 'PYTHON_CDP_UNAVAILABLE', ...info, error: 'Python 依赖已通过，但本机 127.0.0.1:9222 浏览器调试服务不可用。此旧入口需要已开启调试端口并登录 Echotik 的 Edge/Chrome，不等同于 Ego 浏览器连接；预检已停止，尚未启动采集。' };
+  }
+}
+
 export async function pythonVersion(bin = process.platform === 'win32' ? 'python' : 'python3') {
   return new Promise((resolve) => {
     const child = spawnCli(bin, ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });

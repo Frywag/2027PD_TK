@@ -1,11 +1,14 @@
 // 每种后台任务具体做什么。依赖都从 deps 传进来，测试时可以换成假的。
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { join, basename, dirname } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, copyFileSync } from 'node:fs';
+import { legacyParse } from '../../scripts/collect-longwindow-ego.mjs';
+import { csvObjects } from '../lib/csv.mjs';
+import { join, basename, dirname, resolve, sep } from 'node:path';
 import { mapPool, JobBlocked } from './jobs.mjs';
 import { egoErrorCode } from '../providers/ego-adapter.mjs';
 import { validateRange, rangeDays, DETAIL_DATASETS } from '../providers/echotik-detail.mjs';
-import { runPython } from '../providers/python-runner.mjs';
+import { runPython, pricingPythonPreflight } from '../providers/python-runner.mjs';
+import { runCompetitorPricing, runPricingCleanAndReport, latestCompleteBaseDate, findLatestPricingWorkdir, resolveYearQuantity, generatePricingReports, runTkPdpVerification } from './competitor-pricing.mjs';
 import { downloadImage, shrinkForReference, toJpeg } from '../providers/fetch-image.mjs';
 import { SeedreamError } from '../providers/seedream.mjs';
 import { isLanUrl } from '../providers/llm.mjs';
@@ -14,13 +17,15 @@ import { computeLanguage, scoreProduct, TIER } from '../domain/matching.mjs';
 import { assignGrid, opportunityCells, styleFor, seenImage } from '../domain/grid.mjs';
 import { evaluateProduct, funnelSummary, funnelCoreOf, MATRIX_BRAND, MATRIX_ROUNDS } from '../domain/funnel.mjs';
 import { buildMatrix, matrixParams } from '../domain/matrix.mjs';
-import { normalizeProduct, rankAndFilter } from '../domain/products.mjs';
+import { normalizeProduct, rankAndFilter, parseNumber } from '../domain/products.mjs';
 import { parseBrandProducts, median } from '../domain/brands.mjs';
-import { snapshotOf, diffSnapshots, medianOf, EVENT_KINDS, isDress, looksLikeDress, normalizeShopify, inLanguageWindow, catalogOrder, LANGUAGE_WINDOW_DAYS } from '../domain/brand-catalog.mjs';
+import { snapshotOf, diffSnapshots, medianOf, EVENT_KINDS, isDress, looksLikeDress, isRealProduct, isProductForCategory, normalizeShopify, inLanguageWindow, catalogOrder, LANGUAGE_WINDOW_DAYS, inferBrandCategory } from '../domain/brand-catalog.mjs';
 import { KNOWN_LISTINGS, normalizeBrowserItem } from '../providers/brand-browser.mjs';
 import { createBrandSites, SiteBlocked } from '../providers/brand-sites.mjs';
 import { createSiteRank } from '../providers/site-rank.mjs';
 import { LEAD_POOL, DEFAULT_DISCOVER, CATEGORIES, categoryOf, categoryItems, thresholdFor, parseLeadText, parseModelLeads, leadPrompt, libraryIndex, judgeLead, domainOf, VERDICTS } from '../domain/brand-discovery.mjs';
+import { classifyBrandFromProducts } from '../domain/brand-echotik-classify.mjs';
+import { resolveTaxonomyForProject } from '../domain/echotik-taxonomy-map.mjs';
 import { competitorStats, pricingDecision } from '../domain/pricing.mjs';
 import { buildDossier, copyPrompt, templateCopy, complianceCheck } from '../domain/copywriting.mjs';
 import { unzip } from '../lib/xlsx.mjs';
@@ -28,7 +33,7 @@ import { isLfsPointer, lfsHint, LFS_PULL } from '../lib/lfs.mjs';
 import { imageInfo } from '../lib/image-info.mjs';
 import { safeJoin } from '../lib/http.mjs';
 
-const BLOCKING = new Set(['ECHOTIK_LOGIN_REQUIRED', 'ECHOTIK_CAPTCHA', 'ECHOTIK_QUOTA', 'ECHOTIK_RATE_LIMITED', 'EGO_PROFILE_MISMATCH', 'EGO_PROFILE_UNSUPPORTED', 'USER_CONTROL', 'EGO_MISSING', 'EGO_TIMEOUT', 'ECHOTIK_HEADERS_NOT_CAPTURED', 'ECHOTIK_PAGE_CHANGED', 'EGO_API_UNSUPPORTED', 'EGO_SPACE_NOT_FOUND']);
+const BLOCKING = new Set(['ECHOTIK_LOGIN_REQUIRED', 'ECHOTIK_CAPTCHA', 'ECHOTIK_QUOTA', 'ECHOTIK_RATE_LIMITED', 'TK_CAPTCHA', 'TK_REGION_MISMATCH', 'TK_RATE_LIMITED', 'EGO_PROFILE_MISMATCH', 'EGO_PROFILE_UNSUPPORTED', 'USER_CONTROL', 'EGO_MISSING', 'EGO_TIMEOUT', 'ECHOTIK_HEADERS_NOT_CAPTURED', 'ECHOTIK_PAGE_CHANGED', 'EGO_API_UNSUPPORTED', 'EGO_SPACE_NOT_FOUND']);
 
 /** 浏览器动作出错：滑块/登录/配额/过频等 → 任务停下等人处理（不算失败，可以“继续”）。 */
 function rethrowBrowser(error) {
@@ -38,9 +43,9 @@ function rethrowBrowser(error) {
 }
 
 export function registerHandlers(runner, deps) {
-  const { store, repo, config, ego, llm, seedream, imageHost = null, paths, notify = () => {}, taxonomies } = deps;
+  const { store, repo, config, ego, llm, seedream, imageHost = null, aiSearch = null, paths, notify = () => {}, taxonomies } = deps;
   const fetchRemote = deps.downloadImage || downloadImage;
-  const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
+  const projectTaxonomy = (project) => resolveTaxonomyForProject(project, taxonomies);
   const spaceFor = (job) => {
     const user = job.createdBy ? store.getUserByUsername(job.createdBy) : null;
     return user ? `${config.ego.spacePrefix}u-${user.slug}-echotik` : `${config.ego.spacePrefix}-echotik`;
@@ -92,6 +97,62 @@ export function registerHandlers(runner, deps) {
     repo.setProductCover(p.id, `covers/${name}`);
     return buffer.length;
   }
+
+  /** 只补入选名单的主图；不触碰商品标签/销量。完成一款立即缓存，续跑自动复用。 */
+  async function prepareSelectionCovers(ctx) {
+    const requested = ctx.params.selectionIds || repo.listSelections(ctx.job.projectId).map((s) => s.id);
+    const selected = [...new Set(requested)].map((id) => {
+      const sel = repo.getSelection(id);
+      if (!sel || sel.projectId !== ctx.job.projectId) throw new Error(`入选款不属于当前项目：${id}`);
+      const product = repo.getProduct(sel.productId);
+      if (!product) throw new Error(`入选商品不存在：${id}`);
+      return { sel, product };
+    });
+    const missing = selected.filter(({ product }) => {
+      if (!hasCover(product)) return true;
+      try { return !imageInfo(readFileSync(safeJoin(paths.data, product.cover_file))); } catch { return true; }
+    });
+    if (missing.length > 20) throw new JobBlocked(`本次有 ${missing.length} 款缺主图，请分批处理（每批最多 20 款）`, 'COVER_BATCH_LIMIT');
+    let completed = 0;
+    for (const { sel, product } of missing) {
+      ctx.checkCancel();
+      ctx.progress(completed, missing.length, `${sel.styleCode} 补齐主图`);
+      try {
+        // 有地址先尝试直下，过期或缺失再从真实详情页更新；不调用榜单接口。
+        if (isRemote(product.cover_url)) {
+          try { await saveCover(product); completed += 1; continue; }
+          catch (error) { ctx.log(`${sel.styleCode} 原主图不可用，读取详情页：${error.message}`, 'WARN'); }
+        }
+        if (config.ego.disabled || !ego?.echotikCover) throw new Error('没有启用详情页补图浏览器');
+        const out = await ego.echotikCover({ taskSpace: spaceFor(ctx.job), background: true, productId: product.id });
+        const url = new URL(out.coverUrl || '');
+        if (out.productId !== product.id || url.protocol !== 'https:' || url.hostname !== 'cdn.echotik.live' || !url.pathname.includes('/product-cover/') || !url.pathname.endsWith(`/${product.id}_0.${url.pathname.split('.').at(-1)}`)) throw new Error('详情主图与商品 ID 不匹配');
+        if (!out.base64 || out.base64.length > 17 * 1024 * 1024) throw new Error('详情页没有返回有效主图');
+        const buffer = Buffer.from(out.base64, 'base64');
+        const info = imageInfo(buffer);
+        if (!info || info.width < 200 || info.height < 200) throw new Error('详情页返回的主图格式或尺寸无效');
+        const name = `${String(product.id).replace(/[^\w-]/g, '_')}-detail.${info.format === 'jpeg' ? 'jpg' : info.format}`;
+        mkdirSync(coversDir, { recursive: true });
+        writeFileSync(join(coversDir, name), buffer);
+        repo.setProductCoverSource(product.id, { file: `covers/${name}`, url: out.coverUrl });
+        completed += 1;
+        ctx.log(`${sel.styleCode} 主图已缓存：${info.width}×${info.height}`);
+      } catch (error) {
+        ctx.setResult({ coversSaved: completed, coversRemaining: missing.length - completed, coverFailedProductId: product.id });
+        if (BLOCKING.has(egoErrorCode(error.message))) rethrowBrowser(error);
+        throw new JobBlocked(`${sel.styleCode} 主图未补齐，已暂停：${error.message}`, 'PRODUCT_COVER_REQUIRED');
+      }
+    }
+    return { saved: completed, reused: selected.length - missing.length, total: selected.length };
+  }
+
+  runner.register('selections.covers', {
+    title: '补齐入选款主图（最多20款）', lane: 'browser',
+    async run(ctx) {
+      const result = await prepareSelectionCovers(ctx);
+      return { ...result, summary: `主图准备完成：新增 ${result.saved} 款，复用 ${result.reused} 款` };
+    },
+  });
 
   // ---------- 视觉打标（品牌商品和 TK 商品共用），方案见 domain/tagging.mjs 开头 ----------
   const sha1 = (v) => createHash('sha1').update(v).digest('hex');
@@ -266,7 +327,8 @@ export function registerHandlers(runner, deps) {
         stats.failed += 1;
         ctx.log(`看图失败 ${String(getTitle(item)).slice(0, 40)}：${error.message}`, 'WARN');
         saveTags(item, prev, 'text');
-        if (/NOT_CONFIGURED|HTTP 401|HTTP 403|LLM_REASONING_OVERFLOW|LMSTUDIO_IMAGE_URL|IMAGE_HOST_NOT_CONFIGURED/.test(error.message)) throw error;
+        const isImgErr = /下载图片失败|Ego 浏览器兜底失败/.test(error.message);
+        if (!isImgErr && /NOT_CONFIGURED|HTTP 401|HTTP 403|LLM_REASONING_OVERFLOW|LMSTUDIO_IMAGE_URL|IMAGE_HOST_NOT_CONFIGURED/.test(error.message)) throw error;
       }
       stats.done += 1;
       ctx.progress(stats.done, toVision.length, `${label}看图 ${stats.done}/${toVision.length}`);
@@ -338,7 +400,8 @@ export function registerHandlers(runner, deps) {
   /** 识别官网：平台、连衣裙类目、币种、是不是被拦。人工指定过的类目保留。 */
   async function probeBrand(ctx, brand) {
     if (!brand.url) throw new Error(`${brand.name} 没填官网地址`);
-    const found = await sites.probe(brand.url, { signal: ctx.signal });
+    const category = inferBrandCategory(brand);
+    const found = await sites.probe(brand.url, { signal: ctx.signal, category });
     const old = brand.meta?.site || {};
     const site = { ...found, publicBase: found.origin, ...(old.manual && old.collection ? { collection: old.collection, manual: true } : {}) };
     // 直连读不了（被拦 / 不是 Shopify）：走浏览器路线，类目页地址用已知的或人工填的
@@ -347,11 +410,12 @@ export function registerHandlers(runner, deps) {
     site.listing = listing;
     site.listingManual = Boolean(old.listingManual);
     site.route = http ? 'http' : listing?.listUrl ? 'browser' : '';
+    const catLabel = category === 'swimwear' ? '泳装' : category === 'sportswear' ? '运动服饰' : '连衣裙';
     if (!http) site.note = listing?.listUrl
-      ? `${site.blocked ? `服务器直连被拦（${site.blocked}）` : `不是 Shopify 站（${site.platform || '未知平台'}）`}，用主机上的 Ego Lite 浏览器读类目页`
-      : `${site.note}；在「改」里填连衣裙类目页地址后走浏览器路线`;
+      ? `${site.blocked ? `服务器直连被拦（${site.blocked}）` : `不是直连 Shopify 站（${site.platform || '未知平台'}）`}，用主机上的 Ego Lite 浏览器读类目页`
+      : `${site.note}；在「改」里填${catLabel}类目页地址后走浏览器路线`;
     repo.upsertBrand({ id: brand.id, meta: { ...(repo.getBrand(brand.id).meta || {}), site } });
-    ctx.log(`${brand.name}：${site.platform || '未知平台'}${site.collection ? `，连衣裙类目 ${site.collection.handle}（${site.collection.title}）` : ''}${site.currency ? `，币种 ${site.currency}` : ''}${site.note ? `；${site.note}` : ''}`, site.blocked || !site.collection ? 'WARN' : 'INFO');
+    ctx.log(`${brand.name}：${site.platform || '未知平台'}${site.collection ? `，${catLabel}类目 ${site.collection.handle}（${site.collection.title}）` : ''}${site.currency ? `，币种 ${site.currency}` : ''}${site.note ? `；${site.note}` : ''}`, site.blocked || !site.collection ? 'WARN' : 'INFO');
     return site;
   }
   const countEvents = (events) => Object.fromEntries(Object.keys(EVENT_KINDS).map((k) => [k, events.filter((e) => e.kind === k).length]).filter(([, n]) => n));
@@ -397,14 +461,15 @@ export function registerHandlers(runner, deps) {
     const pages = out?.pages || [];
     const blocked = pages.find((x) => x.blocked)?.blocked || '';
     ctx.log(`${brand.name} 浏览器读到：${pages.map((x) => `第 ${x.n} 页 ${x.items.length} 款${x.via ? `（${x.via}）` : ''}${x.blocked ? `，被拦 ${x.blocked}` : ''}`).join('；') || '没有页面'}`);
+    const category = site.category || inferBrandCategory(brand);
     if (listing.shopifyHandle && out?.shopify?.products?.length) {
       const products = out.shopify.products;
-      const items = products.filter(isDress).map((x) => normalizeShopify(x, { base: site.origin, currency: 'USD', collection: listing.shopifyHandle }));
+      const items = products.filter((x) => isProductForCategory(x, category)).map((x) => normalizeShopify(x, { base: site.origin, currency: 'USD', collection: listing.shopifyHandle }));
       return { items, skipped: products.length - items.length, method: 'browser-shopify' };
     }
     if (listing.shopifyHandle && out?.shopify?.error) ctx.log(`${brand.name} 页面里调 products.json 没成：${out.shopify.error}，改用页面上的商品格子`, 'WARN');
     const raw = pages.flatMap((x) => x.items.map((it) => normalizeBrowserItem(it, { via: x.via })));
-    const items = raw.filter((i) => looksLikeDress(i.title));
+    const items = raw.filter((i) => (category === 'dress' ? looksLikeDress(i.title) : isRealProduct({ title: i.title })));
     if (!items.length) return { error: blocked ? `浏览器打开也被拦（${blocked}）：在主机的 Ego Lite 里手动打开一次官网、过了验证再采` : '类目页上没读到商品：核对类目页地址，或者页面改版了', blocked };
     return { items, skipped: raw.length - items.length, method: `browser-${pages[0]?.via || 'page'}` };
   }
@@ -419,23 +484,38 @@ export function registerHandlers(runner, deps) {
     let skipped = 0;
     let method = 'shopify-json';
     let rankOf = new Map();
-    const browser = async (listing) => {
+    const browser = async (listing, { fallbackFromBlocked = false } = {}) => {
       const r = await collectViaBrowser(ctx, brand, site, listing);
-      if (r.error) { ctx.log(`${brand.name}：${r.error}`, 'WARN'); return done(r.blocked ? 'blocked' : 'failed', { note: r.error }); }
+      if (r.error) { ctx.log(`${brand.name}：${r.error}`, 'WARN'); return done((r.blocked || fallbackFromBlocked) ? 'blocked' : 'failed', { note: r.error }); }
       ({ items, skipped, method } = r);
       return null;
     };
     if (viaBrowser) {
-      if (!site.listing?.listUrl) {
+      let targetListing = site.listing?.listUrl ? site.listing : null;
+      let isAutoFallback = false;
+      if (!targetListing && config.ego?.enabled !== false && brand.url) {
+        const category = site.category || inferBrandCategory(brand);
+        const catSlug = category === 'swimwear' ? 'swimwear' : category === 'sportswear' ? 'activewear' : 'dresses';
+        const u = new URL(/^https?:\/\//i.test(brand.url) ? brand.url : `https://${brand.url}`);
+        const hasSubPath = u.pathname && u.pathname !== '/';
+        const listUrl = hasSubPath
+          ? u.toString()
+          : (site.platform === 'shopify' ? `${site.origin}/collections/${catSlug}` : u.toString());
+        targetListing = { listUrl, pages: 2, scrolls: 4, ...(site.platform === 'shopify' ? { shopifyHandle: catSlug } : {}) };
+        isAutoFallback = true;
+        ctx.log(`${brand.name} 直连不可用，自动切到浏览器路线（${listUrl}）`);
+      }
+      if (!targetListing) {
         const note = site.note || '还没有类目页地址';
         ctx.log(`${brand.name}：${note}`, 'WARN');
         return done(site.blocked ? 'blocked' : 'skipped', { note });
       }
-      const stop = await browser(site.listing);
+      const stop = await browser(targetListing, { fallbackFromBlocked: isAutoFallback && Boolean(site.blocked) });
       if (stop) return stop;
     } else {
       try {
-        const fetched = await sites.fetchShopify(site, { maxPages, signal: ctx.signal, onPage: (page, n) => ctx.log(`${brand.name} 第 ${page} 页，累计 ${n} 款`) });
+        const category = site.category || inferBrandCategory(brand);
+        const fetched = await sites.fetchShopify(site, { maxPages, signal: ctx.signal, category, onPage: (page, n) => ctx.log(`${brand.name} 第 ${page} 页，累计 ${n} 款`) });
         ({ items, skipped } = fetched);
       } catch (error) {
         if (!(error instanceof SiteBlocked)) throw error;
@@ -447,7 +527,8 @@ export function registerHandlers(runner, deps) {
         if (stop) return stop;
       }
     }
-    if (!items.length) return done('empty', { note: `类目里没有连衣裙（跳过 ${skipped} 款非连衣裙）` });
+    const catLabel = (site.category || inferBrandCategory(brand)) === 'swimwear' ? '泳装' : (site.category || inferBrandCategory(brand)) === 'sportswear' ? '运动服饰' : '连衣裙';
+    if (!items.length) return done('empty', { note: `类目里没有${catLabel}（跳过 ${skipped} 款非${catLabel}）` });
     if (bestSellers && method === 'shopify-json') {
       try {
         const order = await sites.bestSellers(site, { known: new Set(items.map((i) => i.raw.handle)), signal: ctx.signal });
@@ -479,12 +560,19 @@ export function registerHandlers(runner, deps) {
       // 报告值只留种子清单里的（找新品牌加进来的、已经是官网实测的不算“报告”）
       if (auto && b.meta?.seedMedian == null && b.medianPrice != null && !b.meta?.medianSource) meta.seedMedian = b.medianPrice;
       if (auto) { meta.medianSource = 'site'; meta.productMedian = median; }
+      // 自动按该品牌官网全部商品归类到 EchoTik 真实一/二/三级服装类目（默认阈值：>=5 款且占比 >=10%）
+      const cls = classifyBrandFromProducts(repo.listBrandProducts(brand.id, { limit: 5000 }));
+      if (cls.allIds.length) {
+        meta.echotikCategories = cls.categories.slice(0, 12);
+        meta.echotikCategoryIds = cls.allIds;
+        meta.echotikClassifiedAt = at;
+      }
       repo.upsertBrand({ id: brand.id, priceMin: Math.min(...regular), priceMax: Math.max(...regular), ...(auto ? { medianPrice: median } : {}), meta });
     });
     const counts = countEvents(events);
     const available = items.filter((i) => i.available).length;
     if (currency !== 'USD') ctx.log(`${brand.name} 价格是 ${currency}（官网按主机出口 IP 换了币种），中位价不更新`, 'WARN');
-    ctx.log(`${brand.name}：${items.length} 款（${method === 'shopify-json' ? '' : '浏览器路线，'}有货 ${available}，跳过非连衣裙 ${fetched.skipped}），正价中位 ${currency === 'USD' ? '$' : `${currency} `}${median}${prev.size ? `；比上次：${eventLine(counts) || '没有变化'}` : '；第一次采集，建好底，下次开始记变化'}${gone.length && !prev.size ? `；${gone.length} 款之前在、这次没看到` : ''}${retired ? `；之前导入的 ${retired} 款官网上已经没有，记为下架（设计语言还算它们，满 ${LANGUAGE_WINDOW_DAYS} 天后不再算）` : ''}`);
+    ctx.log(`${brand.name}：${items.length} 款（${method === 'shopify-json' ? '' : '浏览器路线，'}有货 ${available}，跳过非${catLabel} ${fetched.skipped}），正价中位 ${currency === 'USD' ? '$' : `${currency} `}${median}${prev.size ? `；比上次：${eventLine(counts) || '没有变化'}` : '；第一次采集，建好底，下次开始记变化'}${gone.length && !prev.size ? `；${gone.length} 款之前在、这次没看到` : ''}${retired ? `；之前导入的 ${retired} 款官网上已经没有，记为下架（设计语言还算它们，满 ${LANGUAGE_WINDOW_DAYS} 天后不再算）` : ''}`);
     return done('done', { products: items.length, available, counts, note: prev.size ? '' : 'first' });
   }
 
@@ -501,9 +589,11 @@ export function registerHandlers(runner, deps) {
         try {
           const before = repo.brandStats()[brand.id]?.products || 0;
           const r = await collectBrand(ctx, brand, { bestSellers: ctx.params.bestSellers !== false, maxPages: Number(ctx.params.maxPages) || 40 });
-          const added = (repo.brandStats()[brand.id]?.products || 0) - before;
-          if (added > 0) fresh.push(brand.id);
-          parts.push(r.status === 'done' ? `${brand.name} ${r.products} 款${r.counts && Object.keys(r.counts).length ? `（${eventLine(r.counts)}）` : ''}` : `${brand.name} ${{ blocked: '被拦', failed: '没采到', empty: '没有连衣裙' }[r.status] || '跳过'}`);
+          const afterSt = repo.brandStats()[brand.id] || {};
+          const added = (afterSt.products || 0) - before;
+          const hasUntagged = (afterSt.products || 0) > (afterSt.tagged || 0);
+          if (added > 0 || (ctx.params.tagUntagged && hasUntagged)) fresh.push(brand.id);
+          parts.push(r.status === 'done' ? `${brand.name} ${r.products} 款${r.counts && Object.keys(r.counts).length ? `（${eventLine(r.counts)}）` : ''}` : `${brand.name} ${{ blocked: '被拦', failed: '没采到', empty: '没有目标品类商品' }[r.status] || '跳过'}`);
         } catch (error) {
           if (ctx.signal?.aborted) throw error;
           ctx.log(`${brand.name} 采集失败：${error.message}`, 'ERROR');
@@ -512,10 +602,22 @@ export function registerHandlers(runner, deps) {
       }
       ctx.progress(brands.length, brands.length, '完成');
       repo.pruneBrandSnapshots();
-      // 采到新款的品牌接着打标（打完自动算设计语言、重建矩阵）
+      // 采到新款（或有未打标商品）的品牌接着打标（打完自动算设计语言、重建矩阵）；如果都已打标但还没算语言，顺手直接补算
+      const needLangOnly = [];
+      for (const b of brands) {
+        if (fresh.includes(b.id)) continue;
+        const cur = repo.getBrand(b.id);
+        const st = repo.brandStats()[b.id] || {};
+        if (ctx.params.tagUntagged && (st.tagged || 0) >= 10 && !cur?.language?.affinity) needLangOnly.push(b.id);
+      }
       if (ctx.params.tag && fresh.length) {
         runner.enqueue('brand.tag', { projectId: ctx.job.projectId || '', params: { brandIds: fresh, limit: Number(ctx.params.tagLimit) || 80 }, createdBy: ctx.job.createdBy, dedupe: true });
-        ctx.log(`${fresh.length} 个品牌有新款，已排队打标`);
+        ctx.log(`${fresh.length} 个品牌待打标，已自动排队打标（打完自动算语言并重建矩阵）`);
+      }
+      if (needLangOnly.length) {
+        const project = ctx.job.projectId ? repo.getProject(ctx.job.projectId) : null;
+        const lang = updateBrandLanguages(ctx, needLangOnly, { project });
+        if (lang.done.length) rebuildMatrixFor(ctx, project);
       }
       return { summary: parts.join('；'), freshBrands: fresh };
     },
@@ -548,13 +650,20 @@ export function registerHandlers(runner, deps) {
       if (!brands.length) return { summary: '没有品牌' };
       // 只打“现在的品牌”：在售 + 近一年下架的；在售的先打
       const items = brands.flatMap((b) => repo.listBrandProducts(b.id).filter((p) => inLanguageWindow(p)).sort((x, y) => catalogOrder(x) - catalogOrder(y)).map((p) => ({ ...p, brandName: b.name })));
+      const brandById = new Map(brands.map((b) => [b.id, b]));
       const r = await tagItems(ctx, items, {
         label: brands.length === 1 ? brands[0].name : `${brands.length} 个品牌`, limitVision: Number(ctx.params.limit ?? 80), minutes: Number(ctx.params.minutes || 0), force: Boolean(ctx.params.force),
         groupOf: (p) => p.brandName, adaptive: ctx.params.adaptive !== false && !ctx.params.force,
         getImage: (p) => p.imageUrl, getImages: (p) => [p.imageUrl, ...(p.images || [])].filter((u, i, a) => u && a.indexOf(u) === i), getTitle: (p) => p.title, getDescription: (p) => p.description, getTags: (p) => p.tags,
         saveTags: (p, tags, source) => repo.setBrandProductTags(p.id, tags, source),
-        // 品牌商品不属于某个项目：指定了库就用它，否则按标题认品类，认不出用默认库
-        getTaxonomy: (p) => taxonomies.resolve({ id: ctx.params.taxonomy, title: p.title }),
+        // 品牌商品不属于某个项目：指定了库就用它，否则优先按品牌真实 EchoTik 类目选库（sportswear / swimwear / dress），再兜底标题识别
+        getTaxonomy: (p) => {
+          if (ctx.params.taxonomy) return taxonomies.resolve({ id: ctx.params.taxonomy });
+          const b = brandById.get(p.brandId);
+          const inferred = b ? inferBrandCategory(b) : '';
+          if (inferred && inferred !== 'dress') return taxonomies.resolve({ id: inferred, title: p.title });
+          return taxonomies.resolve({ title: p.title });
+        },
       });
       const parts = brands.map((b) => { const g = r.perGroup[b.name]; return `${b.name}：看图 ${g?.vision || 0}${g?.converged ? '（分布已稳定）' : ''}`; });
       // 打完标接着算设计语言（本地计算、不花钱），再重建当前项目的矩阵：lang_k、机会格、名单都靠它
@@ -562,7 +671,7 @@ export function registerHandlers(runner, deps) {
       if (ctx.params.language !== false) {
         const project = ctx.job.projectId ? repo.getProject(ctx.job.projectId) : null;
         lang = updateBrandLanguages(ctx, brands.map((b) => b.id), { project, taxonomyId: ctx.params.taxonomy });
-        if (lang.done.length) rebuildMatrixFor(ctx, project);
+        if (lang.done.length && !ctx.params.stopAfterTwo) rebuildMatrixFor(ctx, project);
       }
       const langNote = lang ? (lang.done.length ? `；设计语言已更新 ${lang.done.length} 个品牌` : '；设计语言没更新（样本不够 10 款或是导入画像）') : '';
       return { summary: `${parts.join('；')}${r.cached ? `；缓存 ${r.cached}` : ''}${r.rechecked ? `；复核 ${r.rechecked}` : ''}${r.timedOut ? `；到时间上限，剩 ${r.timedOut} 款` : ''}${langNote}`, ...r, languageUpdated: lang?.done || [] };
@@ -574,13 +683,15 @@ export function registerHandlers(runner, deps) {
    * 只拿同一个品类库打出来的标签比（旧数据没记库，当默认库）。导入的画像（例如 BuddyLove匹配结果.csv）不覆盖，除非 overwriteImported。
    */
   function updateBrandLanguages(ctx, brandIds, { project = null, taxonomyId, overwriteImported = false } = {}) {
-    const tx = project ? projectTaxonomy(project) : taxonomies.resolve({ id: taxonomyId });
-    const sameLib = (t) => t?.axes && (t.taxonomy || taxonomies.getDefault().id) === tx.id;
-    const baseline = (project ? repo.listProjectProducts(project.id) : repo.listAllProducts({ limit: 3000 })).map((p) => p.tags).filter(sameLib);
+    const defaultTx = project ? projectTaxonomy(project) : taxonomies.resolve({ id: taxonomyId });
     const done = [];
     for (const id of brandIds) {
       const brand = repo.getBrand(id);
       if (!brand) continue;
+      // 未指定项目且未指定 taxonomyId 时，按品牌真实类目选对应标签库（防止运动/泳装被默认当 dress 过滤光）
+      const tx = (!project && !taxonomyId) ? taxonomies.resolve({ id: inferBrandCategory(brand) }) : defaultTx;
+      const sameLib = (t) => t?.axes && (t.taxonomy || taxonomies.getDefault().id) === tx.id;
+      const baseline = (project ? repo.listProjectProducts(project.id) : repo.listAllProducts({ limit: 3000 })).map((p) => p.tags).filter(sameLib);
       if (brand.language?.source === 'imported-scored-rows' && !overwriteImported) { ctx.log(`${brand.name} 用的是导入的画像，没自动重算（要改用打标结果：点这个品牌的「算语言」，确认覆盖）`); continue; }
       const all = repo.listBrandProducts(id);
       const tags = all.filter((p) => inLanguageWindow(p)).map((p) => p.tags).filter((t) => sameLib(t) && Object.keys(t.axes).length);
@@ -608,6 +719,106 @@ export function registerHandlers(runner, deps) {
       const { done } = updateBrandLanguages(ctx, ctx.params.brandIds || [], { project, taxonomyId: ctx.params.taxonomy, overwriteImported: ctx.params.overwriteImported });
       if (done.length && ctx.params.rebuild !== false) rebuildMatrixFor(ctx, project);
       return { summary: done.length ? `已更新 ${done.join('、')}` : '没有可计算的品牌' };
+    },
+  });
+
+  /** 这个品牌的设计语言能不能给当前品类复用：要算出过亲和度，且是同一标签库（早期导入画像没记库，只按它导入时的连衣裙用）。 */
+  const usableBrandLanguage = (brand, tx) => {
+    const l = brand?.language;
+    if (!l?.affinity || !Object.keys(l.affinity).length) return false;
+    return l.taxonomy ? l.taxonomy === tx.id : tx.id === 'dress';
+  };
+
+  /** 一键步骤 1：检查项目品牌的已有语言（同品类直接复用），缺商品的采官网、缺标签的补打标，再算设计语言。 */
+  runner.register('brand.prepare-language', {
+    title: '准备品牌设计语言（一键第 1 步）', lane: 'web',
+    async run(ctx) {
+      const project = repo.getProject(ctx.job.projectId);
+      if (!project) throw new Error('项目不存在');
+      const tx = projectTaxonomy(project);
+      if (!tx) throw new Error('项目还没有可用的标签库');
+      const ids = [...new Set(project.brandIds || [])];
+      if (!ids.length) throw new Error('项目还没有选品牌（步骤 1）');
+      // 一键流程复用已有第 2 步数据：项目里已有筛选保留且全部打标的商品（例如官方导出表导入过），不重新采榜/重新打标
+      if (ctx.params.workflow12) {
+        const counts = repo.countProjectProducts(project.id);
+        const langReady = ids.filter((id) => { const b = repo.getBrand(id); return b && usableBrandLanguage(b, tx); }).length;
+        if (counts.kept > 0 && counts.tagged >= counts.kept && langReady > 0) {
+          ctx.log(`复用项目已有第 2 步数据：保留 ${counts.kept} 款，已打标 ${counts.tagged} 款；不重新采榜`);
+          return {
+            summary: `复用已有数据完成第 2 步：保留 ${counts.kept} 款、已打标 ${counts.tagged} 款（主图本地缓存 ${counts.covers} 张），未重新采榜；品牌设计语言沿用已有 ${langReady}/${ids.length}`,
+            reuseExisting: true, kept: counts.kept, tagged: counts.tagged, covers: counts.covers, langReady, brandTotal: ids.length,
+          };
+        }
+      }
+      const done = new Set(ctx.result.doneBrands || []);
+      const ready = [];
+      const missing = [];
+      let reused = 0;
+      for (const [i, id] of ids.entries()) {
+        ctx.checkCancel();
+        const brand = repo.getBrand(id);
+        if (!brand) { missing.push({ id, name: id, reason: '品牌不存在' }); continue; }
+        ctx.progress(i, ids.length, brand.name);
+        if (usableBrandLanguage(brand, tx)) {
+          ready.push(brand.name);
+          reused += 1;
+          if (!done.has(id)) { done.add(id); ctx.setResult({ doneBrands: [...done] }); }
+          continue;
+        }
+        if (done.has(id)) { ready.push(brand.name); continue; }
+        try {
+          let items = repo.listBrandProducts(id).filter((p) => inLanguageWindow(p));
+          if (!items.length) {
+            ctx.log(`${brand.name} 还没有可用的品牌商品，自动采官网`);
+            const r = await collectBrand(ctx, brand, { bestSellers: true, maxPages: 40 });
+            if (r.status === 'blocked') { missing.push({ id, name: brand.name, reason: `官网采集被拦：${r.note || '需要在 Ego Lite 里处理验证'}`, blocked: true }); continue; }
+            if (r.status !== 'done') { missing.push({ id, name: brand.name, reason: r.note || `官网采集结果：${r.status}` }); continue; }
+            items = repo.listBrandProducts(id).filter((p) => inLanguageWindow(p));
+          }
+          if (!items.length) { missing.push({ id, name: brand.name, reason: '官网没有在售的目标品类商品' }); continue; }
+          const tagItemsForBrand = items.sort((x, y) => catalogOrder(x) - catalogOrder(y)).map((p) => ({ ...p, brandName: brand.name }));
+          const r = await tagItems(ctx, tagItemsForBrand, {
+            label: brand.name,
+            limitVision: Number(ctx.params.limit ?? Math.max(1000, tagItemsForBrand.length)), minutes: Number(ctx.params.minutes || 0), force: false,
+            groupOf: (p) => p.brandName, adaptive: true,
+            getImage: (p) => p.imageUrl, getImages: (p) => [p.imageUrl, ...(p.images || [])].filter((u, j, a) => u && a.indexOf(u) === j),
+            getTitle: (p) => p.title, getDescription: (p) => p.description, getTags: (p) => p.tags,
+            saveTags: (p, tags, source) => repo.setBrandProductTags(p.id, tags, source),
+            getTaxonomy: () => tx,
+          });
+          if (r.remaining > 0 || r.visionFailed > 0) {
+            missing.push({ id, name: brand.name, reason: `看图打标还没完成（剩 ${r.remaining} 款，失败 ${r.visionFailed} 款）`, blocked: true });
+            continue;
+          }
+          const lang = updateBrandLanguages(ctx, [id], { project, taxonomyId: tx.id });
+          if (!lang.done.length) {
+            const tagged = repo.listBrandProducts(id).filter((p) => inLanguageWindow(p) && p.tags?.axes && Object.keys(p.tags.axes).length).length;
+            missing.push({ id, name: brand.name, reason: `有效打标商品只有 ${tagged} 款，不到 10 款` });
+            continue;
+          }
+          ready.push(brand.name);
+          done.add(id);
+          ctx.setResult({ doneBrands: [...done] });
+        } catch (error) {
+          if (error instanceof JobBlocked || error?.code === 'CANCELED' || ctx.signal?.aborted) throw error;
+          if (/HTTP 401|HTTP 403|NOT_CONFIGURED|LLM_REASONING_OVERFLOW/.test(error.message)) throw new JobBlocked(`模型调用需要处理：${error.message}`);
+          ctx.log(`${brand.name} 准备设计语言失败：${error.message}`, 'WARN');
+          missing.push({ id, name: brand.name, reason: String(error.message || error).slice(0, 160) });
+        }
+      }
+      ctx.progress(ids.length, ids.length, '完成');
+      if (!ready.length) {
+        const detail = missing.map((m) => `${m.name}：${m.reason}`).join('；') || '没有选中品牌';
+        if (missing.some((m) => m.blocked)) throw new JobBlocked(`没有可用的品牌设计语言：${detail}`);
+        throw new Error(`没有可用的品牌设计语言：${detail}`);
+      }
+      for (const m of missing) ctx.log(`${m.name} 这次没准备好设计语言（${m.reason}），先用已准备好的品牌继续`, 'WARN');
+      const missNote = missing.length ? `；缺失 ${missing.length} 个：${missing.map((m) => `${m.name}（${m.reason}）`).join('、')}` : '';
+      return {
+        summary: `品牌设计语言可用 ${ready.length}/${ids.length}（复用已有 ${reused} 个）${missNote}`,
+        readyBrands: ready, missingBrands: missing,
+      };
     },
   });
 
@@ -680,7 +891,7 @@ export function registerHandlers(runner, deps) {
     const listing = lead.info?.listUrl ? { listUrl: lead.info.listUrl, pages: 1, scrolls: 4 }
       : KNOWN_LISTINGS[host] ? { ...KNOWN_LISTINGS[host], pages: 1, scrolls: 4 }
         : site.platform === 'shopify' ? { listUrl: `${site.origin}/collections/${site.collection?.handle || 'dresses'}`, shopifyHandle: site.collection?.handle || 'dresses', pages: 1, scrolls: 2 } : null;
-    const why = site.blocked ? `服务器直连被拦（${site.blocked}）` : site.platform === 'shopify' ? 'Shopify 站，但服务器读不到连衣裙类目（多半是定制前端）' : `不是 Shopify 站（${site.platform || '未知平台'}）`;
+    const why = site.blocked ? `服务器直连被拦（${site.blocked}）` : site.platform === 'shopify' ? 'Shopify 站，但服务器读不到目标品类（多半是定制前端）' : `不是 Shopify 站（${site.platform || '未知平台'}）`;
     if (!listing) { info.checkNote = `${why}，没有类目页地址：加进品牌库后在「改」里填，走浏览器路线`; return info; }
     info.listUrl = listing.listUrl;
     if (!browser.on) { info.checkNote = `${why}，要用浏览器核价（这次没开浏览器核价）`; return info; }
@@ -719,6 +930,41 @@ export function registerHandlers(runner, deps) {
       };
       for (const x of pasted) add(x);
       if (sources.includes('pool')) for (const x of LEAD_POOL) if (cats.includes(x.category)) add(x);
+      // 1b. 三路 AI 联网搜索（Tavily / Exa 找同类 / Perplexity & 豆包联网 & 博查），清洗去重后汇入候选池
+      const aiEngines = ['tavily', 'exa', 'online_llm'].filter((e) => sources.includes(e));
+      let aiSearchStats = null;
+      if (aiEngines.length) {
+        if (!aiSearch) {
+          ctx.log('未初始化 AI 搜索模块，跳过联网搜索', 'WARN');
+        } else {
+          const allBrands = repo.listBrands();
+          const allLeads = repo.listLeads();
+          const exNames = [...new Set([...allBrands.map((b) => b.name), ...allLeads.filter((l) => l.status === 'ignored' || l.status === 'added').map((l) => l.name)])];
+          const exKeys = [...new Set([...allBrands.map((b) => domainOf(b.url)?.key).filter(Boolean), ...allLeads.filter((l) => l.status === 'ignored' || l.status === 'added').map((l) => l.key).filter(Boolean)])];
+          for (const cat of cats) {
+            ctx.checkCancel();
+            ctx.log(`启动 AI 联网搜索（${aiEngines.join(' + ')} · ${categoryOf(cat).label}${p.query ? ` · 词「${p.query}」` : ''}）`);
+            const res = await aiSearch.discoverBrands({
+              engines: aiEngines,
+              category: cat,
+              threshold: tFor(cat),
+              ageMin: p.ageMin,
+              ageMax: p.ageMax,
+              count: Number(p.count) || 25,
+              query: p.query || '',
+              seedInput: p.seedBrands || '',
+              libraryBrands: allBrands,
+              excludeNames: exNames,
+              excludeKeys: exKeys,
+              llm,
+              log: (msg, level) => ctx.log(msg, level),
+              signal: ctx.signal,
+            });
+            aiSearchStats = res.stats;
+            for (const x of res.leads || []) add({ ...x, category: cat });
+          }
+        }
+      }
       if (sources.includes('model') || nameOnly.length) {
         if (!llm.configured) ctx.log(`没有配置文字模型（.env 的 LLM_MODEL），${sources.includes('model') ? '跳过大模型推荐' : ''}${nameOnly.length ? `${sources.includes('model') ? '；' : ''}只有名字没有官网的 ${nameOnly.length} 个没法补官网：${nameOnly.map((x) => x.name).join('、')}` : ''}`, 'WARN');
         else {
@@ -789,7 +1035,11 @@ export function registerHandlers(runner, deps) {
         ctx.progress(n, todo.length, lead.name);
       }, { signal: ctx.signal });
       const parts = ['pass', 'fx', 'check', 'low', 'few', 'dead'].filter((k) => tally[k]).map((k) => `${VERDICTS[k]} ${tally[k]}`);
-      return { summary: `实测 ${todo.length} 个候选${parts.length ? `：${parts.join('，')}` : ''}（${cats.length > 1 ? '各品类按各自门槛' : `门槛 $${tFor(cats[0])}`}）${inLib ? `；品牌库已有 ${inLib} 个没重复核` : ''}`, tally };
+      const summary = `实测 ${todo.length} 个候选${parts.length ? `：${parts.join('，')}` : ''}（${cats.length > 1 ? '各品类按各自门槛' : `门槛 $${tFor(cats[0])}`}）${inLib ? `；品牌库已有 ${inLib} 个没重复核` : ''}`;
+      if (p.scheduled && ((tally.pass || 0) + (tally.fx || 0)) > 0) {
+        notify(`定时 AI 找品牌完成：新发现 ${(tally.pass || 0) + (tally.fx || 0)} 家达标独立站（${summary}），请到「步骤 1 品牌库 → 找新品牌」确认加入。`);
+      }
+      return { summary, tally, aiSearch: aiSearchStats };
     },
   });
 
@@ -797,12 +1047,13 @@ export function registerHandlers(runner, deps) {
   // 实验：借页面自己的请求头逐页调私有接口 /api/v1/data/products。没在真机上验证过，翻页过快会被 10008 限频；
   // 推荐做法是在 Echotik 商品库官方导出 1000 条后导入（/api/projects/:id/products/import），再用 echotik.detail 采详情。
   runner.register('echotik.collect', {
-    title: 'Echotik 商品榜采集（实验：接口翻页）', lane: 'browser',
+    title: 'Echotik 商品榜采集（页面翻页 · 监听响应）', lane: 'browser',
     async run(ctx) {
       const p = { dateRange: 90, perPage: 50, maxPages: 20, chunk: 4, ...ctx.params };
       let page = ctx.result.nextPage || 1;
       let collected = ctx.result.collected || 0;
       let pagesSinceRest = 0;
+      let lastPageError = '';
       const ids = new Set(ctx.result.ids || []);
       const endPage = Number(p.maxPages);
       ctx.progress(page - 1, endPage, `从第 ${page} 页开始`);
@@ -810,17 +1061,18 @@ export function registerHandlers(runner, deps) {
         ctx.checkCancel();
         let out;
         try {
-          out = await ego.echotikRanking({ taskSpace: spaceFor(ctx.job), background: true, startPage: page, pages: Math.min(p.chunk, endPage - page + 1), paceMs: config.echotik.paceMs, listPath: p.listPath || '/products', query: { dateRange: p.dateRange, perPage: p.perPage, order: p.order, categoryId: p.categoryId, categoryParam: p.categoryParam, keyword: p.keyword, extra: p.extra } });
+          out = await ego.echotikRanking({ taskSpace: spaceFor(ctx.job), background: true, allowClaim: Boolean(ctx.params.allowEgoClaim), startPage: page, pages: Math.min(p.chunk, endPage - page + 1), paceMs: config.echotik.paceMs, listPath: p.listPath || '/products', query: { dateRange: p.dateRange, perPage: p.perPage, order: p.order, categoryId: p.categoryId, categoryIds: p.categoryIds, categoryParam: p.categoryParam, keyword: p.keyword, extra: p.extra } });
         } catch (error) { ctx.setResult({ nextPage: page, collected, ids: [...ids] }); rethrowBrowser(error); }
         if (out.fallback === 'dom') {
           ctx.log(`没拿到接口请求头，读了页面表格 ${out.table.rows.length} 行（只有当前页）。请跑 echotik 探针核对页面。`, 'WARN');
           for (const row of out.table.rows) if (row.pid) { repo.upsertProduct({ id: row.pid, title: row.cells.join(' ').slice(0, 200), cover_url: row.cover, url: `${config.echotik.base}/products/${row.pid}`, source: 'echotik-dom' }); ids.add(row.pid); }
+          if (ctx.params.workflow12) throw new JobBlocked('Echotik 榜单没拿到接口请求头，只读到当前页表格；请确认已登录并核对页面后再继续', 'ECHOTIK_HEADERS_NOT_CAPTURED');
           break;
         }
         const pages = out.pages || [];
         let rowsThisCall = 0;
         for (const pg of pages) {
-          if (pg.error) { ctx.log(`第 ${pg.page} 页出错：${pg.error}`, 'WARN'); continue; }
+          if (pg.error) { lastPageError = `第 ${pg.page} 页：${pg.error}`; ctx.log(`${lastPageError}`, 'WARN'); continue; }
           for (const row of pg.rows || []) {
             const product = normalizeProduct(row, { source: `echotik-ranking:${p.dateRange}d`, dateRangeDays: Number(p.dateRange) });
             if (!product) continue;
@@ -843,8 +1095,9 @@ export function registerHandlers(runner, deps) {
         if (pagesSinceRest >= config.echotik.pagesPerRest) { const rest = config.echotik.restMs * (0.8 + Math.random() * 0.4); ctx.log(`连续查了 ${pagesSinceRest} 页，休息 ${Math.round(rest / 1000)} 秒`); await ctx.sleep(rest); pagesSinceRest = 0; }
       }
       if (ctx.job.projectId) repo.addProjectCandidates(ctx.job.projectId, [...ids]);
-      // 封面图存到主机（Echotik 的封面链接带到期时间）
-      if (ctx.job.projectId && [...ids].some((id) => { const x = repo.getProduct(id); return x && !x.cover_file && isRemote(x.cover_url); })) runner.enqueue('products.covers', { projectId: ctx.job.projectId, params: { ids: [...ids] }, createdBy: ctx.job.createdBy });
+      if (ctx.params.workflow12 && !ids.size) throw new JobBlocked(`Echotik 榜单没采到商品${lastPageError ? `（${lastPageError}）` : '（检查登录状态、类目 ID 和接口返回）'}`, 'ECHOTIK_EMPTY_RANKING');
+      // 封面图存到主机（Echotik 的封面链接带到期时间）；一键流程里由下一步统一验收，不另外排队
+      if (!ctx.params.workflow12 && ctx.job.projectId && [...ids].some((id) => { const x = repo.getProduct(id); return x && !x.cover_file && isRemote(x.cover_url); })) runner.enqueue('products.covers', { projectId: ctx.job.projectId, params: { ids: [...ids] }, createdBy: ctx.job.createdBy });
       return { summary: `采集 ${ids.size} 款（近 ${p.dateRange} 天榜）`, collected: ids.size };
     },
   });
@@ -947,6 +1200,7 @@ export function registerHandlers(runner, deps) {
       const fallback = kept.filter((k) => k.fallback).length;
       if (fallback) ctx.log(`${fallback} 款没有近 ${params.window} 天销量，按近 30 天排序（Echotik 导出表只有 30 天/累计口径）`, 'WARN');
       repo.setStepState(project.id, 'echotik', { filter: params, kept: kept.length, dropped: dropped.length });
+      if (ctx.params.workflow12 && !kept.length) throw new Error(`筛选后没有符合条件的商品：候选 ${products.length} 款，筛掉 ${dropped.length} 款（保留淘汰原因，不放宽规则）`);
       return { summary: `候选 ${products.length} 款 → 保留 top ${kept.length}，筛掉 ${dropped.length}`, kept: kept.length, dropped: dropped.length };
     },
   });
@@ -962,20 +1216,43 @@ export function registerHandlers(runner, deps) {
       const noLink = items.filter((p) => !hasCover(p) && !isRemote(p.cover_url)).length;
       ctx.log(`${items.length} 款：已经存过 ${had} 张，这次下载 ${todo.length} 张${noLink ? `，${noLink} 款没有封面链接` : ''}`);
       let saved = 0, failed = 0, expired = 0, bytes = 0, done = 0;
+      const failedItems = [];
       await mapPool(todo, 6, async (p) => {
         // 先 await 再累加：写成 bytes += await … 时几路并发会互相覆盖
         try { const n = await saveCover(p); bytes += n; saved += 1; } catch (error) {
           failed += 1;
+          failedItems.push(p);
           if (/HTTP 40[34]/.test(error.message)) expired += 1;
           if (failed <= 5) ctx.log(`${p.id} 封面没存下来：${error.message}`, 'WARN');
         }
         done += 1;
         if (done % 50 === 0 || done === todo.length) ctx.progress(done, todo.length, `已存 ${saved} 张`);
       }, { signal: ctx.signal });
-      if (failed > 5) ctx.log(`另有 ${failed - 5} 张没存下来`, 'WARN');
+      // 对首轮超时/偶发失败的封面自动重试 2 轮（降并发到 3），避免轻微网络抖动就停下来等人工点继续
+      let retryQueue = failedItems;
+      for (let round = 1; round <= 2 && retryQueue.length; round++) {
+        ctx.checkCancel();
+        ctx.log(`自动重试第 ${round} 轮：补下载 ${retryQueue.length} 张失败封面`);
+        await new Promise((r) => setTimeout(r, round * 2000));
+        const nextFailed = [];
+        await mapPool(retryQueue, 3, async (p) => {
+          try { const n = await saveCover(p); bytes += n; saved += 1; failed = Math.max(0, failed - 1); } catch { nextFailed.push(p); }
+        }, { signal: ctx.signal });
+        retryQueue = nextFailed;
+      }
+      if (retryQueue.length) ctx.log(`自动重试 2 轮后仍有 ${retryQueue.length} 张封面未存下来`, 'WARN');
       const hint = expired ? 'Echotik 导出表里的封面链接导出后约 24 小时内有效，多半是过期了：用同样的条件重新导出一次再导入，会自动补存' : '';
       if (hint) ctx.log(hint, 'WARN');
-      if (todo.length && !saved) throw new Error(`${failed} 张封面都没存下来${hint ? `。${hint}` : ''}`);
+      if (ctx.params.workflow12) {
+        const left = repo.listProjectProducts(ctx.job.projectId).filter((p) => isRemote(p.cover_url) && !hasCover(p));
+        const totalNeed = Math.max(1, repo.listProjectProducts(ctx.job.projectId).length);
+        // 超过 5% 或超过 30 张才阻塞等人工；极个别死链记警告并放行，不卡死全自动流程
+        const hardLimit = Math.max(3, Math.min(30, Math.ceil(totalNeed * 0.05)));
+        if (left.length > hardLimit || (expired > 0 && left.length > 0)) {
+          throw new JobBlocked(`主图还没存齐：${left.length} 款封面没保存到主机${expired ? `（${expired} 张链接过期）` : ''}${hint ? `。${hint}` : ''}`);
+        }
+        if (left.length) ctx.log(`${left.length} 张偶发死链封面跳过，继续下一步打标`, 'WARN');
+      } else if (todo.length && !saved) throw new Error(`${failed} 张封面都没存下来${hint ? `。${hint}` : ''}`);
       return { summary: `存好 ${saved} 张（${(bytes / 1024 / 1024).toFixed(1)}MB）${had ? `，之前已存 ${had} 张` : ''}${failed ? `，${failed} 张没存下来` : ''}`, saved, had, failed, expired };
     },
   });
@@ -992,6 +1269,14 @@ export function registerHandlers(runner, deps) {
         getTitle: (p) => p.title, getDescription: (p) => p.description || '', getTags: (p) => p.tags,
         saveTags: (p, tags, source) => repo.setProductTags(p.id, tags, source),
       });
+      if (ctx.params.workflow12) {
+        const c = repo.countProjectProducts(ctx.job.projectId);
+        const failLimit = Math.max(3, Math.min(30, Math.ceil(Math.max(1, c.kept) * 0.05)));
+        if (r.remaining > 0 || (r.visionFailed || 0) > failLimit || c.tagged < c.kept) {
+          throw new JobBlocked(`商品打标还没完成：待看图 ${Math.max(r.remaining || 0, c.kept - c.tagged)} 款，看图失败 ${r.visionFailed || 0} 款`);
+        }
+        if (r.visionFailed > 0) ctx.log(`${r.visionFailed} 款看图失败（占比 ≤5%，已保留文字打标），自动放行进入第 3 步`, 'WARN');
+      }
       return { summary: `关键词 ${r.textOnly} 款，看图 ${r.vision} 款${r.cached ? `（缓存 ${r.cached}）` : ''}${r.rechecked ? `，复核 ${r.rechecked}` : ''}${r.remaining ? `，还有 ${r.remaining} 款待看图` : ''}`, ...r };
     },
   });
@@ -1018,7 +1303,7 @@ export function registerHandlers(runner, deps) {
   });
 
   // ---------- 步骤 3–4 矩阵版筛选（规则 v1.2：硬门 → 落格 → 语言 → 聚合 → 判格 → 格内择优 → 配额，再接验证前几轮） ----------
-  const matrixSummaryLine = (s) => `${s.total} 款 → 清洁后 ${s.cleaned}（剔 ${s.dropped}）→ 过硬门 ${s.pool}（砍 ${s.gateCut}：价格 ${s.doorCut.price} / 品类 ${s.doorCut.category} / 贴身 ${s.doorCut.fit} / 尺码 ${s.doorCut.size}）→ 落进 264 格 ${s.placed}（风格未看图 ${s.unjudged}）→ 带语言 ${s.lang} → 机会格 ${s.opportunities}（观察格 ${s.watch}）→ 格内入选 ${s.picked} → 名单 ${s.candidates}（正式 ${s.formal} / 探索 ${s.explore}）`;
+  const matrixSummaryLine = (s) => `${s.total} 款 → 清洁后 ${s.cleaned}（剔 ${s.dropped}）→ 过硬门 ${s.pool}（砍 ${s.gateCut}：价格 ${s.doorCut.price} / 品类 ${s.doorCut.category} / 贴身 ${s.doorCut.fit} / 尺码 ${s.doorCut.size}）→ 落进 264 格 ${s.placed}（风格未看图 ${s.unjudged}）→ 带语言 ${s.lang} → 机会格 ${s.opportunities}（观察格 ${s.watch}）→ 格内入选 ${s.picked} → 名单 ${s.candidates}（正式 ${s.formal} / 探索 ${s.explore}${s.fallbackCandidates ? ` / 兜底验证 ${s.fallbackCandidates}` : ''}）`;
   runner.register('matrix.build', {
     title: '矩阵：硬门 → 落格 → 语言 → 判格 → 格内择优 → 配额', lane: 'local',
     async run(ctx) {
@@ -1035,7 +1320,10 @@ export function registerHandlers(runner, deps) {
         return file && existsSync(file) ? { ...p, coverHash: createHash('sha1').update(readFileSync(file)).digest('hex') } : p;
       });
       ctx.progress(1, 4, '已归格');
-      const brands = repo.listBrands();
+      // 品牌对照范围严格只取项目勾选的品牌（没勾品牌时不回退全库，防止跨品类串品牌）
+      const allBrands = repo.listBrands();
+      const projectBrandIds = new Set(project.brandIds || []);
+      const brands = projectBrandIds.size ? allBrands.filter((b) => projectBrandIds.has(b.id)) : [];
       const withLang = brands.filter((b) => b.language?.affinity && b.status !== 'excluded');
       const brandProducts = Object.fromEntries(withLang.map((b) => [b.id, repo.listBrandProducts(b.id)]));
       const styleOf = (bp) => (seenImage(bp.tags || {}) ? styleFor(bp.tags, bp.title).code : null);
@@ -1082,18 +1370,19 @@ export function registerHandlers(runner, deps) {
         summary: m.summary, ledger: m.ledger, dupGroups: m.dupGroups, gates: m.gates, params: m.params,
         layers: { lang: m.layers.lang.map((b) => ({ id: b.id, name: b.name, medianPrice: b.medianPrice })), style: m.layers.style.map((b) => ({ id: b.id, name: b.name, medianPrice: b.medianPrice })), noProfile: m.layers.noProfile.map((b) => ({ id: b.id, name: b.name, medianPrice: b.medianPrice })) },
         cells: m.cells, proj: m.proj, styleScene: m.styleScene, t9: m.t9, judge: m.judge, quota: m.quota,
-        funnel: summary,
+        funnel: summary, fallback: m.fallback,
       };
       repo.saveMatrix(projectId, { rows: all, data, version: m.version });
       repo.setStepState(projectId, 'matrix', { version: m.version, builtAt: new Date().toISOString(), summary: m.summary, destinations: summary.destinations, warnings: Object.values(m.gates).flat().filter((g) => !g.ok).map((g) => `${g.name}：${g.detail}`) });
       ctx.progress(4, 4, '完成');
       ctx.log(matrixSummaryLine(m.summary));
+      if (m.fallback.active) ctx.log(`原规则零候选：兜底验证 ${m.fallback.selected}/${m.fallback.limit} 款；C4/C5未改判，继续第4步检查`, 'WARN');
       if (m.summary.directions.length) ctx.log(`名单方向：${m.summary.directions.join('、')}；持久款 ${m.summary.candidateLanes.durable}、冲量新品 ${m.summary.candidateLanes.momentum}${m.summary.candidateLanes.unknown ? `、上架时间缺失 ${m.summary.candidateLanes.unknown}` : ''}`);
       if (m.summary.gmvBasis.includes('7d')) ctx.log('成交额按 Echotik 导出的近 7 天 × 30/7 折成近 30 天；导出时间如果碰上大促（黑五、网一），会偏高', 'WARN');
       for (const g of Object.values(m.gates).flat().filter((x) => !x.ok)) ctx.log(`${g.name}没过（${g.rule}）：${g.detail}`, 'WARN');
       const picks = (summary.destinations['稳妥款'] || 0) + (summary.destinations['可做款'] || 0) + (summary.destinations['待供应链审查'] || 0);
-      notify(`「${project.name}」矩阵建好：机会格 ${m.summary.opportunities} 个，名单 ${m.summary.candidates} 款（正式 ${m.summary.formal} / 探索 ${m.summary.explore}），验证前筛选后 ${picks} 款待人工复核`);
-      return { summary: `${matrixSummaryLine(m.summary)}；验证前筛选后稳妥/可做/待审 ${picks} 款`, version: m.version, destinations: summary.destinations };
+      notify(`「${project.name}」矩阵建好：机会格 ${m.summary.opportunities} 个，名单 ${m.summary.candidates} 款（正式 ${m.summary.formal} / 探索 ${m.summary.explore} / 兜底验证 ${m.summary.fallbackCandidates}），验证前筛选后 ${picks} 款待人工复核`);
+      return { summary: `${matrixSummaryLine(m.summary)}；验证前筛选后稳妥/可做/待审 ${picks} 款`, version: m.version, destinations: summary.destinations, eligible: all.filter(r=>['稳妥款','可做款','待供应链审查'].includes(r.destination)).map(r=>r.id) };
     },
   });
 
@@ -1168,6 +1457,7 @@ export function registerHandlers(runner, deps) {
   runner.register('competitors.collect', {
     title: '以图搜款补竞品', lane: 'browser',
     async run(ctx) {
+      await prepareSelectionCovers(ctx);
       const ids = ctx.params.selectionIds || repo.listSelections(ctx.job.projectId).map((s) => s.id);
       const done = new Set(ctx.result.done || []);
       let n = 0;
@@ -1194,8 +1484,322 @@ export function registerHandlers(runner, deps) {
         ctx.log(`${sel.styleCode}：${competitors.length} 个相似款，到手价 P50 $${stats.landedP50 ?? '-'}，低于 $15 的卖家 ${stats.cheapSellers ?? 0} 个${stats.crowded ? '（价格空间被挤压）' : ''}`);
         done.add(id);
         ctx.setResult({ done: [...done] });
+        if (n < ids.length) await ctx.sleep(25000 + Math.floor(Math.random() * 5000));
       }
       return { summary: `补了 ${done.size} 款的竞品` };
+    },
+  });
+
+  runner.register('competitors.recall', {
+    title: 'EchoTik 单款多路竞品召回', lane: 'browser',
+    async run(ctx) {
+      const sel = repo.getSelection(ctx.params.selectionId);
+      if (!sel || sel.projectId !== ctx.job.projectId) throw Error('打样款与项目不匹配');
+      const product = repo.getProduct(sel.productId);
+      if (!product || !hasCover(product)) throw Error('请先补齐目标款本地主图');
+      const image = safeJoin(paths.data, product.cover_file);
+      const source = join(paths.data, 'pricing-inputs', sel.id, 'style_tags.json');
+      const cfg = existsSync(source) ? JSON.parse(readFileSync(source,'utf8')) : {};
+      if ((cfg.target_id && String(cfg.target_id)!==String(product.id)) || (cfg.style_code && cfg.style_code!==sel.styleCode)) throw Error('款式配置与目标商品不符');
+      if (!cfg.keywords_en?.length) {
+        const rawTitle = String(product.title || '').toLowerCase();
+        const segs = [...new Set(rawTitle.split(/[,;|]/).map((s) => s.trim()).filter((s) => s.split(/\s+/).length >= 2))];
+        const garmentRe = /\b(dress(es)?|bikini|swimsuit|swimwear|tankini|monokini|one[\s-]?piece|bra|bralette|activewear|leggings?|shorts?|skirts?|skort|pants?|jeans?|trousers?|top|shirt|blouse|sweater|cardigan|hoodie|jacket|coat|vest|pajama|sleepwear|jumpsuit|romper|bodysuit|tights?|lingerie|set)\b/i;
+        const matched = segs.filter((s) => garmentRe.test(s));
+        cfg.keywords_en = matched.length ? matched.slice(0, 4) : (segs.length ? segs.slice(0, 3) : [rawTitle.split(/\s+/).slice(0, 6).join(' ').trim()].filter(Boolean));
+        if (!cfg.keywords_en.length) throw Error('无法从商品标题提取英文检索关键词');
+      }
+      const projCat = repo.getProject(ctx.job.projectId)?.category || '';
+      if (!cfg.category && projCat) cfg.category = projCat;
+      ctx.checkCancel();
+      const {runRecall} = await import('../../scripts/recall-pricing-ego.mjs');
+      const outdir = join(paths.data,'pricing-runs',sel.id,ctx.job.id,'recall-'+Date.now());
+      mkdirSync(outdir,{recursive:true});
+      const tags = join(outdir,'style_tags.json');
+      const axes = product?.tags?.axes || {};
+      const styleSignature = cfg.style_signature && typeof cfg.style_signature === 'object'
+        ? cfg.style_signature
+        : {
+            title: String(product.title || ''),
+            keywords: cfg.keywords_en.join(' '),
+            neckline: axes.neckline?.value || '',
+            sleeve: axes.sleeve?.value || '',
+            silhouette: axes.silhouette?.value || '',
+            length: axes.length?.value || '',
+            motif: axes.motif?.value || '',
+          };
+      writeFileSync(tags, JSON.stringify({ ...cfg, style_signature: styleSignature, target_id: product.id, style_code: sel.styleCode, source_image: image }), { flag: 'wx' });
+      const poolInput = ctx.params.poolInput ? resolve(ctx.params.poolInput) : null;
+      if (poolInput) {
+        const dataRoot = resolve(paths.data);
+        if (!poolInput.startsWith(dataRoot + sep)) throw Error('本地召回池必须位于项目data目录内');
+        ctx.log(`${sel.styleCode} 复用本地多路候选池，不重复调用Ego搜索`);
+      } else ctx.log(`${sel.styleCode} 原款优先融合召回：自带原款入池 → 原款销量下方「相似商品」→ 全量以图搜款(最多8页·不导出) → 高销二跳 + ${Math.min(2, cfg.keywords_en.length)} 组核心词补盲`);
+      const allowClaim = Boolean(ctx.params.allowEgoClaim);
+      const recallEgo = allowClaim ? {
+        ...ego,
+        echotikImageSearch: (o) => ego.echotikImageSearch({ ...o, allowClaim: true }),
+        echotikRecallBatch: (o) => ego.echotikRecallBatch({ ...o, allowClaim: true }),
+        echotikRecallPage: (o) => ego.echotikRecallPage({ ...o, allowClaim: true }),
+      } : ego;
+      const targetRow = {
+        product_id: String(product.id),
+        product_name: product.title || '',
+        category: product.category || '',
+        seller: product.shop || '',
+        avg_price: product.price ?? '',
+        real_price: product.price ?? '',
+        total_sale_nd_cnt: product.sales_90d ?? product.sales_30d ?? 0,
+        total_sale_cnt: product.sales_total ?? product.sales_90d ?? product.sales_30d ?? 0,
+        total_sale_gmv_nd_amt: product.gmv_90d ?? product.gmv_30d ?? 0,
+        cover_url: product.cover_url || '',
+      };
+      let status;
+      try {
+        status = await (deps.runRecall || runRecall)(
+          {
+            image, tags, outdir, space: spaceFor(ctx.job), python: config.python.bin, poolInput,
+            targetFirst: ctx.params.targetFirst !== false,
+            targetRow,
+            similarLimit: Number(ctx.params.similarLimit ?? 50),
+            includeImageSearch: ctx.params.includeImageSearch !== false,
+            imagePages: Number(ctx.params.imagePages ?? 8),
+            paceMs: Number(ctx.params.paceMs ?? 25000),
+            jitterMs: Number(ctx.params.jitterMs ?? 5000),
+            restEvery: Number(ctx.params.restEvery ?? 6),
+            restMs: Number(ctx.params.restMs ?? 45000),
+            maxKeywords: Number(ctx.params.maxKeywords ?? 2),
+            maxSeeds: Number(ctx.params.maxSeeds ?? 2),
+          },
+          { ego: recallEgo, sleep: (ms) => ctx.sleep(ms) },
+        );
+      } catch (error) { rethrowBrowser(error); }
+      ctx.checkCancel();
+      if (!status?.complete || status.stopped) throw Error('多路召回未完成');
+      const pool = JSON.parse(readFileSync(join(outdir,'expanded_pool.json'),'utf8'));
+      if (!pool.complete || pool.stopped || !Array.isArray(pool.rows) || !pool.rows.length || pool.n!==pool.rows.length) throw Error('候选池为空或不完整');
+      return {summary:`${sel.styleCode} 召回 ${pool.n} 款（尚未清洗）`,selectionId:sel.id,outdir,count:pool.n};
+    },
+  });
+
+  // 第五步后半段：召回候选池接回原 Python 家族聚合、硬筛、年度补数、清洗、到手价与归因。
+  runner.register('competitors.pricing', {
+    title: '竞品年度补数与原 Python 清洗定价', lane: 'browser',
+    async run(ctx) {
+      const sel = repo.getSelection(ctx.params.selectionId);
+      if (!sel || sel.projectId !== ctx.job.projectId) throw Error('打样款与项目不匹配');
+      const product = repo.getProduct(sel.productId);
+      if (!product || !hasCover(product)) throw Error('请先补齐目标款本地主图');
+      const recallDir = ctx.params.recallDir ? resolve(String(ctx.params.recallDir)) : '';
+      const dataRoot = resolve(paths.data) + sep;
+      const latestPricing = !recallDir ? findLatestPricingWorkdir(paths.data, sel) : '';
+      const effectiveRecallDir = recallDir || (latestPricing ? resolve(latestPricing, '..') : '');
+      if (!effectiveRecallDir || !effectiveRecallDir.startsWith(dataRoot) || !existsSync(join(effectiveRecallDir, 'expanded_pool.json'))) throw Error('缺少本轮召回结果（expanded_pool.json），请先执行「① 多路召回」');
+      const prepared = join(paths.data, 'pricing-inputs', sel.id);
+      mkdirSync(prepared, { recursive: true });
+      const projCat = String(repo.getProject(ctx.job.projectId)?.category || '').trim();
+      const isNonDressProj = Boolean(projCat) && !/连衣裙|礼服|婚纱|伴娘|dress/i.test(projCat);
+      const defaultFormCfg = isNonDressProj
+        ? {
+            allow_non_dress: true,
+            target_category: projCat,
+            global_exclude: [
+              're:\\bkids?\\b', 're:\\bchildren\\b', 're:\\btoddler\\b',
+              're:\\bbaby\\b(?!\\s*doll)', 're:\\binfant\\b',
+              're:\\bcostume\\b', 're:\\bcosplay\\b',
+              're:\\b(necklace|jewelry|bracelet|earrings?)\\s+(set|included)\\b',
+            ],
+            hard_exclude: [],
+            form_rules: [],
+            brand_kw: [],
+            target_name_kw: [],
+          }
+        : { hard_exclude: [], form_rules: [], brand_kw: [], target_name_kw: [] };
+      const formPath = join(prepared, 'form_config.json');
+      const existingForm = existsSync(formPath) ? JSON.parse(readFileSync(formPath, 'utf8')) : null;
+      const isEmptyLegacyForm = existingForm && !(existingForm.form_rules || []).length && !(existingForm.hard_exclude || []).length && !existingForm.allow_non_dress;
+      if (!existingForm || (isNonDressProj && isEmptyLegacyForm)) {
+        writeFileSync(formPath, JSON.stringify(defaultFormCfg, null, 2));
+        ctx.log(`已按「${projCat || '默认'}」品类初始化形态筛选配置 ${formPath}`, 'INFO');
+      }
+      const stylePath = existsSync(join(effectiveRecallDir, 'style_tags.json')) ? join(effectiveRecallDir, 'style_tags.json') : join(prepared, 'style_tags.json');
+      if (!existsSync(stylePath)) {
+        const autoKw = [...new Set(String(product.title || '').toLowerCase().split(/[,;|]/).map((s) => s.trim()).filter((s) => s.split(/\s+/).length >= 2))].slice(0, 4);
+        writeFileSync(stylePath, JSON.stringify({ style_code: sel.styleCode, target_id: product.id, category: projCat, style_signature: flatAxes(product.tags || {}), keywords_en: autoKw, must_have: [] }, null, 2));
+      }
+      const dir = await ensureSkill('echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）', 'echotik-pricing-workflow', join(config.repoDataDir, '5将选出的产品补充一轮竞品数据', 'echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）.zip'));
+      const workDir = join(effectiveRecallDir, 'pricing');
+      mkdirSync(workDir, { recursive: true });
+      const targetImage = safeJoin(paths.data, product.cover_file);
+      const baseDate = ctx.params.baseDate || latestCompleteBaseDate();
+      const paidIds = Array.isArray(ctx.params.paidIds) ? ctx.params.paidIds : String(ctx.params.paidIds || '').split(/[\s,，]+/).filter(Boolean);
+      ctx.log(`${sel.styleCode} 第五步流程（纯 EchoTik · 不导出数据）：多路召回 → 家族聚合 → 形态硬筛 → 直读页面366天总销售额/运费 → 四维骨架清洗 → 定价决策报告`);
+      const out = await runCompetitorPricing({
+        ctx, ego, sel, product, recallDir: effectiveRecallDir, workDir, skillDir: dir, formPath, stylePath, targetImage, baseDate,
+        space: spaceFor(ctx.job), pythonBin: config.python.bin, allowClaim: Boolean(ctx.params.allowEgoClaim),
+        paidIds, verifyTkPdp: false, includeTkSearch: false, includeTrend: Boolean(ctx.params.includeTrend),
+      });
+      const saved = repo.updateSelection(sel.id, {
+        competitors: { ...(sel.competitors?.yearReference ? { yearReference: sel.competitors.yearReference } : {}), ...out.pricing },
+        pricing: { ...sel.pricing, ...(paidIds.length ? { paidIds } : {}), ...(out.suggestPrice != null ? { suggestedPrice: out.suggestPrice } : {}) },
+      });
+      if (saved?.competitors?.workdir !== out.workdir) throw new Error('定价结果写回失败');
+      return { summary: out.summary, workdir: out.workdir, complete: out.complete, suggestPrice: out.suggestPrice, stats: out.pricing.stats };
+    },
+  });
+
+  // 流程 B 增量核验：对清洗后入围的核心/参考竞品低频打开 TK 详情页拿一手现价/划线价/运费/累计已售/高清图，并刷新融合报告
+  runner.register('competitors.tk_verify', {
+    title: 'TK 详情页一手核验与对账（流程B）', lane: 'browser',
+    async run(ctx) {
+      const sel = repo.getSelection(ctx.params.selectionId);
+      if (!sel || sel.projectId !== ctx.job.projectId) throw Error('打样款与项目不匹配');
+      const product = repo.getProduct(sel.productId);
+      const workDir = findLatestPricingWorkdir(paths.data, sel);
+      if (!workDir) throw Error('尚无 366 天定价目录，请先运行「② 366天补数与清洗」');
+      const cleanPath = join(workDir, 'step1_clean.json');
+      if (!existsSync(cleanPath)) throw Error('缺少 step1_clean.json，请先完成 366 天清洗');
+      const clean = JSON.parse(readFileSync(cleanPath, 'utf8'));
+      const shortlist = [
+        ...(clean.anchor || []).map((r) => String(r.id)),
+        ...(clean.degraded_pool || []).slice(0, Number(ctx.params.maxRef || 10)).map((r) => String(r.id)),
+        ...(clean.visual_review_pool || []).slice(0, Number(ctx.params.maxVisual || 6)).map((r) => String(r.id)),
+      ];
+      ctx.log(`${sel.styleCode} 开始流程 B：对入围的 ${shortlist.length} 款执行 TK 详情页低频一手核验（间隔 25 秒防限流，已核验款自动复用）`);
+      const res = await runTkPdpVerification({
+        ctx, ego, workDir, targetId: String(sel.productId), ids: shortlist,
+        space: spaceFor(ctx.job), allowClaim: Boolean(ctx.params.allowEgoClaim),
+        paceMs: Number(ctx.params.paceMs ?? 25_000), maxItems: Number(ctx.params.maxItems ?? 18),
+      });
+      const dir = await ensureSkill('echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）', 'echotik-pricing-workflow', join(config.repoDataDir, '5将选出的产品补充一轮竞品数据', 'echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）.zip'));
+      const recallDir = resolve(workDir, '..');
+      const prepared = join(paths.data, 'pricing-inputs', sel.id);
+      const stylePath = existsSync(join(recallDir, 'style_tags.json')) ? join(recallDir, 'style_tags.json') : join(prepared, 'style_tags.json');
+      const targetImage = existsSync(join(workDir, 'images', `${sel.productId}.webp`)) ? join(workDir, 'images', `${sel.productId}.webp`) : (hasCover(product) ? safeJoin(paths.data, product.cover_file) : '');
+      const reports = await generatePricingReports({
+        workDir, skillDir: dir, pythonBin: config.python.bin, styleCode: sel.styleCode, productTitle: product?.cn_name || product?.title || sel.styleCode,
+        targetId: String(sel.productId), targetImage, stylePath, ctx,
+      });
+      return { summary: `TK 详情页核验完成：新抓 ${res.fetched}、复用 ${res.reused}、失败 ${res.failed}；已刷新融合定价决策报告`, ...res, reports };
+    },
+  });
+
+  // 本地回放重算（0 次网络请求）：复用已落盘 366 天断点，支持补填已出收款锚点 --paid-ids，重出宽表、清洗、到手价与两份 HTML 报告
+  runner.register('competitors.replay', {
+    title: '第五步本地回放重算与出报告（0重爬）', lane: 'python',
+    async run(ctx) {
+      const sel = repo.getSelection(ctx.params.selectionId);
+      if (!sel || sel.projectId !== ctx.job.projectId) throw Error('打样款与项目不匹配');
+      const product = repo.getProduct(sel.productId);
+      const workDir = findLatestPricingWorkdir(paths.data, sel);
+      if (!workDir) throw Error('该款尚无已落盘的 366 天缓存（longwindow.json），请先执行年度补数');
+      const recallDir = resolve(workDir, '..');
+      const prepared = join(paths.data, 'pricing-inputs', sel.id);
+      const formPath = join(prepared, 'form_config.json');
+      const stylePath = existsSync(join(recallDir, 'style_tags.json')) ? join(recallDir, 'style_tags.json') : join(prepared, 'style_tags.json');
+      const dir = await ensureSkill('echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）', 'echotik-pricing-workflow', join(config.repoDataDir, '5将选出的产品补充一轮竞品数据', 'echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）.zip'));
+      const lwPath = join(workDir, 'longwindow.json');
+      const lw = JSON.parse(readFileSync(lwPath, 'utf8'));
+      let spikeFixed = 0;
+      for (const r of lw.rows || []) {
+        const tv = r.trend_validation || {};
+        if (tv.overview_q != null && tv.daily_sum != null) {
+          const rq = resolveYearQuantity(tv.daily_sum, tv.overview_q, tv.overview_display || r.year_overview?.salesDisplay || '');
+          if (rq.spikeDetected) spikeFixed += 1;
+          r.q = rq.q; r.q366 = rq.q;
+          r.trend_note = rq.spikeDetected ? `日趋势累计 ${tv.daily_sum} 含跳变，已按概览 ${rq.q} 对齐` : '';
+          r.trend_validation = { ...tv, q_source: rq.source, spike_detected: rq.spikeDetected };
+        }
+      }
+      writeFileSync(lwPath, JSON.stringify(lw));
+      const paidList = Array.isArray(ctx.params.paidIds) ? ctx.params.paidIds : String(ctx.params.paidIds || '').split(/[\s,，]+/);
+      const win = lw.window_366d || {};
+      const rangeArg = win.start_date && win.end_date ? `${win.start_date.replaceAll('-', '/')}-${win.end_date.replaceAll('-', '/')}` : '';
+      const targetFile = join(workDir, 'images', `${sel.productId}.webp`);
+      const { clean, landed, reports, suggested, competitorRows, stats, cleanPaidIds } = await runPricingCleanAndReport({
+        ctx, workDir, skillDir: dir, pythonBin: config.python.bin, formPath, stylePath,
+        styleCode: sel.styleCode, productTitle: product?.cn_name || product?.title || sel.styleCode,
+        targetId: String(sel.productId), targetFile, product, baseDate: lw.base_date || '', rangeArg, paidIds: paidList, yearRows: lw.rows || [],
+      });
+      repo.updateSelection(sel.id, {
+        competitors: {
+          ...(sel.competitors?.yearReference ? { yearReference: sel.competitors.yearReference } : {}),
+          source: 'echotik-tk-combined',
+          rows: competitorRows,
+          stats,
+          step2: { suggest_price: suggested, landed_p25: landed.landed_p25, landed_p50: landed.landed_p50, landed_p75: landed.landed_p75, n: landed.n, ship_estimate: landed.ship_estimate, annual_avg_price: reports.reportMeta?.champAnnualAvg ?? null, season: reports.reportMeta?.season || null },
+          clean: { counts: clean.counts || {}, degraded_n: (clean.degraded_pool || []).length, observe_n: (clean.observe_pool || []).length },
+          reports: { pricingHtml: Boolean(reports.reportHtmlPath), funnelHtml: Boolean(reports.funnelHtmlPath) },
+          workdir: workDir, jobId: ctx.job.id, collectedAt: new Date().toISOString(),
+        },
+        pricing: { ...sel.pricing, ...(cleanPaidIds.length ? { paidIds: cleanPaidIds } : {}), ...(suggested != null ? { suggestedPrice: suggested } : {}) },
+      });
+      return { summary: `本地回放完成（0网络请求）：${(lw.rows || []).length} 款${spikeFixed ? `，跳变对齐 ${spikeFixed} 款` : ''}，建议价 $${suggested ?? '-'}（全年均价 $${reports.reportMeta?.champAnnualAvg ?? '-'}），已生成融合报告与全漏斗可视化`, workdir: workDir, reports };
+    },
+  });
+
+  runner.register('competitors.year', {
+    title: 'EchoTik 年度竞品单款核验', lane: 'browser',
+    async run(ctx) {
+      const sel = repo.getSelection(ctx.params.selectionId);
+      const id = String(ctx.params.candidateId || '');
+      if (!sel || sel.projectId !== ctx.job.projectId || !/^QYFTK\d+$/.test(sel.styleCode) || !/^\d{10,25}$/.test(id) || id === sel.productId) throw new Error('打样款或候选商品无效');
+      const { start, end } = ctx.params;
+      const prepared = join(paths.data, 'pricing-inputs', sel.id);
+      const input = join(prepared, 'candidates.json');
+      if (!existsSync(input)) throw new JobBlocked('该款尚无原流程预筛资料，不能直接运行年度核验', 'PRICING_INPUT_MISSING');
+      const doc = JSON.parse(readFileSync(input, 'utf8'));
+      const rows = [sel.productId, id].map(pid => {
+        const hits = doc.rows.filter(r => r.id === pid);
+        if (hits.length !== 1) throw new Error('预筛资料中未找到唯一的目标或候选：' + pid);
+        return hits[0];
+      });
+      const dir = await ensureSkill('echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）', 'echotik-pricing-workflow', join(config.repoDataDir, '5将选出的产品补充一轮竞品数据', 'echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）.zip'));
+      const work = join(paths.data, 'pricing-runs', ctx.job.id);
+      const imgdir = join(work, 'images');
+      mkdirSync(imgdir, { recursive: true });
+      for (const pid of [sel.productId, id]) copyFileSync(join(prepared, `${pid}.webp`), join(imgdir, `${pid}.webp`));
+      const form = join(prepared, 'form_config.json'), style = join(prepared, 'style_tags.json');
+      if (!existsSync(form) || !existsSync(style)) throw new Error('缺少原清洗配置');
+      ctx.checkCancel();
+      let captured;
+      try { captured = await ego.echotikYearOverview({ taskSpace: spaceFor(ctx.job), background: true, allowClaim: Boolean(ctx.params.allowEgoClaim), productId: id, start, end, includeTrend: true, signal: ctx.signal }); }
+      catch (error) { rethrowBrowser(error); }
+      ctx.checkCancel();
+      if (captured.productId !== id || captured.start !== start || captured.end !== end) throw new Error('年度采集商品或日期不匹配');
+      const q = parseNumber(captured.salesDisplay), g = parseNumber(captured.gmvUsdDisplay);
+      if (q == null || g == null || q < 0 || g < 0 || !Array.isArray(captured.trend)) throw new Error('缺少可用年度概览或趋势');
+      const daily = captured.trend.filter(r => String(r.legend).includes('日销量'));
+      const dates = new Map(daily.map(r => [r.axis_x, parseNumber(r.axis_y)]));
+      const from = Date.parse(start.replaceAll('/', '-') + 'T00:00:00Z'), to = Date.parse(end.replaceAll('/', '-') + 'T00:00:00Z');
+      const days = (to - from) / 86400000 + 1;
+      if (![366, 367].includes(days) || daily.length !== days || dates.size !== days) throw new Error('年度日销量缺日或重复，拒绝降级写回');
+      for (let day = from; day <= to; day += 86400000) {
+        const v = dates.get(new Date(day).toISOString().slice(0, 10));
+        if (!Number.isFinite(v) || v < 0) throw new Error('年度日销量日期或数值无效');
+      }
+      const bin = config.python.bin;
+      const trend = legacyParse(bin, { action: 'trend', raw: captured.trend });
+      const trendSales = [...dates.values()].reduce((a, b) => a + b, 0);
+      if (trend.daily.length !== days || trend.monthly.reduce((a, b) => a + b.sale_cnt, 0) !== trendSales) throw new Error('原 Python 月聚合与逐日销量不一致');
+      // 只核验一个竞品；目标款主图用于比对，不将目标款的 90 天指标当作年度指标。
+      const { _raw, ...candidate } = rows[1];
+      const enriched = join(work, 'year-enriched.json'), output = join(work, 'step1_clean.json');
+      writeFileSync(enriched, JSON.stringify({ rows: [{ ...candidate, q, gmv: g, q366: q, gmv366: g, sales_trend_monthly: trend.monthly, sales_trend_daily: trend.daily }] }, null, 2));
+      ctx.log(`采得 ${days} 个日销量点，合计 ${trendSales} 件；开始原 Python 清洗（不连接 9222）`);
+      await runPython({ bin, script: join(dir, 'scripts', 'step1_clean.py'), cwd: dir, args: [enriched, output, '--config', form, '--skeleton', style, '--target-id', sel.productId, '--target-img', join(imgdir, `${sel.productId}.webp`), '--imgdir', imgdir], signal: ctx.signal, timeoutMs: 120000, onLine: (l, lv) => ctx.log(l, lv) });
+      const clean = JSON.parse(readFileSync(output, 'utf8'));
+      const audit = csvObjects(readFileSync(join(work, 'step1_clean_log.csv'), 'utf8')).find(r => r['商品ID'] === id);
+      const activeMonths = parseNumber(audit?.['活跃月数']), gateQ = parseNumber(audit?.['适用销量门槛']), gateG = parseNumber(audit?.['适用GMV门槛']);
+      if (!audit || [activeMonths, gateQ, gateG].some(v => v == null)) throw new Error('原清洗没有返回该候选的门槛审计');
+      const classified = [...(clean.degraded_pool || []), ...(clean.anchor || []), ...(clean.skeleton_grade || [])].find(r => r.id === id);
+      const yearReference = { productId: id, title: candidate.name, start, end, salesDisplay: captured.salesDisplay, gmvUsdDisplay: captured.gmvUsdDisplay,
+        trendSales, days, activeMonths, gateQ, gateG, grade: classified?.grade || audit['骨架等级'] || '未入选', reason: classified?.reason || classified?.grade_reason || audit['排除码'] || '',
+        precision: captured.precision, source: captured.source, pricingEligible: false, jobId: ctx.job.id, collectedAt: new Date().toISOString() };
+      ctx.checkCancel();
+      const saved = repo.updateSelection(sel.id, { competitors: { ...(sel.competitors || {}), yearReference } });
+      if (saved?.competitors?.yearReference?.jobId !== ctx.job.id) throw new Error('年度核验结果写回失败');
+      return { summary: `单款年度核验完成：${yearReference.grade}，仅供参考，不参与定价`, yearReference };
     },
   });
 
@@ -1204,6 +1808,12 @@ export function registerHandlers(runner, deps) {
     async run(ctx) {
       const sel = repo.getSelection(ctx.params.selectionId);
       if (!sel) throw new Error('打样名单里没有这款');
+      ctx.checkCancel();
+      ctx.log('预检旧 Python 入口：仅检查依赖和本机9222调试服务；这不是详情页可见推荐路线，也不会解除网站额度限制。');
+      const preflight = await (deps.pricingPythonPreflight || pricingPythonPreflight)({ bin: config.python.bin, signal: ctx.signal });
+      ctx.checkCancel();
+      if (!preflight.ok) { ctx.setResult({ preflight }); throw new JobBlocked(preflight.error, preflight.code); }
+      ctx.log(`Python 预检通过：${preflight.executable}（${preflight.version}），${preflight.browser}；网站登录及权限尚未验证。`);
       const dir = await ensureSkill('echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）', 'echotik-pricing-workflow', join(config.repoDataDir, '5将选出的产品补充一轮竞品数据', 'echotik-pricing-workflow_20261127_fixed(Echotik的采集skill）.zip'));
       const work = join(paths.data, 'pricing-runs', `${sel.styleCode}_${ctx.job.id}`);
       mkdirSync(work, { recursive: true });
@@ -1254,7 +1864,10 @@ export function registerHandlers(runner, deps) {
             ctx.log(`${sel.styleCode} 浏览器取素材失败，只用已有图片：${error.message}`, 'WARN');
           }
         }
-        const videos = Array.isArray(media?.videos?.data) ? media.videos.data : [];
+        if (useBrowser && (media?.videos?.error || media?.videos?.status !== 200 || Number(media?.videos?.code) !== 0 || !Array.isArray(media?.videos?.data))) {
+          throw new Error(`${sel.styleCode} 视频采集失败：${media?.videos?.error || media?.videos?.msg || '未取得有效视频列表'}`);
+        }
+        const videos = media?.videos?.data || [];
         const pageImages = media?.page?.images || [];
         // 详情页已经逐日读过销量的，月销以页面为准，接口趋势不再覆盖
         if (media?.trend?.monthly && Object.keys(media.trend.monthly).length) {
@@ -1276,16 +1889,33 @@ export function registerHandlers(runner, deps) {
         const urls = [...new Set([product.cover_url, ...(product.images || []), ...pageImages].filter((u) => /^https?:/.test(u || '')))].slice(0, Number(ctx.params.maxImages || 16));
         const dir = join(paths.assets, id);
         mkdirSync(dir, { recursive: true });
-        let k = repo.listAssets(id).filter((a) => a.kind === 'tk_image').length;
+        const images = repo.listAssets(id).filter(a => a.kind === 'tk_image');
+        let k = images.length;
+        const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+        const hashes = new Set(), savedUrls = new Set();
+        for (const a of images) {
+          if (!a.localPath || basename(a.localPath) !== a.localPath) continue;
+          const path = join(dir, a.localPath);
+          if (!existsSync(path)) continue;
+          const bytes = readFileSync(path);
+          if (!bytes.length) continue;
+          hashes.add(digest(bytes));
+          savedUrls.add(a.url);
+        }
         for (const url of urls) {
-          const existing = repo.listAssets(id).find((a) => a.kind === 'tk_image' && a.url === url && a.localPath);
-          if (existing) continue;
+          if (savedUrls.has(url)) continue;
           try {
             // 主图用导入时存在主机上的那张（原链接可能已经过期）
             const { buffer, info } = await loadImage(url === product.cover_url && hasCover(product) ? coverRef(product) : url);
-            k += 1;
-            const file = `${sel.styleCode}_${product.id}_ref_${k}.${info.format === 'jpeg' ? 'jpg' : info.format}`;
-            writeFileSync(join(dir, file), buffer);
+            const hash = digest(buffer);
+            if (hashes.has(hash)) continue;
+            let file;
+            do {
+              k += 1;
+              file = `${sel.styleCode}_${product.id}_ref_${k}.${info.format === 'jpeg' ? 'jpg' : info.format}`;
+            } while (existsSync(join(dir, file)));
+            writeFileSync(join(dir, file), buffer, { flag: 'wx' });
+            hashes.add(hash);
             repo.addAsset({ selectionId: id, productId: product.id, kind: 'tk_image', url, localPath: file, label: `TK 参考图 ${k}`, source: 'tk', meta: { width: info.width, height: info.height, bytes: buffer.length } });
           } catch (error) {
             repo.addAsset({ selectionId: id, productId: product.id, kind: 'tk_image', url, label: '下载失败（只保留链接）', source: 'tk', meta: { error: error.message } });

@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import { flatAxes } from './tagging.mjs';
 import { scoreProduct, TIER } from './matching.mjs';
 import { STYLES, SCENES, CROWDS } from './grid.mjs';
+import { resolveCategoryProfile } from './category-profiles.mjs';
 
 export const UNJUDGED = '未看图';
 export const MATRIX_DEFAULTS = {
@@ -28,6 +29,7 @@ export const MATRIX_DEFAULTS = {
   langPriceMin: 150, minElements: 3,
   // ⑥ 六条件 + 阈值 ±20% 体检
   minCount: 10, maxTopShare: 0.5, minLanguage: 3, minLift: 1.5, sensitivity: 0.2,
+  fallbackLimit: 20, // 原规则最终名单为零才兜底；不改 C4/C5 结论
   // 潜力款：近 30 天成交 ≥ potentialGmv；上架 ≥ durableDays 天 = 持久款；更新的要近 30 天占累计 ≥ momentumShare = 冲量新品
   potentialGmv: 500, durableDays: 90, momentumShare: 0.5,
   // ⑦ 格内择优
@@ -39,11 +41,20 @@ export const MATRIX_DEFAULTS = {
 };
 // 和旧漏斗共用的阈值（项目设置里改了价格带，矩阵跟着改）
 const SHARED = ['priceMin', 'priceMax', 'vetoWords'];
-export const matrixParams = (project = {}) => ({
-  ...MATRIX_DEFAULTS,
-  ...Object.fromEntries(SHARED.filter((k) => project.params?.funnel?.[k] != null).map((k) => [k, project.params.funnel[k]])),
-  ...(project.params?.matrix || {}),
-});
+export const matrixParams = (project = {}) => {
+  const profile = resolveCategoryProfile(project);
+  const categoryLabel = String(project.category || profile.label || '').trim() || '连衣裙';
+  const funnelOverrides = Object.fromEntries(SHARED.filter((k) => project.params?.funnel?.[k] != null).map((k) => [k, project.params.funnel[k]]));
+  const matrixOverrides = Object.fromEntries(Object.entries(project.params?.matrix || {}).filter(([, v]) => v != null && v !== ''));
+  return {
+    ...MATRIX_DEFAULTS,
+    ...profile,
+    profileId: profile.id,
+    categoryLabel,
+    ...funnelOverrides,
+    ...matrixOverrides,
+  };
+};
 
 export const LANES = {
   durable: { name: '持久款', rule: '上架 ≥90 天、近 30 天仍成交 ≥ $500：用时间证明了不是一阵风', potential: true },
@@ -180,15 +191,27 @@ export function hardGate(prod = {}, p = MATRIX_DEFAULTS) {
   const doors = {};
   doors.price = price < p.priceMin ? { ok: false, reason: `均价 $${price} 低于 $${p.priceMin}` }
     : price > p.priceMax ? { ok: false, reason: `均价 $${price} 高于 $${p.priceMax}` } : { ok: true, reason: `均价 $${price}` };
+  const isDressProject = p.isDressProject !== false;
   const cat = `${prod.category || ''} ${prod.categories || ''}`;
-  const catHit = NOT_DRESS_CATEGORY.test(cat) && !/连衣裙|dress/i.test(cat) ? `类目是「${String(prod.category || prod.categories).trim()}」`
-    : ['连体裤', '套装', '半身裙'].includes(flat.garment_type) ? `看图是${flat.garment_type}`
-      : NOT_DRESS_TITLE.test(title) ? `标题写了「${NOT_DRESS_TITLE.exec(title)[0].trim()}」` : (prod.grid?.outOfScope || []).find((x) => /童装|学生/.test(x)) || '';
-  doors.category = catHit ? { ok: false, reason: `不是连衣裙：${catHit}` } : { ok: true, reason: '连衣裙' };
+  if (isDressProject) {
+    const catHit = NOT_DRESS_CATEGORY.test(cat) && !/连衣裙|dress/i.test(cat) ? `类目是「${String(prod.category || prod.categories).trim()}」`
+      : ['连体裤', '套装', '半身裙'].includes(flat.garment_type) ? `看图是${flat.garment_type}`
+        : NOT_DRESS_TITLE.test(title) ? `标题写了「${NOT_DRESS_TITLE.exec(title)[0].trim()}」` : (prod.grid?.outOfScope || []).find((x) => /童装|学生/.test(x)) || '';
+    doors.category = catHit ? { ok: false, reason: `不是连衣裙：${catHit}` } : { ok: true, reason: '连衣裙' };
+  } else {
+    const isKidsProj = /童|儿童|校服/i.test(String(p.categoryLabel || ''));
+    const kidsHit = !isKidsProj ? (prod.grid?.outOfScope || []).find((x) => /童装|学生/.test(x)) || '' : '';
+    doors.category = kidsHit ? { ok: false, reason: `类目不符：${kidsHit}` } : { ok: true, reason: p.categoryLabel || '目标品类' };
+  }
   const text = title.replace(FIT_EXEMPT, ' ');
-  const words = (p.vetoWords || []).filter((w) => new RegExp(`\\b${escapeRe(w)}\\b`, 'i').test(text));
-  doors.fit = words.length ? { ok: false, reason: `标题含 ${words.join('/')}（紧身/束腰/修身/戏服类，退货高）` }
-    : p.fitByImage && flat.dress_shape === '贴身包住' ? { ok: false, reason: '看图是贴身包住的版型（紧身类，退货高）' } : { ok: true, reason: '不贴身' };
+  const fitExempt = p.fitGate === 'exempt' || Boolean(p.isFittedCategory);
+  if (fitExempt) {
+    doors.fit = { ok: true, reason: '品类档案豁免贴身门' };
+  } else {
+    const words = (p.vetoWords || []).filter((w) => new RegExp(`\\b${escapeRe(w)}\\b`, 'i').test(text));
+    doors.fit = words.length ? { ok: false, reason: `标题含 ${words.join('/')}（紧身/束腰/修身/戏服类，退货高）` }
+      : p.fitByImage && flat.dress_shape === '贴身包住' ? { ok: false, reason: '看图是贴身包住的版型（紧身类，退货高）' } : { ok: true, reason: '不贴身' };
+  }
   const size = sizeEvidence(prod, p);
   doors.size = size.state === 'none' ? { ok: false, reason: `尺码读不到：${size.by}` } : { ok: true, reason: size.by, unverified: size.state === 'unknown' };
   const cut = Object.values(doors).filter((d) => !d.ok).map((d) => d.reason);
@@ -469,6 +492,88 @@ export function allocateQuota(rows = [], p = MATRIX_DEFAULTS, seed = '') {
   return { directions, formal: formalN, explore: result.chosen.size - formalN, target: p.listTarget, formalSlots: F, exploreSlots: E };
 }
 
+// ---------------------------------------------------------------- 零名单兜底（不改判格结果，不补满正常名单）
+export function applyZeroCandidateFallback(rows, cells, p = MATRIX_DEFAULTS, { products = [], coreAxes = ['length', 'dress_shape', 'texture', 'motif', 'sleeve_length'] } = {}) {
+  const normalCount = rows.filter((r) => ['正式', '探索'].includes(r.quota)).length;
+  const limit = Math.min(20, Math.max(0, Math.floor(Number(p.fallbackLimit) || 0)));
+  const empty = { active: false, limit, normalCount, selected: 0, eligibleCells: 0, formal: 0, explore: 0, directions: [] };
+  if (normalCount || !limit) return empty;
+  const metrics = (c) => {
+    const L = c.G ? c.I / c.G : 0;
+    const c4 = c.H && L ? c.K / c.H / L : 0;
+    const c5 = c.H > 1 && L ? (c.K - c.jLang) / (c.H - 1) / L : 0;
+    const gaps = [c4, c5].map((v) => Math.max(0, 1 - v / p.minLift));
+    return { c4, c5, worstGap: Math.max(...gaps), totalGap: gaps[0] + gaps[1], failed: Object.keys(c.checks).filter((k) => !c.checks[k]) };
+  };
+  const eligible = cells.filter((c) => c.judged && ['C1', 'C2', 'C3', 'C6'].every((k) => c.checks?.[k]) && (!c.checks.C4 || !c.checks.C5))
+    .map((c) => ({ c, ...metrics(c) })).sort((a, b) => a.failed.length - b.failed.length || a.worstGap - b.worstGap || a.totalGap - b.totalGap || a.c.cell.localeCompare(b.c.cell));
+  const byId = new Map(products.map((v) => [v.id, v]));
+  const quality = (r) => {
+    const tags = byId.get(r.id)?.tags || {};
+    const flat = flatAxes(tags);
+    return { known: coreAxes.filter((a) => flat[a]).length, low: coreAxes.filter((a) => tags.axes?.[a] && Number(tags.axes[a].conf) < 0.6).length };
+  };
+  const qualityById = new Map(rows.map((r) => [r.id, quality(r)]));
+  const compare = (a, b) => Number(Boolean(b.potential)) - Number(Boolean(a.potential)) || qualityById.get(b.id).known - qualityById.get(a.id).known || qualityById.get(a.id).low - qualityById.get(b.id).low || b.gmv - a.gmv || String(a.id).localeCompare(String(b.id));
+  const candidates = [];
+  for (const [rank, meta] of eligible.entries()) {
+    const list = rows.filter((r) => r.inPool && r.styleJudged && r.cell3 === meta.c.cell).sort(compare);
+    const take = Math.max(p.pickMin, Math.min(p.pickMax, Math.floor(list.length * p.pickShare)));
+    const shops = new Map();
+    let count = 0;
+    for (const [index, row] of list.entries()) {
+      if (count >= take) break;
+      const shop = shopKey(row);
+      if ((shops.get(shop) || 0) >= p.cellShopCap) continue;
+      candidates.push({ row, meta, cellRank: rank + 1, pickRank: index + 1 });
+      shops.set(shop, (shops.get(shop) || 0) + 1); count += 1;
+    }
+  }
+  candidates.sort((a, b) => a.cellRank - b.cellRank || compare(a.row, b.row));
+  const styles = [...new Set(candidates.map((x) => x.row.style))].map((code) => ({ code, name: styleName(code), best: Math.min(...candidates.filter((x) => x.row.style === code).map((x) => x.cellRank)), available: candidates.filter((x) => x.row.style === code && (slotOf(x.row, p) === 'formal' || x.row.potential)).length }))
+    .sort((a, b) => a.best - b.best || a.code.localeCompare(b.code));
+  const exploreSlots = Math.round(limit * p.exploreShare), formalSlots = limit - exploreSlots;
+  const fill = (enabled) => {
+    const on = new Set(enabled.map((d) => d.code)), chosen = [], shops = new Map(), elements = new Map();
+    const take = (x, slot) => {
+      const r = x.row, shop = shopKey(r);
+      if (!on.has(r.style) || chosen.some((v) => v.row.id === r.id) || (shops.get(shop) || 0) >= p.shopCap || (r.element && (elements.get(r.element) || 0) >= p.sameElementCap)) return;
+      chosen.push({ ...x, slot }); shops.set(shop, (shops.get(shop) || 0) + 1);
+      if (r.element) elements.set(r.element, (elements.get(r.element) || 0) + 1);
+    };
+    const formal = candidates.filter((x) => slotOf(x.row, p) === 'formal');
+    const explore = candidates.filter((x) => slotOf(x.row, p) === 'explore' && x.row.potential);
+    const count = (slot) => chosen.filter((x) => x.slot === slot).length;
+    for (const d of enabled) for (const x of formal) {
+      if (count('正式') >= formalSlots || chosen.filter((v) => v.row.style === d.code).length >= p.minPerDirection) break;
+      if (x.row.style === d.code) take(x, '正式');
+    }
+    for (const x of formal) { if (count('正式') >= formalSlots) break; take(x, '正式'); }
+    for (const x of explore) { if (count('探索') >= exploreSlots) break; take(x, '探索'); }
+    for (const x of formal) { if (chosen.length >= limit) break; take(x, '正式'); }
+    return chosen;
+  };
+  const disabled = new Set();
+  let enabled = [], chosen = [];
+  for (let i = 0; i <= styles.length; i += 1) {
+    enabled = styles.filter((d) => !disabled.has(d.code) && d.available >= p.minPerDirection).slice(0, p.maxDirections);
+    chosen = fill(enabled);
+    const short = enabled.filter((d) => chosen.filter((x) => x.row.style === d.code).length < p.minPerDirection);
+    if (!short.length) break;
+    short.forEach((d) => disabled.add(d.code));
+  }
+  chosen.sort((a, b) => a.cellRank - b.cellRank || compare(a.row, b.row));
+  for (const [index, x] of chosen.entries()) {
+    x.row.fallback = { rank: index + 1, cellRank: x.cellRank, failed: x.meta.failed, c4: x.meta.c4, c5: x.meta.c5, requiredLift: p.minLift, worstGap: x.meta.worstGap, limit };
+    x.row.quota = x.slot;
+    x.row.quotaNote = '兜底验证款，不代表 C4/C5 达标';
+    x.row.pickRank = x.pickRank;
+    x.row.pickNote = `兜底验证第 ${index + 1} 款，格内第 ${x.pickRank} 名`;
+  }
+  return { ...empty, active: true, selected: chosen.length, eligibleCells: eligible.length, formal: chosen.filter((x) => x.slot === '正式').length, explore: chosen.filter((x) => x.slot === '探索').length,
+    directions: enabled.map((d) => ({ ...d, enabled: true, listed: chosen.filter((x) => x.row.style === d.code).length })) };
+}
+
 // ---------------------------------------------------------------- T9 格 × 品牌
 /** T9：格 × 品牌。每格每品牌命中多少款（语言层、款式层分开）、分数中位、代表款（成交最高的 3 款）。另附品牌侧：每个品牌自己的款按同一判定器落到 S1–S8 的分布。 */
 export function buildT9(rows = [], layers = { lang: [], style: [] }, brandSide = {}) {
@@ -570,12 +675,14 @@ export function buildMatrix({ products = [], brands = [], brandProducts = {}, pa
   // ⑧ 配额（抽签种子 = 这批款和参数，换数据才换签）
   const seed = createHash('sha1').update(JSON.stringify({ ids: pool.map((r) => r.id).sort(), p })).digest('hex').slice(0, 12);
   const quota = allocateQuota(rows, p, seed);
+  const fallback = applyZeroCandidateFallback(rows, cells, p, { products, coreAxes });
   // 每行一个状态
   const cellBy = new Map(cells.map((c) => [c.cell, c]));
   for (const r of rows) {
     const c = cellBy.get(r.cell3);
     if (!r.inPool) { r.status = 'cut'; r.reason = r.gate.cut.join('；'); }
     else if (!r.styleJudged) { r.status = 'unjudged'; r.reason = `风格${UNJUDGED}，不进 264 格（猜是 ${r.styleGuess}）：跑看图打标后重建矩阵`; }
+    else if (r.fallback) { r.status = 'candidate'; r.reason = `兜底验证款 #${r.fallback.rank}：原规则零候选，所在格未过 ${r.fallback.failed.join('/')}（C4 ${r.fallback.c4.toFixed(2)}倍、C5 ${r.fallback.c5.toFixed(2)}倍，要求 ${p.minLift}倍）；仅放行进入第4步，后续检查照常`; }
     else if (!c?.opportunity) { r.status = 'idle'; r.reason = `所在格不是机会格（没过 ${(c?.failed || []).map((k) => `${k} ${CHECKS[k].name}`).join('、')}）：款留在库里，下季够条件不用重新落格`; }
     else if (r.quota === '正式' || r.quota === '探索') { r.status = 'candidate'; r.reason = `${r.quota === '探索' ? '探索位' : '正式位'} · ${LANES[r.lane].name} · lang_k ${r.langK} · ${r.pickNote}`; }
     else if (r.pick === '备选') { r.status = 'reserve'; r.reason = `格内备选（${r.pickNote}，是潜力款）：留给人看，可以在第 1 轮人工放行${slotOf(r, p) === 'explore' ? `；探索位没抽到：${r.quotaNote}` : ''}`; }
@@ -621,11 +728,13 @@ export function buildMatrix({ products = [], brands = [], brandProducts = {}, pa
     occupied: cells.filter((c) => c.judged).length, cells3: CROWDS.length * SCENES.length * STYLES.length,
     opportunities: judge.opportunities.length, watch: judge.watch.length, checksPassed: judge.passed,
     oppRows: rows.filter((r) => r.pick).length, picked: rows.filter((r) => r.pick === '入选').length, reserve: rows.filter((r) => r.pick === '备选').length,
-    candidates: cands.length, formal: quota.formal, explore: quota.explore, listTarget: p.listTarget, candidateLanes: laneCount(cands),
-    directions: quota.directions.filter((d) => d.enabled).map((d) => `${d.code} ${d.name}`),
+    candidates: cands.length, normalCandidates: fallback.normalCount, fallbackCandidates: fallback.selected,
+    formal: quota.formal, explore: quota.explore, fallbackFormal: fallback.formal, fallbackExplore: fallback.explore,
+    listTarget: p.listTarget, candidateLanes: laneCount(cands),
+    directions: (fallback.active ? fallback.directions : quota.directions).filter((d) => d.enabled).map((d) => `${d.code} ${d.name}`),
     quotaOut: count('quota'), idle: count('idle'), out: count('out'), reserveLeft: count('reserve'),
     gmvBasis: [...new Set(rows.map((r) => r.gmvBasis))],
   };
   const version = createHash('sha1').update(JSON.stringify({ p, rows: rows.map((r) => [r.id, r.cell3, r.gmv, r.langK || 0, r.lane, r.status]), brands: t9.brands.map((b) => b.id) })).digest('hex').slice(0, 10);
-  return { rows, dropped: clean.dropped, dupGroups: clean.dupGroups, ledger: clean.ledger, layers, cells, proj, styleScene, t9, judge, quota, gates, summary, version, params: p, matches };
+  return { rows, dropped: clean.dropped, dupGroups: clean.dupGroups, ledger: clean.ledger, layers, cells, proj, styleScene, t9, judge, quota, gates, summary, fallback, version, params: p, matches };
 }

@@ -50,10 +50,10 @@ export function loadConfig(env = process.env) {
     echotik: {
       base: (env.ECHOTIK_BASE || 'https://echotik.live').replace(/\/$/, ''),
       region: env.ECHOTIK_REGION || 'US',
-      paceMs: num(env.ECHOTIK_PACE_MS, 1000),
+      paceMs: num(env.ECHOTIK_PACE_MS, 5000),
       // 每查完这么多页整体休息一下（按账号算，不按窗口算）
-      pagesPerRest: num(env.ECHOTIK_PAGES_PER_REST, 20),
-      restMs: num(env.ECHOTIK_REST_MS, 60_000),
+      pagesPerRest: num(env.ECHOTIK_PAGES_PER_REST, 10),
+      restMs: num(env.ECHOTIK_REST_MS, 25_000),
       // 详情页 UI 采集（echotik.detail）：每批几款（一批一个 ego-browser 进程）、批间休息（±20% 抖动）、
       // 每款超时、区间最长天数（工具包核验过 183 天）
       detail: {
@@ -111,6 +111,32 @@ export function loadConfig(env = process.env) {
       // 元/百万 tokens，只用来做花费预估；本地模型填 0，界面改为估时间
       priceIn: num(env.LLM_PRICE_IN, 0.8),
       priceOut: num(env.LLM_PRICE_OUT, 8),
+    },
+    // 步骤 1「找新品牌」三路 AI 联网搜索（Tavily / Exa / Perplexity & 豆包联网 & 博查）
+    aiSearch: {
+      tavily: {
+        apiKey: String(env.TAVILY_API_KEY || '').trim(),
+        baseUrl: (env.TAVILY_BASE_URL || 'https://api.tavily.com/search').replace(/\/$/, ''),
+      },
+      exa: {
+        apiKey: String(env.EXA_API_KEY || '').trim(),
+        baseUrl: (env.EXA_BASE_URL || 'https://api.exa.ai').replace(/\/$/, ''),
+      },
+      perplexity: {
+        apiKey: String(env.PERPLEXITY_API_KEY || '').trim(),
+        baseUrl: (env.PERPLEXITY_BASE_URL || 'https://api.perplexity.ai').replace(/\/$/, ''),
+        model: String(env.PERPLEXITY_MODEL || 'sonar').trim(),
+      },
+      bocha: {
+        apiKey: String(env.BOCHA_API_KEY || '').trim(),
+        baseUrl: (env.BOCHA_BASE_URL || 'https://api.bochaai.com/v1/web-search').replace(/\/$/, ''),
+      },
+      ark: {
+        apiKey: String(env.ARK_SEARCH_API_KEY || arkKeys[0] || '').trim(),
+        baseUrl: arkBase,
+        model: String(env.ARK_SEARCH_MODEL || '').trim(),
+      },
+      timeoutMs: num(env.AI_SEARCH_TIMEOUT_MS, 45_000),
     },
     // 看图打标的图片：inline = 下载后缩成 JPEG、base64 放进请求（本地模型用这个）；url = 直接给原链接（云端模型自己去取）；
     // host = 下载缩图后传到图床（GEEKAI），把图床链接给模型；auto = LM Studio 原生接口 inline，其余 url

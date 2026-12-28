@@ -4,11 +4,15 @@
 //  - 带 country=US + localization/cart_currency Cookie 锁美元（Shopify Markets 按出口 IP 换币种，国内出口会变成人民币/港币）；
 //  - 畅销排序：products.json 不认 sort_by，读类目页 ?sort_by=best-selling 的商品顺序（主题不同，读不到就不排）；
 //  - 被 Cloudflare / DataDome / Akamai 拦的站不硬闯，记下原因，交给浏览器路线（Ego Lite，真实浏览器 + 主机的网络）。
-import { blockedBy, platformFromHtml, pickDressCollection, isDress, normalizeShopify } from '../domain/brand-catalog.mjs';
+import { blockedBy, platformFromHtml, pickCategoryCollection, isProductForCategory, normalizeShopify } from '../domain/brand-catalog.mjs';
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const US_COOKIES = 'localization=US; cart_currency=USD';
-const COMMON_HANDLES = ['dresses', 'all-dresses', 'womens-dresses', 'shop-dresses', 'dress'];
+const COMMON_HANDLES_BY_CAT = {
+  dress: ['dresses', 'all-dresses', 'womens-dresses', 'shop-dresses', 'dress'],
+  swimwear: ['swimwear', 'swim', 'all-swim', 'bikinis', 'womens-swimwear', 'one-pieces'],
+  sportswear: ['activewear', 'womens-activewear', 'all-activewear', 'sports-bras', 'bras', 'leggings', 'new-arrivals', 'womens'],
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 官网地址 → origin（https://www.example.com）和路径前缀（Zimmermann 的 /us）。 */
@@ -55,9 +59,9 @@ export function createBrandSites({ fetchImpl = fetch, paceMs = 700, timeoutMs = 
    * 识别站点：平台、连衣裙类目（候选列表给人改选）、币种、是不是被拦。
    * 返回 { platform, origin, prefix, collection, collections, currency, sample, blocked, note }。
    */
-  async function probe(url, { signal } = {}) {
+  async function probe(url, { signal, category = 'dress' } = {}) {
     const { origin, prefix } = siteBase(url);
-    const out = { platform: '', origin, prefix, collection: null, collections: [], currency: '', sample: 0, blocked: '', note: '', probedAt: new Date().toISOString() };
+    const out = { platform: '', origin, prefix, category, collection: null, collections: [], currency: '', sample: 0, blocked: '', note: '', probedAt: new Date().toISOString() };
     const test = await get(`${origin}/products.json?limit=1`, { signal });
     const j = asJson(test);
     if (test.status === 200 && Array.isArray(j?.products)) {
@@ -71,19 +75,21 @@ export function createBrandSites({ fetchImpl = fetch, paceMs = 700, timeoutMs = 
         collections.push(...list);
         if (list.length < 250) break;
       }
-      const picked = pickDressCollection(collections);
+      const picked = pickCategoryCollection(collections, category);
       out.collections = picked.candidates;
-      // 用候选里第一个真的能翻到连衣裙的；类目清单关掉了 / 没认出来的，再试几个常见的类目名
+      // 用候选里第一个真的能翻到目标品类商品的；类目清单关掉了 / 没认出来的，再试几个常见的类目名
+      const commonHandles = COMMON_HANDLES_BY_CAT[category] || COMMON_HANDLES_BY_CAT.dress;
       const tries = [...picked.candidates.slice(0, 4)];
-      for (const handle of COMMON_HANDLES) if (!tries.some((c) => c.handle === handle)) tries.push({ handle, title: handle });
-      tries.push({ handle: 'all', title: '全店（按款名筛连衣裙）' });
+      for (const handle of commonHandles) if (!tries.some((c) => c.handle === handle)) tries.push({ handle, title: handle });
+      tries.push({ handle: 'all', title: '全店（按款名筛目标品类）' });
+      const label = category === 'swimwear' ? '泳装' : category === 'sportswear' ? '运动服饰' : '连衣裙';
       for (const c of tries) {
         const r = await get(productsUrl(origin, c.handle, 1), { signal });
         const products = asJson(r)?.products || [];
-        const dresses = products.filter(isDress).length;
-        if (r.status === 200 && dresses >= Math.max(3, products.length * 0.5)) { out.collection = { handle: c.handle, title: c.title, count: c.count ?? null }; out.sample = dresses; break; }
+        const matched = products.filter((p) => isProductForCategory(p, category)).length;
+        if (r.status === 200 && matched >= Math.max(3, products.length * (category === 'dress' ? 0.5 : 0.3))) { out.collection = { handle: c.handle, title: c.title, count: c.count ?? null }; out.sample = matched; break; }
       }
-      if (!out.collection) out.note = '是 Shopify 站，但没找到连衣裙类目：在“站点”里手动填类目 handle';
+      if (!out.collection) out.note = `是 Shopify 站，但没找到${label}类目：在“站点”里手动填类目 handle`;
       if (out.currency && out.currency !== 'USD') out.note = `${out.note ? `${out.note}；` : ''}站点按出口 IP 给的币种是 ${out.currency}，价格不是美元`;
       return out;
     }
@@ -93,7 +99,9 @@ export function createBrandSites({ fetchImpl = fetch, paceMs = 700, timeoutMs = 
     out.blocked = blockedBy(home.status, home.text) || (home.status >= 400 ? `HTTP ${home.status}` : '');
     out.note = out.blocked
       ? `官网拦了服务器直连（${out.blocked}），要走浏览器路线：主机上的 Ego Lite 打开类目页读取`
-      : `不是 Shopify 站（${out.platform || '未知平台'}），要走浏览器路线`;
+      : out.platform === 'shopify'
+        ? `Shopify 站但未开放公开 /products.json（${by || `HTTP ${test.status}`}），要走浏览器路线`
+        : `不是 Shopify 站（${out.platform || '未知平台'}），要走浏览器路线`;
     return out;
   }
 
@@ -101,7 +109,7 @@ export function createBrandSites({ fetchImpl = fetch, paceMs = 700, timeoutMs = 
    * 翻完一个 Shopify 类目：返回 { items（已整理、只留连衣裙）, skipped（非连衣裙款数）, pages }。
    * 被拦（403 / 挑战页 / 429 重试用完）抛 SiteBlocked。
    */
-  async function fetchShopify(site, { maxPages = 40, signal, onPage = () => {} } = {}) {
+  async function fetchShopify(site, { maxPages = 40, signal, onPage = () => {}, category = site.category || 'dress' } = {}) {
     const { origin } = site;
     const handle = site.collection?.handle || 'all';
     const seen = new Map();
@@ -118,7 +126,7 @@ export function createBrandSites({ fetchImpl = fetch, paceMs = 700, timeoutMs = 
       pages = page;
       for (const p of j.products) {
         if (seen.has(p.handle)) continue;
-        if (!isDress(p)) { skipped += 1; continue; }
+        if (!isProductForCategory(p, category)) { skipped += 1; continue; }
         seen.set(p.handle, normalizeShopify(p, { base: site.publicBase || origin, currency: site.currency || 'USD', collection: handle }));
       }
       onPage(page, seen.size);

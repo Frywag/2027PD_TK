@@ -232,5 +232,147 @@
   /** 商品封面：先用存在主机上的那张（Echotik 的封面链接约 24 小时就失效），读不到再用原链接。 */
   TK.coverImg = (p, cls = 'thumb') => (p?.cover_file ? TK.img(`/files/${p.cover_file.split('/').map(encodeURIComponent).join('/')}`, cls, p.cover_url) : TK.img(p?.cover_url, cls));
 
+  const GATE_META = {
+    step3: { no: '①', title: '第 3 步报告审核 · 确认进入第 4 步的款', nextLabel: '进入第 4 步漏斗', analyzeUrl: (pid) => `/api/projects/${pid}/step3/analyze` },
+    step4: { no: '②', title: '第 4 步打样报告审核 · 确认送进第 5 步查竞品的款', nextLabel: '建打样单并跑第 5 步', analyzeUrl: (pid) => `/api/projects/${pid}/step4/analyze?brandId=matrix` },
+    step5: { no: '③', title: '第 5 步定价报告审核 · 确认 Go 款进入第 6 步素材', nextLabel: '进入第 6 步整理素材', analyzeUrl: null },
+  };
+
+  /** 三处闸门开关条（第 3 / 4 / 5 步：人工审核 ⇄ 自动放行）。 */
+  TK.gateSwitchBar = function gateSwitchBar(projectId, gates = {}, onChange) {
+    const cur = { step3: gates.step3 === 'auto' ? 'auto' : 'manual', step4: gates.step4 === 'auto' ? 'auto' : 'manual', step5: gates.step5 === 'auto' ? 'auto' : 'manual' };
+    const allAuto = cur.step3 === 'auto' && cur.step4 === 'auto' && cur.step5 === 'auto';
+    const save = async (patch) => {
+      const next = { ...cur, ...patch };
+      await TK.api(`/api/projects/${projectId}/workflow/gates`, { method: 'PUT', body: { gates: next } });
+      TK.toast(`闸门设置已保存：第3步${next.step3 === 'auto' ? '自动' : '人工'} · 第4步${next.step4 === 'auto' ? '自动' : '人工'} · 第5步${next.step5 === 'auto' ? '自动' : '人工'}`);
+      onChange?.();
+    };
+    const pill = (key, label) => {
+      const isAuto = cur[key] === 'auto';
+      return TK.h(`button.tag.${isAuto ? 'green' : 'orange'}`, {
+        type: 'button',
+        style: { cursor: 'pointer', border: 0 },
+        title: `点击切换${label}：当前为${isAuto ? '自动放行' : '人工审核（停下来等你勾选）'}`,
+        onclick: TK.act(null, () => save({ [key]: isAuto ? 'manual' : 'auto' })),
+      }, `${label}：${isAuto ? '自动放行' : '人工审核'}`);
+    };
+    return TK.h('div.row', { style: { gap: '8px', flexWrap: 'wrap', marginTop: '8px' } },
+      TK.h('span.small.muted', '阶段闸门：'),
+      pill('step3', '第3步'),
+      pill('step4', '第4步'),
+      pill('step5', '第5步'),
+      TK.h('button.btn.small.ghost', {
+        type: 'button',
+        onclick: TK.act(null, () => save(allAuto ? { step3: 'manual', step4: 'manual', step5: 'manual' } : { step3: 'auto', step4: 'auto', step5: 'auto' })),
+      }, allAuto ? '切回全部人工审核' : '一键切全自动'));
+  };
+
+  /**
+   * 阶段审核闸门面板：当流程停在 waiting_approval 时展示报告链接、AI 摘要与逐款勾选列表。
+   * onlyGate 指定 'step3' | 'step4' | 'step5' 时，仅在当前闸门匹配该步骤时展示。
+   */
+  TK.mountGatePanel = async function mountGatePanel(container, { projectId = TK.projectId(), onlyGate = '', onChange } = {}) {
+    if (!container || !projectId) return null;
+    let data;
+    try { data = await TK.api(`/api/projects/${projectId}/workflow/gate-items`); } catch { container.classList.add('hidden'); return null; }
+    const flow = data?.flow;
+    const gate = flow?.status === 'waiting_approval' ? (flow.gate || data.gate) : '';
+    if (!gate || (onlyGate && gate !== onlyGate)) {
+      container.classList.add('hidden');
+      container.replaceChildren();
+      return data;
+    }
+    const meta = GATE_META[gate] || { no: '', title: `阶段审核（${gate}）`, nextLabel: '确认并继续' };
+    const items = Array.isArray(data.items) ? data.items : [];
+    const selected = new Set(items.filter((x) => x.checked !== false).map((x) => String(x.id)));
+    const ai = data.aiAnalysis;
+
+    const btnConfirm = TK.h('button.btn.primary', { type: 'button' }, '');
+    const countLabel = TK.h('span.small.muted', '');
+    const syncBtn = () => {
+      const n = selected.size;
+      countLabel.textContent = `已选 ${n} / ${items.length} 款`;
+      btnConfirm.textContent = gate === 'step5' && n === 0 ? '本轮 0 款 Go，结束流程' : `确认选中 ${n} 款，${meta.nextLabel} →`;
+      btnConfirm.disabled = gate !== 'step5' && n === 0;
+    };
+    btnConfirm.onclick = TK.act(btnConfirm, async () => {
+      const ids = items.map((x) => String(x.id)).filter((id) => selected.has(id));
+      await TK.api(`/api/projects/${projectId}/workflow/approve`, { method: 'POST', body: { gate, approvedIds: ids } });
+      TK.toast(ids.length ? `已放行 ${ids.length} 款，流程继续推进` : '已确认本轮 0 款 Go，流程结束');
+      onChange?.();
+    });
+
+    const checkboxes = [];
+    const listBox = TK.h('div.col', { style: { gap: '6px', maxHeight: '360px', overflowY: 'auto', marginTop: '10px' } },
+      items.length ? items.map((item) => {
+        const id = String(item.id);
+        const cb = TK.h('input', {
+          type: 'checkbox',
+          checked: selected.has(id),
+          onchange: () => { if (cb.checked) selected.add(id); else selected.delete(id); syncBtn(); },
+        });
+        checkboxes.push({ cb, id, item });
+        return TK.h('div.row', {
+          style: {
+            padding: '8px 10px', borderRadius: '10px', background: 'var(--fill-soft)',
+            alignItems: 'center', gap: '10px', flexWrap: 'wrap',
+          },
+        },
+        cb,
+        item.cover_file || item.cover_url ? TK.coverImg(item, 'thumb') : null,
+        TK.h('div.grow', { style: { minWidth: '180px' } },
+          TK.h('div.row.small', { style: { gap: '6px' } },
+            item.code ? TK.h('b', item.code) : null,
+            item.url ? TK.h('a', { href: item.url, target: '_blank', rel: 'noreferrer' }, String(item.title || id).slice(0, 72)) : TK.h('b', String(item.title || id).slice(0, 72)),
+            item.tag ? TK.h(`span.tag.${item.tag === 'No-Go' ? 'red' : /(稳妥|正式|Go|已出报告)/.test(item.tag) ? 'green' : 'blue'}`, item.tag) : null),
+          TK.h('div.small.muted', `${item.price != null ? TK.money(item.price) : ''}${item.gmv != null ? ` · 30天 ${TK.money(item.gmv)}` : ''}${item.sub ? ` · ${item.sub}` : ''}`)),
+        item.reportUrl ? TK.h('div.row', { style: { gap: '4px' } },
+          TK.h('a.btn.small', { href: item.reportUrl, target: '_blank', rel: 'noreferrer' }, '看定价报告'),
+          item.xlsxUrl ? TK.h('a.btn.small.ghost', { href: item.xlsxUrl }, 'Excel') : null) : null);
+      }) : [TK.h('div.empty', '当前闸门暂无可勾选款项')]);
+    syncBtn();
+
+    const aiBox = ai?.summary ? TK.h('div.notice.blue', { style: { marginTop: '10px' } },
+      TK.h('div.row.small', { style: { marginBottom: '4px' } },
+        TK.h('b', 'AI 报告分析摘要'),
+        TK.h('span.tag', ai.source === 'llm' ? `本地大模型 · ${ai.model || ''}` : '规则引擎摘要'),
+        ai.generatedAt ? TK.h('span.muted', TK.time(ai.generatedAt)) : null),
+      TK.h('p', { style: { margin: '4px 0 0', fontSize: '13px', lineHeight: '1.6' } }, ai.summary),
+      Array.isArray(ai.highlights) && ai.highlights.length ? TK.h('ul.small', { style: { margin: '6px 0 0', paddingLeft: '1.2em' } }, ai.highlights.slice(0, 4).map((x) => TK.h('li', x))) : null,
+      Array.isArray(ai.risks) && ai.risks.length ? TK.h('div.small', { style: { marginTop: '6px', color: 'var(--orange-text)' } }, `风险提示：${ai.risks.slice(0, 3).join('；')}`) : null) : null;
+
+    container.classList.remove('hidden');
+    container.replaceChildren(
+      TK.h('header',
+        TK.h('div',
+          TK.h('div.row', TK.h('span.state.blocked', `待你审核 · 闸门 ${meta.no}`), TK.h('h2', { style: { margin: 0 } }, meta.title)),
+          TK.h('p', flow.message || '先看报告与 AI 分析，再勾选要进入下一轮的款。')),
+        TK.h('div.actions',
+          data.reportUrl ? TK.h('a.btn.small.primary', { href: data.reportUrl, target: '_blank', rel: 'noreferrer' }, '查看完整报告') : null,
+          data.xlsxUrl ? TK.h('a.btn.small', { href: data.xlsxUrl }, '导出 Excel') : null,
+          meta.analyzeUrl ? TK.h('button.btn.small', {
+            type: 'button',
+            onclick: TK.act(null, async () => {
+              const r = await TK.api(meta.analyzeUrl(projectId), { method: 'POST', body: { force: true } });
+              TK.toast(`AI 分析已更新（${r.analysis?.source === 'llm' ? '本地大模型' : '规则引擎'}）`);
+              TK.mountGatePanel(container, { projectId, onlyGate, onChange });
+            }),
+          }, ai ? '重算 AI 分析' : '生成 AI 分析') : null)),
+      TK.gateSwitchBar(projectId, data.gates, () => {
+        TK.mountGatePanel(container, { projectId, onlyGate, onChange });
+        onChange?.();
+      }),
+      aiBox,
+      TK.h('div.row', { style: { marginTop: '12px', gap: '8px', flexWrap: 'wrap' } },
+        TK.h('button.btn.small.ghost', { type: 'button', onclick: () => { checkboxes.forEach(({ cb, id }) => { cb.checked = true; selected.add(id); }); syncBtn(); } }, '全选'),
+        TK.h('button.btn.small.ghost', { type: 'button', onclick: () => { checkboxes.forEach(({ cb, id }) => { cb.checked = false; selected.delete(id); }); syncBtn(); } }, '全不选'),
+        countLabel,
+        TK.h('span.grow'),
+        btnConfirm),
+      listBox);
+    return data;
+  };
+
   window.TK = TK;
 })();

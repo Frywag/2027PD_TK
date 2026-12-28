@@ -100,7 +100,7 @@ export const CATEGORIES = {
     en: "women's clothing (activewear, denim, knitwear, loungewear, intimates, plus size, everyday apparel)" },
   accessories: { label: '服饰配件', threshold: 80, minCount: 10, unit: '款', library: false, keep: () => true,
     en: "women's fashion accessories (jewelry, handbags, travel bags, hats, hair accessories, sunglasses, socks and hosiery)" },
-  swim: { label: '泳装', threshold: 100, minCount: 10, unit: '款', library: false, keep: (p) => !MENS_KIDS.test(`${p.title} ${p.product_type || ''}`),
+  swim: { label: '泳装', threshold: 100, minCount: 10, unit: '款', library: true, keep: (p) => !MENS_KIDS.test(`${p.title} ${p.product_type || ''}`),
     en: "women's swimwear (bikinis, one-pieces, cover-ups)" },
   holiday: { label: '节日用品（非服装）', threshold: 30, minCount: 10, unit: '款', library: false, keep: () => true,
     en: 'non-apparel holiday and seasonal products (Christmas trees, ornaments, holiday and Halloween decor, party supplies, gift wrap)' },
@@ -124,7 +124,20 @@ export function categoryItems(category, products = [], { base = '', currency = '
   return products.filter((p) => isRealProduct(p) && cat.keep(p)).map((p) => normalizeShopify(p, { base, currency })).filter((i) => i.regularPrice >= 1);
 }
 
-export const DEFAULT_DISCOVER = { ageMin: 25, ageMax: 45, count: 30, minDresses: 15, sources: ['pool', 'model'], browser: true, recheckDays: 14, category: 'dresses', thresholds: {} };
+export const DEFAULT_DISCOVER = {
+  ageMin: 25,
+  ageMax: 45,
+  count: 30,
+  minDresses: 15,
+  sources: ['pool', 'model'],
+  browser: true,
+  recheckDays: 14,
+  category: 'dresses',
+  thresholds: {},
+  query: '',
+  seedBrands: '',
+  schedule: { enabled: false, intervalDays: 7, time: '10:00', lastRunAt: '' },
+};
 
 /** 候选的结论。 */
 export const VERDICTS = {

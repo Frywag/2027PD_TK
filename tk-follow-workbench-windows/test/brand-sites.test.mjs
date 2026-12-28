@@ -227,12 +227,12 @@ test('浏览器路线：Ego 读类目页（翻页、只认连衣裙）、Shopify
   const { brand: walled } = await api('/api/brands', { name: 'Walled Garden', url: 'https://walled.example.com', medianPrice: 300, status: 'target' });
   const { brand: shopBrand } = await api('/api/brands', { name: 'Demo Atelier', url: 'https://shop.example.com', medianPrice: 260, status: 'target' });
 
-  // 被拦、没有已知类目页：跳过并说明；填了类目页地址后走浏览器路线
+  // 直连被拦且没有已知类目页：自动降级走浏览器路线（1 不行自动用 2）；人工填类目页后改用指定地址
   await api('/api/brands/collect', { brandIds: [walled.id] });
   await settle();
   let b = (await api('/api/brands')).brands.find((x) => x.id === walled.id);
-  assert.equal(b.lastRun.status, 'blocked');
-  assert.match(b.meta.site.note, /填连衣裙类目页地址/);
+  assert.equal(b.lastRun.status, 'done');
+  assert.equal(egoCalls.at(-1).payload.url, 'https://walled.example.com/');
   await assert.rejects(api(`/api/brands/${walled.id}/site`, { listUrl: 'not a url' }, 'PUT'), (e) => e.status === 400);
   const saved = await api(`/api/brands/${walled.id}/site`, { listUrl: 'https://walled.example.com/dresses/', pageParam: 'page', pages: 5 }, 'PUT');
   assert.equal(saved.brand.meta.site.route, 'browser');

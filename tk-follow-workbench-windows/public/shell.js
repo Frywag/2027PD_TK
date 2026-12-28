@@ -102,6 +102,7 @@
       else set('shEgo', '', 'Ego Lite 未检查');
       document.getElementById('shWake').hidden = s.egoOk !== false;
       set('shJobs', s.blocked ? 'bad' : s.jobsRunning ? 'ok' : '', s.blocked ? `${s.blocked} 个任务待处理` : s.jobsRunning ? `${s.jobsRunning} 个任务运行中` : '任务空闲');
+      if (s.blocked) scanBlocked();
       const diag = document.getElementById('shDiag');
       diag.hidden = !s.anomalies;
       if (s.anomalies) set('shDiag', 'warn', `${s.anomalies} 项异常`);
@@ -131,6 +132,60 @@
   const report = (payload) => { if (reports++ >= 20) return; fetch('/api/diag/client', { method: 'POST', keepalive: true, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ page: location.pathname, ...payload }) }).catch(() => {}); };
   window.addEventListener('error', (e) => { if (e.message) report({ type: 'error', message: e.message, source: `${e.filename}:${e.lineno}` }); });
   window.addEventListener('unhandledrejection', (e) => { const m = String(e.reason?.message || e.reason || ''); if (!/Failed to fetch|需要登录/.test(m)) report({ type: 'rejection', message: m }); });
+  // ---- 任务因登录墙 / 验证 / 配额 / 窗口被占用停下时，弹窗提示人工接管，并支持一键继续 ----
+  const BLOCK_INFO = {
+    ECHOTIK_LOGIN_REQUIRED: ['需要你接管 Ego Lite：EchoTik 登录已失效', 'Ego Lite 窗口已自动切到 echotik.live 登录页；任务停在当前断点，不会丢进度。'],
+    ECHOTIK_CAPTCHA: ['需要你接管 Ego Lite：出现人机验证', '请在 Ego Lite 窗口里完成验证，然后点下面的按钮继续。'],
+    ECHOTIK_RATE_LIMITED: ['需要你接管 Ego Lite：访问频次受限', '请稍等片刻，确认 Ego Lite 里页面恢复后点下面的按钮继续。'],
+    ECHOTIK_QUOTA: ['需要你接管 Ego Lite：访问配额不足', '确认 Ego Lite 的 EchoTik 配额恢复后点下面的按钮继续。'],
+    USER_CONTROL: ['需要你接管 Ego Lite：窗口正被人工占用', '后台任务已让出窗口，不会再抢操作；用完后点下面的按钮继续。'],
+  };
+  const BLOCK_RE = /ECHOTIK_LOGIN_REQUIRED|ECHOTIK_CAPTCHA|ECHOTIK_RATE_LIMITED|ECHOTIK_QUOTA|USER_CONTROL/;
+  const shownBlock = new Set();
+  let scanningBlocked = false;
+  const blockedCode = (job) => (String(job && (job.message || job.error) || '').match(BLOCK_RE) || [''])[0];
+  function showBlockedModal(job) {
+    if (!job || shownBlock.has(job.id)) return;
+    shownBlock.add(job.id);
+    const code = blockedCode(job);
+    const info = BLOCK_INFO[code] || ['任务已停下，需要你处理', '按提示处理完后点下面的按钮，任务会从断点继续。'];
+    const total = Number(job.total) || 0, prog = Number(job.progress) || 0;
+    const m = window.TK.modal(info[0], (() => {
+      const resume = h('button.btn.primary', { type: 'button', onclick: async (e) => {
+        const btn = e.currentTarget; btn.disabled = true;
+        try {
+          await api(`/api/jobs/${encodeURIComponent(job.id)}/resume`, { method: 'POST' });
+          window.TK.toast(code === 'ECHOTIK_LOGIN_REQUIRED' ? '已重新排队，任务从断点继续' : '已重新排队，任务从断点继续');
+          m.close();
+        } catch (error) { window.TK.fail(error); btn.disabled = false; }
+      } }, code === 'ECHOTIK_LOGIN_REQUIRED' ? '已登录，继续' : '已处理，继续');
+      const steps = code === 'ECHOTIK_LOGIN_REQUIRED'
+        ? ['打开主机上的 Ego Lite 窗口 —— 已自动停在 echotik.live 登录页。', '在该窗口登录 EchoTik（同一账号只能在一处登录，不要在其他浏览器重复登录）。', '回到本页点「已登录，继续」，任务会从当前断点自动接着跑。']
+        : [code === 'USER_CONTROL' ? '先完成你正在 Ego Lite 窗口里做的事，不要再操作该窗口。' : '按上面的提示在 Ego Lite 窗口里处理完问题。', '回到本页点「已处理，继续」，任务会从当前断点接着跑。'];
+      return h('div', { style: { display: 'grid', gap: '14px' } },
+        h('div.notice.red', h('b', info[1]), h('div.small', { style: { marginTop: '8px', lineHeight: 1.6 } },
+          `${job.title || '后台任务'}${total ? `（进度 ${prog}/${total}）` : ''}`, h('br'), String(job.message || job.error || '').slice(0, 300))),
+        h('ol.small', { style: { paddingLeft: '20px', margin: 0, lineHeight: 1.8, display: 'grid', gap: '2px' } }, steps.map((t) => h('li', t))),
+        h('div.row', resume, h('button.btn', { type: 'button', onclick: () => m.close() }, '稍后处理'), h('a.small', { href: `/jobs.html?id=${encodeURIComponent(job.id)}` }, '看任务日志')));
+    })(), { width: 'min(640px, 100%)' });
+    try {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) { const ac = new Ctx(); const o = ac.createOscillator(); const g = ac.createGain(); o.type = 'sine'; o.frequency.value = 880; g.gain.value = 0.05; o.connect(g); g.connect(ac.destination); o.start(); o.stop(ac.currentTime + 0.22); setTimeout(() => ac.close().catch(() => {}), 600); }
+    } catch { /* 浏览器阻止自动播放时忽略 */ }
+  }
+  function scanBlocked() {
+    if (scanningBlocked) return;
+    scanningBlocked = true;
+    api('/api/jobs?status=blocked&limit=10').then(({ jobs = [] }) => {
+      const cutoff = Date.now() - 72 * 3600 * 1000; // 历史遗留的旧阻塞任务不再重复弹窗
+      const fresh = jobs.filter((j) => !shownBlock.has(j.id) && (!j.createdAt || Date.parse(j.createdAt) >= cutoff));
+      const job = fresh.find((j) => BLOCK_RE.test(String(j.message || j.error || ''))) || fresh[0];
+      if (job) showBlockedModal(job);
+    }).catch(() => {}).finally(() => { scanningBlocked = false; });
+  }
+  window.TK.live((e) => {
+    if (e.kind === 'job' && e.status === 'blocked') api(`/api/jobs/${encodeURIComponent(e.id)}`).then((d) => { if (d.job) showBlockedModal(d.job); }).catch(() => {});
+  });
   check();
   setInterval(check, 8000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) check(); });

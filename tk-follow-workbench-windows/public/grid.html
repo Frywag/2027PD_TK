@@ -71,8 +71,19 @@ td.ck.yes{color:var(--green-text)}
       <h1>格子矩阵</h1>
       <p class="lead">矩阵版筛选（规则 v1.2）：先在「格」上选战场，再回格里挑款。整条链只砍三次——硬门（价格 / 品类 / 贴身词 / 尺码）→ 格内择优 → 配额；落格、语言对照、聚合、判格四步一款都不砍，被判掉的格里每一款都还在库里、标签齐全，下季够条件不用重新落格。</p>
     </div>
-    <div class="actions"><div id="picker"></div><button class="btn primary" id="btnBuild">重建矩阵</button></div>
+    <div class="actions">
+      <div id="picker"></div>
+      <button class="btn" id="btnStep3Ai" title="用本地大模型分析当前矩阵分布与白空间，写入报告顶部">生成 AI 分析</button>
+      <a class="btn" id="btnStep3Report" target="_blank" rel="noreferrer">查看报告</a>
+      <a class="btn" id="btnStep3Html">导出 HTML</a>
+      <a class="btn" id="btnStep3Xlsx">导出 Excel</a>
+      <button class="btn primary" id="btnBuild">重建矩阵</button>
+    </div>
   </header>
+
+  <section class="block hidden" id="gateBox"></section>
+
+  <section class="block hidden" id="tuneBox"></section>
 
   <section class="block" id="overview"><div class="empty">加载中…</div></section>
 
@@ -125,7 +136,7 @@ const s = (v) => (v == null ? '–' : String(v));   // h() 会吞掉数字 0
 const pct = (v) => (v == null ? '–' : `${Math.round(v * 100)}%`);
 const STYLE_COLORS = { S1: '77 124 138', S2: '193 136 63', S3: '180 85 63', S4: '207 111 134', S5: '63 95 125', S6: '79 143 107', S7: '138 115 80', S8: '109 122 74' };
 const TONE = { candidate: 'green', quota: 'orange', reserve: 'orange', out: '', idle: '', unjudged: 'blue', cut: 'red', dropped: 'red' };
-const statusTag = (x) => h(`span.tag${TONE[x.status] ? `.${TONE[x.status]}` : ''}`, { title: x.reason || '' }, config.matrix.status[x.status] || x.status);
+const statusTag = (x) => h(`span.tag${x.fallback ? '.orange' : TONE[x.status] ? `.${TONE[x.status]}` : ''}`, { title: x.reason || '' }, x.fallback ? '兜底验证款' : config.matrix.status[x.status] || x.status);
 const cellName = (k) => k.replaceAll('|', ' · ');
 
 async function load() {
@@ -133,6 +144,21 @@ async function load() {
   if (!pid) return;
   config = config || await api('/api/config');
   data = await api(`/api/projects/${pid}/grid`);
+  const hasMatrix = Boolean(data?.matrix?.cells);
+  for (const [id, url] of [
+    ['btnStep3Report', `/api/projects/${pid}/step3/report`],
+    ['btnStep3Html', `/api/projects/${pid}/step3/report?download=1`],
+    ['btnStep3Xlsx', `/api/projects/${pid}/step3/export.xlsx`],
+  ]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.href = hasMatrix ? url : '#';
+    el.style.pointerEvents = hasMatrix ? '' : 'none';
+    el.style.opacity = hasMatrix ? '' : '0.45';
+  }
+  const aiBtn = document.getElementById('btnStep3Ai');
+  if (aiBtn) aiBtn.disabled = !hasMatrix;
+  TK.mountGatePanel(document.getElementById('gateBox'), { projectId: pid, onlyGate: 'step3', onChange: () => load().catch(fail) });
   render();
 }
 
@@ -158,6 +184,7 @@ function renderOverview(m) {
   const ov = document.getElementById('overview');
   const sm = m.summary;
   const P = m.params;
+  renderTuneBox(m);
   const f = (n, label, sub, cut) => h(`div.f${cut ? '.cut' : ''}`, h('b', s(n)), label, sub ? h('small', ` ${sub}`) : null);
   const ar = (t) => h('span.ar', t || '→');
   const d = sm.doorCut || {};
@@ -166,7 +193,7 @@ function renderOverview(m) {
     f(sm.pool, '过硬门', `砍 ${sm.gateCut}：价格 ${d.price} · 品类 ${d.category} · 贴身 ${d.fit} · 尺码 ${d.size}`), ar(),
     f(sm.placed, '落进 264 格', `未看图 ${sm.unjudged}`), ar(), f(sm.lang, '带语言', `lang_k 最高 ${sm.langKMax}`), ar(),
     f(sm.opportunities, '机会格', `观察格 ${sm.watch} · 判了 ${sm.occupied} 格`), ar('✂'), f(sm.picked, '格内入选', `备选 ${sm.reserve}`), ar('✂'),
-    f(sm.candidates, '名单', `正式 ${sm.formal} · 探索 ${sm.explore}（目标 ${sm.listTarget}）`));
+    f(sm.candidates, '名单', sm.fallbackCandidates ? `正常0 · 兜底验证 ${sm.fallbackCandidates}（上限20）` : `正式 ${sm.formal} · 探索 ${sm.explore}（目标 ${sm.listTarget}）`));
   const ck = config.matrix.checks;
   const cks = h('div.cks', Object.keys(ck).map((k) => h(`span${k === 'C5' ? '.hard' : ''}`, { title: ck[k].rule }, `${k} ${ck[k].name} `, h('b', s(sm.checksPassed?.[k] ?? 0)), ` / ${sm.occupied} 格`)));
   const L = m.layers;
@@ -180,6 +207,7 @@ function renderOverview(m) {
     h('header', h('div', h('h2', '这一版矩阵'), h('p', `版本 ${m.version} · ${TK.time(m.builtAt)} 建 · 264 格里 ${sm.occupied} 格有货 · 三次砍款（✂）：硬门、格内择优、配额，其余步骤只加列`)),
       h('div.actions', h('a.btn.small', { href: `/funnel.html?project=${TK.projectId()}` }, '看名单 →'))),
     flow, basis,
+    sm.fallbackCandidates ? h('div.notice.orange', `原规则候选为0，启用兜底验证 ${sm.fallbackCandidates} 款（老款 ${sm.fallbackFormal} / 探索 ${sm.fallbackExplore}，最多20款）。C4/C5未通过结论保持不变，仅进入第4步继续验证，不自动加入打样名单。`) : null,
     h('p.small', h('b', '六条各过几格'), '（判格，不判款；C5 一般最狠）'), cks, c5,
     h('p.small', h('b', '上架时间两条路'), `：上架 ≥ ${P.durableDays} 天的款要证明还在卖（近 30 天 ≥ $${P.potentialGmv}，持久款），可以进正式位；${P.durableDays} 天内的款要证明在起量（近 30 天 ≥ $${P.potentialGmv} 且占累计一半以上，冲量新品），只进探索位（名单的 ${Math.round(P.exploreShare * 100)}%），首测 30 天替它补持久性证据。`),
     h('p.small.muted', `过硬门的款：${lanes(sm.lanes)}；名单里：${lanes(sm.candidateLanes)}。`,
@@ -191,6 +219,67 @@ function renderOverview(m) {
       L.noProfile.length ? `；还没有设计语言的 ${L.noProfile.length} 个：${L.noProfile.map((b) => b.name).join('、')}（到步骤 1 打标、算语言）` : '', '。')].filter(Boolean));
 }
 const gate = (title, list) => h('div', h('h3', title), list.map((g) => h('p', h(`span.tag.${g.ok ? 'green' : 'orange'}`, g.ok ? '过' : '注意'), ' ', h('b', g.name), ` ${typeof g.value === 'number' && g.value <= 1 && /率|占比|覆盖/.test(g.name) ? pct(g.value) : s(g.value)}（${g.rule}）`, h('br'), g.detail)));
+
+function renderTuneBox(m) {
+  const box = document.getElementById('tuneBox');
+  if (!box) return;
+  const pid = TK.projectId();
+  if (!pid || !m?.params) { box.classList.add('hidden'); return; }
+  const P = m.params;
+  const sm = m.summary || {};
+  const langPct = sm.placed ? `${((sm.lang / sm.placed) * 100).toFixed(1)}%` : '0%';
+  const numIn = (id, val, w = '68px', step = '1') => h('input', { id, type: 'number', step, value: val ?? '', style: { width: w, padding: '4px 6px', fontSize: '12px' } });
+  const iPmin = numIn('tmPmin', P.priceMin, '62px');
+  const iPmax = numIn('tmPmax', P.priceMax, '62px');
+  const iLang = numIn('tmLang', P.langPriceMin, '66px');
+  const iMinEl = numIn('tmMinEl', P.minElements, '54px');
+  const iMinCnt = numIn('tmMinCnt', P.minCount, '54px');
+  const iMinLang = numIn('tmMinLang', P.minLanguage, '54px');
+  const iLift = numIn('tmLift', P.minLift, '58px', '0.1');
+  const iTop = numIn('tmTop', P.maxTopShare, '58px', '0.05');
+  const iFit = h('input', { id: 'tmFit', type: 'checkbox', checked: Boolean(P.fitByImage) });
+  const btn = h('button.btn.small.primary', { type: 'button' }, '保存并重跑矩阵');
+  btn.onclick = act(btn, async () => {
+    const { project } = await api(`/api/projects/${pid}`);
+    const prevParams = project.params || {};
+    const num = (el, fallback) => (el.value === '' ? fallback : Number(el.value));
+    const nextParams = {
+      ...prevParams,
+      funnel: { ...(prevParams.funnel || {}), priceMin: num(iPmin, P.priceMin), priceMax: num(iPmax, P.priceMax) },
+      matrix: {
+        ...(prevParams.matrix || {}),
+        langPriceMin: num(iLang, P.langPriceMin),
+        minElements: num(iMinEl, P.minElements),
+        minCount: num(iMinCnt, P.minCount),
+        minLanguage: num(iMinLang, P.minLanguage),
+        minLift: num(iLift, P.minLift),
+        maxTopShare: num(iTop, P.maxTopShare),
+        fitByImage: Boolean(iFit.checked),
+      },
+    };
+    await api(`/api/projects/${pid}`, { method: 'PUT', body: { params: nextParams } });
+    await TK.runJob('matrix.build', { projectId: pid });
+    TK.toast('已保存参数并排队重跑矩阵，完成后本页自动刷新');
+  });
+  box.classList.remove('hidden');
+  box.replaceChildren(
+    h('div.row', { style: { flexWrap: 'wrap', gap: '8px', alignItems: 'center' } },
+      h('b', { style: { fontSize: '13px' } }, '矩阵参数（人工可调）'),
+      h('span.tag.blue', `带语言 ${sm.lang}/${sm.placed}（${langPct}）`),
+      h('span.tag', `机会格 ${sm.opportunities} · 观察 ${sm.watch}`),
+      h('span.tag', `C1:${sm.checksPassed?.C1 ?? 0} C2:${sm.checksPassed?.C2 ?? 0} C3:${sm.checksPassed?.C3 ?? 0} C4:${sm.checksPassed?.C4 ?? 0} C5:${sm.checksPassed?.C5 ?? 0} C6:${sm.checksPassed?.C6 ?? 0}`),
+      h('span.grow'),
+      btn),
+    h('div.row', { style: { flexWrap: 'wrap', gap: '10px', marginTop: '10px', fontSize: '12px' } },
+      h('label.inline', '价格带 $', iPmin, '–', iPmax),
+      h('label.inline', '语言层门槛 $', iLang),
+      h('label.inline', '最少元素', iMinEl),
+      h('label.inline', 'C1款数 ≥', iMinCnt),
+      h('label.inline', 'C3带语言 ≥', iMinLang),
+      h('label.inline', 'C4/C5倍数 ≥', iLift),
+      h('label.inline', 'C2集中度 <', iTop),
+      h('label.inline', iFit, '看图贴身出局')));
+}
 
 // 判定顺序是 孕期 → 大码 → 标准码，展示时标准码在前
 function displayCrowds() { return [...config.grid.crowds.map((c) => c.key)].reverse(); }
@@ -396,7 +485,7 @@ async function openRows(q, label) {
       return h('div.card', TK.coverImg(p, 'x'), h('div.body',
         h('a', { href: p.url, target: '_blank', rel: 'noreferrer' }, (p.title || x.id).slice(0, 60)),
         h('span', `${TK.money(x.price)} · 近 30 天 ${TK.money(x.gmv)}${x.gmvBasis === '7d' ? '（7 天折算）' : ''}${x.listedDays != null ? ` · 上架 ${x.listedDays} 天` : ''}`),
-        h('div.chips', statusTag(x), x.quota && x.quota !== '落选' ? h(`span.tag.${x.quota === '探索' ? 'violet' : 'green'}`, `${x.quota}位`) : null,
+        h('div.chips', statusTag(x), x.quota && x.quota !== '落选' ? h(`span.tag.${x.fallback ? 'orange' : x.quota === '探索' ? 'violet' : 'green'}`, `${x.fallback ? '兜底·' : ''}${x.quota === '正式' && x.fallback ? '老款' : x.quota}位`) : null,
           h('span.tag', x.style === config.matrix.unjudged ? `${config.matrix.unjudged}（猜 ${x.styleGuess}）` : x.style),
           x.inPool ? h(`span.tag${x.langK ? '.green' : ''}`, { title: x.lang?.best ? `${x.lang.best.name} ${x.lang.best.tier}：${(x.lang.best.elements || []).join('、')}` : '' }, `lang_k ${s(x.langK || 0)}${x.lang?.best ? ` · ${x.lang.best.name}` : ''}`) : null,
           x.lane && x.inPool ? h(`span.tag${ln[x.lane]?.potential ? '.blue' : ''}`, { title: ln[x.lane]?.rule || '' }, ln[x.lane]?.name || x.lane) : null,
@@ -422,6 +511,13 @@ document.getElementById('m3dMetric').onchange = () => data?.matrix?.cells && ren
 document.getElementById('m3dFocus').onchange = () => data?.matrix?.cells && renderMatrix3d(data.matrix);
 document.getElementById('m3dReset').onclick = () => viz?.reset();
 document.getElementById('btnBuild').onclick = act(document.getElementById('btnBuild'), () => TK.runJob('matrix.build'));
+document.getElementById('btnStep3Ai').onclick = act(document.getElementById('btnStep3Ai'), async () => {
+  const pid = TK.projectId();
+  if (!pid) return;
+  const r = await api(`/api/projects/${pid}/step3/analyze`, { method: 'POST', body: { force: true } });
+  TK.toast(`第 3 步 AI 分析已写入报告（${r.analysis?.source === 'llm' ? '本地大模型' : '规则摘要'}），点「查看报告」可看`);
+  TK.mountGatePanel(document.getElementById('gateBox'), { projectId: pid, onlyGate: 'step3', onChange: () => load().catch(fail) });
+});
 window.addEventListener('tk:project', () => load().catch(fail));
 TK.onLive((e) => e.kind === 'job' && e.projectId === TK.projectId() && e.status === 'done' && ['matrix.build', 'grid.assign'].includes(e.type), () => load().catch(fail));
 TK.projectPicker(document.getElementById('picker')).catch(fail);

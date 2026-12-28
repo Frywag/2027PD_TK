@@ -1,7 +1,7 @@
 // 把各部分组装起来：存储、任务、适配层、接口路由。server.mjs 只负责监听端口和退出。
 import http from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, basename, extname } from 'node:path';
+import { join, basename, extname, resolve, sep } from 'node:path';
 import { APP_DIR, SERVICE_NAME, publicConfig } from './config.mjs';
 import { createStore } from './store.mjs';
 import { createRepo } from './repo.mjs';
@@ -9,12 +9,20 @@ import { createAccounts, publicUser, sessionCookie, cookieValue, SESSION_COOKIE 
 import { createMonitor, createDiagLog, createNotifier } from './host/monitor.mjs';
 import { createJobRunner, JOB_STATUS } from './pipeline/jobs.mjs';
 import { registerHandlers, selectionContext, assetFile } from './pipeline/handlers.mjs';
+import { findLatestPricingWorkdir, findLatestRecallDir, loadPricingReportInput } from './pipeline/competitor-pricing.mjs';
+import { buildCombinedPricingReport, buildStep5PricingXlsx, buildStep5Model } from './pipeline/pricing-report.mjs';
+import { buildStep3GridReport, buildStep3Xlsx, buildStep4FunnelReport, buildStep4Xlsx } from './pipeline/stage-reports.mjs';
+import { generateStep3Analysis, generateStep4Analysis, generateStep5Analysis } from './pipeline/report-analysis.mjs';
 import { STEPS, CHAIN, JOB_STEP, projectSteps, detailParamsFor, DETAIL_PARAM_DEFAULTS } from './pipeline/steps.mjs';
 import { createEgoAdapter } from './providers/ego-adapter.mjs';
 import { validateRange, metricInteger, DETAIL_DATASETS } from './providers/echotik-detail.mjs';
 import { createSeedream, computeSize, RATIOS, QUALITY_SIDE, SeedreamError } from './providers/seedream.mjs';
 import { createLlm } from './providers/llm.mjs';
 import { createImageHost } from './providers/image-host.mjs';
+import { createAiSearch } from './providers/ai-search.mjs';
+import { getApparelCategories, resolveCategoryLabels } from './domain/echotik-categories.mjs';
+import { resolveTaxonomyForProject } from './domain/echotik-taxonomy-map.mjs';
+import { categoryProfilesView } from './domain/category-profiles.mjs';
 import { json, jsonBody, rawBody, parseMultipart, sendFile, serveStatic, HttpError, notFound, badRequest, contentDisposition, safeJoin } from './lib/http.mjs';
 import { imageInfo } from './lib/image-info.mjs';
 import { buildXlsx, zipFiles } from './lib/xlsx.mjs';
@@ -74,6 +82,7 @@ export function createApp(config, overrides = {}) {
   const notify = overrides.notify || createNotifier({ webhook: config.dingtalkWebhook, store });
   const llm = overrides.llm || createLlm(config.llm);
   const imageHost = overrides.imageHost || createImageHost({ ...config.imageHost, store });
+  const aiSearch = overrides.aiSearch || createAiSearch(config.aiSearch || {});
   const seedream = overrides.seedream || createSeedream({ ...config.seedream, legacyFields: process.env.SEEDREAM_LEGACY_FIELDS === '1' });
   let monitor;
   const ego = overrides.ego || createEgoAdapter({
@@ -87,6 +96,159 @@ export function createApp(config, overrides = {}) {
     onFailure: (action, error) => { if (/超时|找不到 ego-browser|ENOENT/.test(error.message)) monitor?.noteFailure(error.message); diag.log('ego-error', { action, error: error.message }, 'WARN'); },
   });
 
+  const DEFAULT_GATES = { step3: 'manual', step4: 'manual', step5: 'manual' };
+  const normalizeGates = (g, mode = '') => {
+    if (mode === 'auto') return { step3: 'auto', step4: 'auto', step5: 'auto' };
+    if (mode === 'gated') return { ...DEFAULT_GATES };
+    const src = g && typeof g === 'object' ? g : {};
+    return {
+      step3: src.step3 === 'auto' ? 'auto' : 'manual',
+      step4: src.step4 === 'auto' ? 'auto' : 'manual',
+      step5: src.step5 === 'auto' ? 'auto' : 'manual',
+    };
+  };
+  const projectGates = (project) => normalizeGates(project?.params?.workflowGates || DEFAULT_GATES);
+
+  async function ensureStep3Analysis(project, { force = false } = {}) {
+    const cur = project?.stepState?.reportAnalysis?.step3;
+    if (cur && !force) return cur;
+    const mData = repo.getMatrix(project.id);
+    if (!mData || !mData.cells) return null;
+    const matrix = { data: mData, rows: repo.listMatrixRows(project.id) };
+    const products = repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    const brands = repo.listBrands();
+    const analysis = await generateStep3Analysis({ project, matrix, products, brands, llm });
+    const prev = repo.getProject(project.id)?.stepState?.reportAnalysis || {};
+    repo.setStepState(project.id, 'reportAnalysis', { ...prev, step3: analysis });
+    return analysis;
+  }
+
+  async function ensureStep4Analysis(project, brandId = MATRIX_BRAND, { force = false } = {}) {
+    const cur = project?.stepState?.reportAnalysis?.step4;
+    if (cur && cur.brandId === brandId && !force) return cur;
+    const { list, summary, selections } = loadEnrichedFunnel(project, brandId, { fullProduct: true });
+    const products = repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    const analysis = await generateStep4Analysis({ project, funnelRows: list, summary, selections, products, llm });
+    const saved = { ...analysis, brandId };
+    const prev = repo.getProject(project.id)?.stepState?.reportAnalysis || {};
+    repo.setStepState(project.id, 'reportAnalysis', { ...prev, step4: saved });
+    return saved;
+  }
+
+  function readCachedStep5Analysis(workdir) {
+    const p = workdir ? join(workdir, 'ai_analysis.json') : '';
+    if (!p || !existsSync(p)) return null;
+    try { return JSON.parse(readFileSync(p, 'utf8')); } catch { return null; }
+  }
+
+  async function ensureStep5Analysis(sel, { force = false } = {}) {
+    const { workdir, input } = loadSelectionStep5Input(sel);
+    const cached = readCachedStep5Analysis(workdir);
+    if (cached && !force) return cached;
+    const model = buildStep5Model(input);
+    const analysis = await generateStep5Analysis({ model, llm });
+    try { writeFileSync(join(workdir, 'ai_analysis.json'), JSON.stringify(analysis, null, 2), 'utf8'); } catch {}
+    return analysis;
+  }
+
+  function enterStep5ForProducts(project, flow, productIds, actorName) {
+    const at = new Date().toISOString();
+    const prefix = project.params?.styleCodePrefix || 'QYFTK';
+    const refById = new Map((repo.getMatrix(project.id)?.rows || []).map((r) => [String(r.id), r.refBrandId || '']));
+    const selIds = [];
+    for (const pid of productIds) {
+      const existing = repo.getSelectionByProduct(project.id, pid);
+      const sel = existing || repo.createSelection({
+        projectId: project.id, productId: String(pid), brandId: refById.get(String(pid)) || '',
+        createdBy: actorName, styleCodePrefix: prefix, notes: '流程审核通过入选',
+      });
+      if (sel && !selIds.includes(sel.id)) selIds.push(sel.id);
+    }
+    if (!selIds.length) {
+      repo.setStepState(project.id, 'workflow12', {
+        ...flow, status: 'blocked', stage: 'gate.step4', gate: 'step4',
+        message: '未选中任何进入第 5 步的款，请至少勾选 1 款后再确认继续', updatedAt: at,
+      });
+      return null;
+    }
+    const queued = jobs.enqueue('selections.covers', {
+      projectId: project.id, params: { workflow12: true, flowRunId: flow.runId }, createdBy: actorName, dedupe: true,
+    });
+    const nextFlow = {
+      ...flow, status: 'running', stage: 'selections.covers', gate: '', phase: 'step5',
+      selectionIds: selIds, selectionIdx: 0, jobId: queued.id,
+      message: `已确认 ${selIds.length} 款进入第 5 步：补齐主图后开始竞品召回与 366 天核验`, updatedAt: at,
+    };
+    repo.setStepState(project.id, 'workflow12', nextFlow);
+    return { flow: nextFlow, job: queued };
+  }
+
+  function advanceNextStep5OrGate(project, flow, actorName, justFinishedPricingId = '') {
+    const at = new Date().toISOString();
+    const selIds = Array.isArray(flow.selectionIds) && flow.selectionIds.length ? flow.selectionIds : repo.listSelections(project.id).map((s) => s.id);
+    let idx = Math.max(0, Number(flow.selectionIdx) || 0);
+    while (idx < selIds.length) {
+      const sid = selIds[idx];
+      const sel = repo.getSelection(sid);
+      if (!sel) { idx += 1; continue; }
+      const pricingDone = justFinishedPricingId === sid || Boolean(sel.competitors?.reports?.pricingHtml && findLatestPricingWorkdir(paths.data, sel));
+      if (!pricingDone) {
+        const existingRecall = findLatestRecallDir(paths.data, sid);
+        const nextType = existingRecall ? 'competitors.pricing' : 'competitors.recall';
+        const nextParams = existingRecall
+          ? { selectionId: sid, recallDir: existingRecall, allowEgoClaim: true }
+          : { selectionId: sid, allowEgoClaim: true };
+        const queued = jobs.enqueue(nextType, { projectId: project.id, params: { workflow12: true, flowRunId: flow.runId, ...nextParams }, createdBy: actorName, dedupe: true });
+        repo.setStepState(project.id, 'workflow12', {
+          ...flow, status: 'running', stage: nextType, gate: '', phase: 'step5', selectionIds: selIds, selectionIdx: idx, jobId: queued.id,
+          message: `第 5 步（${idx + 1}/${selIds.length} ${sel.styleCode}）：${existingRecall ? '复用召回，开始 366 天补数定价' : '多路召回竞品'}`, updatedAt: at,
+        });
+        return;
+      }
+      idx += 1;
+    }
+    // 全部所选款的第 5 步定价完成 → 检查第 5 步闸门
+    const gates = normalizeGates(flow.gates || projectGates(project));
+    if (gates.step5 === 'manual') {
+      const pauseFlow = {
+        ...flow, status: 'waiting_approval', stage: 'gate.step5', gate: 'step5', phase: 'step5',
+        selectionIds: selIds, selectionIdx: selIds.length, jobId: flow.jobId || '',
+        message: `第 5 步定价决策报告已全部生成（共 ${selIds.length} 款），请查看 C_max 并勾选 Go 的款进入第 6 步素材整理`, updatedAt: at,
+      };
+      repo.setStepState(project.id, 'workflow12', pauseFlow);
+      notify(`【闸门 ③ 待确认】${project.name}：第 5 步 ${selIds.length} 款定价决策报告已生成，请打开工作台勾选 Go 款进入第 6 步。`);
+      return;
+    }
+    advanceNextStep6(project, { ...flow, selectionIds: selIds, selectionIdx: 0, phase: 'step6' }, actorName);
+  }
+
+  function advanceNextStep6(project, flow, actorName, justFinishedAssetsId = '') {
+    const at = new Date().toISOString();
+    const selIds = Array.isArray(flow.selectionIds) ? flow.selectionIds : [];
+    let idx = Math.max(0, Number(flow.selectionIdx) || 0);
+    while (idx < selIds.length) {
+      const sid = selIds[idx];
+      const sel = repo.getSelection(sid);
+      if (!sel) { idx += 1; continue; }
+      const assets = repo.listAssets(sid);
+      const assetsDone = justFinishedAssetsId === sid || (assets.some((a) => a.kind === 'tk_image' && a.localPath) && (assets.some((a) => ['link', 'video'].includes(a.kind)) || sel.status === 'assets-ready'));
+      if (!assetsDone) {
+        const queued = jobs.enqueue('assets.collect', { projectId: project.id, params: { workflow12: true, flowRunId: flow.runId, selectionIds: [sid] }, createdBy: actorName, dedupe: true });
+        repo.setStepState(project.id, 'workflow12', {
+          ...flow, status: 'running', stage: 'assets.collect', gate: '', phase: 'step6', selectionIds: selIds, selectionIdx: idx, jobId: queued.id,
+          message: `第 6 步（${idx + 1}/${selIds.length} ${sel.styleCode}）：整理 TK 图片视频`, updatedAt: at,
+        });
+        return;
+      }
+      idx += 1;
+    }
+    repo.setStepState(project.id, 'workflow12', {
+      ...flow, selectionIds: selIds, selectionIdx: selIds.length, status: 'done', stage: 'complete', gate: '', phase: 'done',
+      message: `第 1～6 步全部完成（共 ${selIds.length} 款已完成竞品定价与 TK 素材整理）`, finishedAt: at, updatedAt: at,
+    });
+    store.event('WORKFLOW12_DONE', `第 1～6 步完成：${project.name}（${selIds.length} 款）`, { projectId: project.id, jobId: flow.jobId || '', actor: actorName });
+  }
+
   const jobs = createJobRunner({
     store,
     lanes: { llm: 2, seedream: config.seedream.concurrency, browser: 1, python: 1, local: 2, web: 1 },
@@ -94,6 +256,203 @@ export function createApp(config, overrides = {}) {
       if (!job) return;
       diag.log('job', { id: job.id, type: job.type, status: job.status, message: job.message, error: job.error }, job.status === 'failed' ? 'WARN' : 'INFO');
       if (job.status === 'blocked') notify(`任务停下等人处理：${job.title} —— ${job.message}`);
+      if (job.params?.workflow12 && job.projectId) {
+        const project = repo.getProject(job.projectId);
+        const flow = project?.stepState?.workflow12;
+        if (!flow || flow.runId !== job.params.flowRunId) return;
+        const at = new Date().toISOString();
+        if (job.status !== 'done') {
+          const status = job.status === 'interrupted' ? 'blocked' : job.status;
+          repo.setStepState(job.projectId, 'workflow12', {
+            ...flow, status, stage: job.type, jobId: job.id,
+            message: job.error || job.message || `「${job.title}」停下，处理后可以继续`, updatedAt: at,
+          });
+          return;
+        }
+        const reused = job.type === 'brand.prepare-language' && job.result?.reuseExisting;
+        const target = flow.verifySelectionId;
+        const full16 = Number(flow.toStep) >= 6 && !target;
+
+        // 全项目第 1～6 步一键推进：1 品牌语言 → 2 榜单/筛选/封面/打标 → 3/4 矩阵与候选 → 补齐主图 → 逐款跑 5 竞品定价 + 6 素材整理
+        if (full16) {
+          const step12Next = reused ? 'matrix.build' : {
+            'brand.prepare-language': 'echotik.collect',
+            'echotik.collect': 'products.filter',
+            'products.filter': 'products.covers',
+            'products.covers': 'products.tag',
+            'products.tag': 'matrix.build',
+          }[job.type];
+          const queueFlowJob = (nextType, nextParams, extraFlow = {}) => {
+            const queued = jobs.enqueue(nextType, { projectId: job.projectId, params: { workflow12: true, flowRunId: flow.runId, ...nextParams }, createdBy: job.createdBy, dedupe: true });
+            repo.setStepState(job.projectId, 'workflow12', {
+              ...flow, ...extraFlow, status: 'running', stage: nextType, jobId: queued.id,
+              message: extraFlow.message || `${job.title} 完成，继续：${queued.title}`, updatedAt: at,
+            });
+            return queued;
+          };
+          if (step12Next) {
+            const params = {};
+            if (step12Next === 'echotik.collect') Object.assign(params, {
+              dateRange: Number(flow.echotik?.dateRange) || 90, perPage: Number(flow.echotik?.perPage) || 50,
+              maxPages: Number(flow.echotik?.maxPages) || 20, chunk: Number(flow.echotik?.chunk) || 4,
+              categoryId: flow.echotik?.categoryId || '842504',
+            });
+            if (step12Next === 'products.covers') params.ids = repo.listProjectProducts(job.projectId).map((p) => p.id);
+            if (step12Next === 'products.tag') params.limit = 100000;
+            queueFlowJob(step12Next, params);
+            return;
+          }
+          if (job.type === 'matrix.build') {
+            const gates = normalizeGates(flow.gates || projectGates(project));
+            const eligible = Array.isArray(job.result?.eligible) ? job.result.eligible : [];
+            const limit = Math.max(1, Number(project.params?.matrix?.listTarget) || 20);
+            const defaultPids = eligible.length ? eligible.slice(0, limit) : repo.listSelections(job.projectId).map((s) => s.productId);
+            if (!defaultPids.length) {
+              repo.setStepState(job.projectId, 'workflow12', {
+                ...flow, status: 'blocked', stage: 'matrix.build', jobId: job.id,
+                message: '第 3～4 步矩阵筛选未产出可验证候选款，请先调整筛选阈值或手动加入打样名单后再继续', updatedAt: at,
+              });
+              return;
+            }
+            if (gates.step3 === 'manual') {
+              repo.setStepState(job.projectId, 'workflow12', {
+                ...flow, status: 'waiting_approval', stage: 'gate.step3', gate: 'step3', jobId: job.id,
+                candidateProductIds: defaultPids,
+                message: `第 3 步格子矩阵已完成（输出 ${defaultPids.length} 款候选），正在补齐 AI 深度分析，请查看报告并勾选进入第 4 步的款`, updatedAt: at,
+              });
+              ensureStep3Analysis(project, { force: true }).then(() => {
+                const cur = repo.getProject(job.projectId)?.stepState?.workflow12;
+                if (cur?.runId === flow.runId && cur.gate === 'step3') {
+                  repo.setStepState(job.projectId, 'workflow12', {
+                    ...cur, message: `第 3 步报告与 AI 深度分析已就绪（${defaultPids.length} 款候选），请查看报告并确认进入第 4 步`, updatedAt: new Date().toISOString(),
+                  });
+                }
+              }).catch(() => {});
+              notify(`【闸门 ① 待确认】${project.name}：第 3 步格子矩阵报告已生成（${defaultPids.length} 款候选），请到工作台查看报告并决定哪些进入第 4 步。`);
+              return;
+            }
+            if (gates.step4 === 'manual') {
+              repo.setStepState(job.projectId, 'workflow12', {
+                ...flow, status: 'waiting_approval', stage: 'gate.step4', gate: 'step4', jobId: job.id,
+                candidateProductIds: defaultPids,
+                message: `第 4 步漏斗筛选已完成（${defaultPids.length} 款候选），正在补齐 AI 评审摘要，请查看打样报告并勾选进入第 5 步的款`, updatedAt: at,
+              });
+              ensureStep4Analysis(project, MATRIX_BRAND, { force: true }).then(() => {
+                const cur = repo.getProject(job.projectId)?.stepState?.workflow12;
+                if (cur?.runId === flow.runId && cur.gate === 'step4') {
+                  repo.setStepState(job.projectId, 'workflow12', {
+                    ...cur, message: `第 4 步打样报告与 AI 评审摘要已就绪（${defaultPids.length} 款），请勾选送进第 5 步查竞品的款`, updatedAt: new Date().toISOString(),
+                  });
+                }
+              }).catch(() => {});
+              notify(`【闸门 ② 待确认】${project.name}：第 4 步打样名单报告已生成（${defaultPids.length} 款），请到工作台勾选要查 366 天竞品的款。`);
+              return;
+            }
+            // 闸门 ①② 均设为自动：后台顺手刷 AI 分析，主线直接进第 5 步
+            ensureStep3Analysis(project, { force: true }).catch(() => {});
+            ensureStep4Analysis(project, MATRIX_BRAND, { force: true }).catch(() => {});
+            enterStep5ForProducts(project, flow, defaultPids, job.createdBy);
+            return;
+          }
+          const selIds = Array.isArray(flow.selectionIds) && flow.selectionIds.length ? flow.selectionIds : repo.listSelections(job.projectId).map((s) => s.id);
+          const idx = Math.max(0, Number(flow.selectionIdx) || 0);
+          if (job.type === 'competitors.recall' && job.result?.outdir && selIds[idx]) {
+            const sel = repo.getSelection(selIds[idx]);
+            queueFlowJob('competitors.pricing', { selectionId: selIds[idx], recallDir: job.result.outdir, allowEgoClaim: true }, { selectionIds: selIds, selectionIdx: idx, recallDir: job.result.outdir, phase: 'step5', message: `第 5 步（${idx + 1}/${selIds.length} ${sel?.styleCode || ''}）：开始 366 天总销售额核验与定价报告` });
+            return;
+          }
+          if (job.type === 'competitors.pricing') {
+            const doneSid = String(job.params?.selectionId || selIds[idx] || '');
+            const doneSel = doneSid ? repo.getSelection(doneSid) : null;
+            if (doneSel) ensureStep5Analysis(doneSel, { force: true }).catch(() => {});
+            advanceNextStep5OrGate(project, { ...flow, selectionIds: selIds, selectionIdx: idx, jobId: job.id }, job.createdBy, doneSid);
+            return;
+          }
+          if (job.type === 'selections.covers') {
+            advanceNextStep5OrGate(project, { ...flow, selectionIds: selIds, selectionIdx: 0, jobId: job.id }, job.createdBy);
+            return;
+          }
+          if (job.type === 'assets.collect') {
+            const doneSid = String(job.params?.selectionIds?.[0] || selIds[idx] || '');
+            advanceNextStep6(project, { ...flow, selectionIds: selIds, selectionIdx: idx, jobId: job.id }, job.createdBy, doneSid);
+            return;
+          }
+          advanceNextStep5OrGate(project, { ...flow, selectionIds: selIds, selectionIdx: idx, jobId: job.id }, job.createdBy);
+          return;
+        }
+
+        const extra = target && {'products.tag':'matrix.build','matrix.build':'selections.covers','selections.covers':'competitors.recall','competitors.recall':'competitors.pricing','competitors.pricing':'assets.collect'}[job.type];
+        if(target && job.type==='matrix.build' && !job.result?.eligible?.includes(repo.getSelection(target)?.productId)) {
+          repo.setStepState(job.projectId,'workflow12',{...flow,status:'blocked',message:'目标款未进入本轮可验证名单，未改变人工审核状态',updatedAt:at}); return;
+        }
+        if(target && job.type==='assets.collect') {
+          const pricing = flow.pricing || {};
+          const ok = Boolean(pricing.complete);
+          const doneMessage = ok
+            ? `前六步完成：建议价 $${pricing.suggestPrice}；${job.result?.summary || '素材采集完成'}`
+            : `素材任务结束；竞品年度清洗或定价未得到有效建议价，已保留结果待核查（${job.result?.summary || '素材采集完成'}）`;
+          repo.setStepState(job.projectId,'workflow12',{...flow,status: ok ? 'done' : 'partial',stage: ok ? 'complete' : 'assets.collect',message: doneMessage,finishedAt:at,updatedAt:at});
+          if (ok) store.event('WORKFLOW12_DONE', `前六步完成：${project.name}`, { projectId: job.projectId, jobId: job.id, actor: job.createdBy });
+          return;
+        }
+        const next = reused ? (target ? 'matrix.build' : null) : extra || {
+          'brand.prepare-language': 'echotik.collect',
+          'echotik.collect': 'products.filter',
+          'products.filter': 'products.covers',
+          'products.covers': 'products.tag',
+        }[job.type];
+        if (next) {
+          const params = { workflow12: true, flowRunId: flow.runId };
+          if(target && extra) Object.assign(params,{selectionId:target,selectionIds:[target]});
+          if (next === 'echotik.collect') Object.assign(params, {
+            dateRange: Number(flow.echotik?.dateRange) || 90, perPage: Number(flow.echotik?.perPage) || 50,
+            maxPages: Number(flow.echotik?.maxPages) || 20, chunk: Number(flow.echotik?.chunk) || 4,
+            categoryId: flow.echotik?.categoryId || '842504',
+          });
+          if (next === 'products.covers') params.ids = repo.listProjectProducts(job.projectId).map((p) => p.id);
+          if (next === 'products.tag') params.limit = 100000;
+          if (next === 'competitors.recall' && flow.poolInput) params.poolInput = flow.poolInput;
+          if (next === 'competitors.pricing') params.recallDir = job.result?.outdir || '';
+          const queued = jobs.enqueue(next, { projectId: job.projectId, params, createdBy: job.createdBy, dedupe: true });
+          repo.setStepState(job.projectId, 'workflow12', {
+            ...flow, status: 'running', stage: next, jobId: queued.id,
+            message: `${job.title} 完成，继续：${queued.title}`, updatedAt: at,
+            ...(job.type === 'competitors.recall' && job.result?.outdir ? { recallDir: job.result.outdir } : {}),
+            ...(job.type === 'competitors.pricing' ? {
+              pricing: {
+                complete: Boolean(job.result?.complete), suggestPrice: job.result?.suggestPrice ?? null, stats: job.result?.stats || null,
+                workdir: job.result?.workdir || '', message: job.message || '',
+              },
+            } : {}),
+          });
+        } else if (job.type === 'products.tag' || reused) {
+          const r = job.result || {};
+          repo.setStepState(job.projectId, 'workflow12', {
+            ...flow, status: 'done', stage: 'complete', jobId: job.id,
+            message: reused
+              ? `第 1、2 步已完成（复用项目已有数据：保留 ${r.kept} 款、已打标 ${r.tagged} 款，未重新采榜）`
+              : '第 1、2 步已完成（已采榜、筛选、存封面并打标）',
+            finishedAt: at, updatedAt: at,
+          });
+          store.event('WORKFLOW12_DONE', `第 1、2 步完成：${project.name}`, { projectId: job.projectId, jobId: job.id, actor: job.createdBy });
+        }
+        return;
+      }
+      if (job.status === 'done' && job.type === 'competitors.recall' && job.params?.autoPricing && job.projectId && job.result?.outdir) {
+        jobs.enqueue('competitors.pricing', {
+          projectId: job.projectId,
+          params: {
+            selectionId: job.params.selectionId,
+            recallDir: job.result.outdir,
+            paidIds: job.params.paidIds || [],
+            verifyTkPdp: Boolean(job.params.verifyTkPdp),
+            includeTkSearch: Boolean(job.params.includeTkSearch),
+            allowEgoClaim: Boolean(job.params.allowEgoClaim),
+          },
+          createdBy: job.createdBy,
+          dedupe: true,
+        });
+      }
       if (job.status === 'done' && job.params?.chain && CHAIN[job.type] && job.projectId) {
         const next = CHAIN[job.type];
         jobs.enqueue(next, { projectId: job.projectId, params: { chain: true, ...(job.params.selectionIds ? { selectionIds: job.params.selectionIds } : {}) }, createdBy: job.createdBy, title: undefined });
@@ -102,8 +461,8 @@ export function createApp(config, overrides = {}) {
   });
   monitor = createMonitor({ ego, store, config, llm, seedream, jobs, imageHost });
   const taxonomies = overrides.taxonomies || createTaxonomyRegistry({ userDir: join(config.dataDir, 'taxonomies') });
-  const projectTaxonomy = (project) => taxonomies.resolve({ id: project?.params?.taxonomy, category: project?.category });
-  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, paths, notify, taxonomies, downloadImage: overrides.downloadImage, brandSites: overrides.brandSites, siteRank: overrides.siteRank });
+  const projectTaxonomy = (project) => resolveTaxonomyForProject(project, taxonomies);
+  const helpers = registerHandlers(jobs, { store, repo, config, ego, llm, seedream, imageHost, aiSearch, paths, notify, taxonomies, downloadImage: overrides.downloadImage, brandSites: overrides.brandSites, siteRank: overrides.siteRank });
 
   // ---------- SSE ----------
   const liveClients = new Set();
@@ -176,12 +535,14 @@ export function createApp(config, overrides = {}) {
     grid: { crowds: CROWDS.map((c) => ({ key: c.key, en: c.en })), dressCodes: DRESS_CODES, envs: ENVS, scenes: SCENES, styles: STYLES },
     funnel: { rounds: ROUNDS, matrixRounds: MATRIX_ROUNDS, defaults: FUNNEL_DEFAULTS },
     matrix: { defaults: MATRIX_DEFAULTS, lanes: LANES, checks: CHECKS, status: MATRIX_STATUS, unjudged: UNJUDGED, brand: MATRIX_BRAND },
+    categoryProfiles: categoryProfilesView(),
     pricing: { defaults: PRICING_DEFAULTS, tailTiers: TAIL_TIERS },
     seedreamOptions: { ratios: Object.keys(RATIOS), qualities: Object.keys(QUALITY_SIDE) },
     promptTemplates: Object.fromEntries(Object.entries(PROMPT_TEMPLATES).map(([k, v]) => [k, v.label])),
     forbiddenRules: FORBIDDEN_RULES, jobStatus: JOB_STATUS, medianThreshold: store.getSetting('brands:medianThreshold', DEFAULT_MEDIAN_THRESHOLD),
     echotikDetail: { defaults: DETAIL_PARAM_DEFAULTS, maxDays: config.echotik.detail.maxDays, batch: config.echotik.detail.batch, restMs: config.echotik.detail.restMs, targets: ['funnel', 'top', 'ids', 'selections'], datasets: DETAIL_DATASETS, statuses: ['complete', 'partial', 'not_collected', 'blocked_auth'] },
   }), { write: false });
+  route('GET', '/api/echotik/categories', () => ({ categories: getApparelCategories() }), { write: false });
   route('GET', '/api/host/status', async (ctx) => {
     if (ctx.query.get('check') === '1') await monitor.checkEgo({ force: true });
     return monitor.status({ fresh: ctx.query.get('check') === '1' });
@@ -228,7 +589,9 @@ export function createApp(config, overrides = {}) {
   }), { write: false });
   route('POST', '/api/projects', async (ctx) => {
     const body = await jsonBody(ctx.req);
-    const brandIds = body.brandIds?.length ? body.brandIds : repo.listBrands().filter((b) => isTarget(b, threshold())).map((b) => b.id);
+    const brandIds = Array.isArray(body.brandIds)
+      ? body.brandIds
+      : repo.listBrands().filter((b) => isTarget(b, threshold())).map((b) => b.id);
     const project = repo.createProject({ ...body, brandIds, params: { echotikDetail: { ...DETAIL_PARAM_DEFAULTS }, ...(body.params || {}) }, createdBy: actor(ctx) });
     store.event('PROJECT_CREATED', project.name, { projectId: project.id, actor: actor(ctx) });
     return { project };
@@ -242,6 +605,238 @@ export function createApp(config, overrides = {}) {
     const body = await jsonBody(ctx.req);
     const allowed = Object.fromEntries(Object.entries(body).filter(([k]) => ['name', 'category', 'notes', 'brandIds', 'params', 'status', 'stepState'].includes(k)));
     return { project: repo.updateProject(ctx.params.id, allowed) };
+  });
+  /** 一键流程启动器（默认 1～2 步；run-steps16 或 toStep=6 时自动从第 1 步跑到第 6 步）。 */
+  async function startWorkflow(ctx, defaultToStep = 2) {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const tx = projectTaxonomy(project);
+    if (!tx) throw badRequest('项目还没有可用的标签库：先去「标签库」创建或选择');
+    const active = store.listJobs({ projectId: project.id, status: 'queued,running,blocked', limit: 200 }).find((j) => j.params?.workflow12);
+    if (active) throw badRequest(`上一轮一键流程还停在「${active.title}」（${JOB_STATUS[active.status] || active.status}），请先处理、继续或取消它`);
+    const fp = project.params?.filter || {};
+    const topN = Math.max(1, Number(fp.topN) || 1000);
+    const flowRunId = `wf_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+    const bodyForCat = await jsonBody(ctx.req);
+    const categoryIds = Array.isArray(bodyForCat.echotikCategoryIds) && bodyForCat.echotikCategoryIds.length
+      ? bodyForCat.echotikCategoryIds.map(String)
+      : (Array.isArray(fp.echotikCategoryIds) && fp.echotikCategoryIds.length
+        ? fp.echotikCategoryIds.map(String)
+        : (fp.echotikCategoryId ? String(fp.echotikCategoryId).split(/[\s,]+/).filter(Boolean) : ['601152', '842504']));
+    const echotik = {
+      dateRange: Number(fp.window) || 90,
+      perPage: 50,
+      maxPages: Math.ceil(topN / 50),
+      chunk: 4,
+      categoryId: categoryIds.join(','),
+      categoryIds,
+      ...(fp.keyword ? { keyword: String(fp.keyword).trim() } : {}),
+    };
+    const verifySelectionId = ctx.query.get('verifySelectionId');
+    if (verifySelectionId && repo.getSelection(verifySelectionId)?.projectId !== project.id) throw badRequest('目标款不属于该项目');
+    const runBody = bodyForCat;
+    if (Array.isArray(runBody.brandIds) && runBody.brandIds.length) {
+      const validIds = runBody.brandIds.filter((id) => repo.getBrand(id));
+      if (validIds.length) repo.updateProject(project.id, { brandIds: validIds });
+    }
+    const freshProject = repo.getProject(project.id);
+    const skipBrandLanguage = Boolean(runBody.skipBrandLanguage ?? freshProject.params?.skipBrandLanguage);
+    if (!(freshProject.brandIds || []).length && !skipBrandLanguage) {
+      throw badRequest('项目还没选品牌：请去品牌库补齐该品类品牌，或在项目设置中开启「先跳过品牌语言，直接跑榜单」');
+    }
+    if (Array.isArray(runBody.echotikCategoryIds) && runBody.echotikCategoryIds.length) {
+      const prevFilter = freshProject.params?.filter || {};
+      repo.updateProject(project.id, {
+        params: {
+          ...(freshProject.params || {}),
+          filter: { ...prevFilter, echotikCategoryIds: categoryIds, echotikCategoryLabel: resolveCategoryLabels(categoryIds).join(' / ') },
+        },
+      });
+    }
+    const toStep = Number(runBody.toStep || ctx.query.get('toStep') || defaultToStep) >= 6 ? 6 : 2;
+    const gates = normalizeGates(runBody.gates || freshProject.params?.workflowGates || DEFAULT_GATES, runBody.mode || '');
+    if (runBody.gates || runBody.mode) {
+      repo.updateProject(project.id, { params: { ...(freshProject.params || {}), workflowGates: gates } });
+    }
+    const rawPoolInput = String(ctx.query.get('poolInput') || runBody.poolInput || '').trim();
+    let poolInput = '';
+    if (rawPoolInput) {
+      poolInput = resolve(rawPoolInput);
+      const dataRoot = resolve(paths.data);
+      if (!poolInput.startsWith(dataRoot + sep) || !existsSync(poolInput)) throw badRequest('本地候选池文件不存在或不在项目 data 目录内');
+    }
+    const isAllAuto = gates.step3 === 'auto' && gates.step4 === 'auto' && gates.step5 === 'auto';
+    const label = toStep >= 6 ? (isAllAuto ? '第 1～6 步（全自动）' : '第 1～6 步（报告闸门审核）') : '第 1～2 步';
+    const startStage = skipBrandLanguage ? 'echotik.collect' : 'brand.prepare-language';
+    const startMsg = skipBrandLanguage
+      ? `启动（${label}）：跳过品牌语言，直接采集 EchoTik 榜单`
+      : `启动（${label}）：检查/补齐品牌设计语言`;
+    const base = { toStep, gates, verifySelectionId, runId: flowRunId, status: 'running', stage: startStage, gate: '', jobId: '', message: startMsg, echotik, ...(skipBrandLanguage ? { skipBrandLanguage: true } : {}), ...(poolInput ? { poolInput } : {}), startedAt: new Date().toISOString(), finishedAt: '', startedBy: actor(ctx) };
+    repo.setStepState(project.id, 'workflow12', base);
+    try {
+      const job = skipBrandLanguage
+        ? jobs.enqueue('echotik.collect', { projectId: project.id, params: { workflow12: true, flowRunId, ...echotik }, createdBy: actor(ctx), dedupe: true })
+        : jobs.enqueue('brand.prepare-language', { projectId: project.id, params: { workflow12: true, flowRunId }, createdBy: actor(ctx), dedupe: true });
+      repo.setStepState(project.id, 'workflow12', { ...base, jobId: job.id });
+      store.event('WORKFLOW12_STARTED', `一键${label}：${project.name}${skipBrandLanguage ? '（跳过品牌语言）' : ''}`, { projectId: project.id, jobId: job.id, actor: actor(ctx) });
+      return { flow: { ...base, jobId: job.id }, job };
+    } catch (error) {
+      repo.setStepState(project.id, 'workflow12', { ...base, status: 'failed', message: error.message, finishedAt: new Date().toISOString() });
+      throw error;
+    }
+  }
+  route('POST', '/api/projects/:id/run-steps12', (ctx) => startWorkflow(ctx, 2));
+  route('POST', '/api/projects/:id/run-steps16', (ctx) => startWorkflow(ctx, 6));
+
+  route('PUT', '/api/projects/:id/workflow/gates', async (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const body = await jsonBody(ctx.req);
+    const gates = normalizeGates(body.gates || body, body.mode || '');
+    repo.updateProject(project.id, { params: { ...(project.params || {}), workflowGates: gates } });
+    const flow = project.stepState?.workflow12;
+    if (flow) repo.setStepState(project.id, 'workflow12', { ...flow, gates, updatedAt: new Date().toISOString() });
+    return { gates };
+  });
+
+  route('GET', '/api/projects/:id/workflow/gate-items', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const flow = project.stepState?.workflow12 || null;
+    const gate = ctx.query.get('gate') || flow?.gate || '';
+    const gates = normalizeGates(flow?.gates || projectGates(project));
+    if (!gate) return { flow, gates, gate: '', items: [] };
+    const products = new Map(repo.listProjectProducts(project.id, { included: null, limit: 100000 }).map((p) => [String(p.id), p]));
+    const brandNames = new Map(repo.listBrands().map((b) => [b.id, b.name]));
+    const mrows = new Map(repo.listMatrixRows(project.id).map((r) => [String(r.id), r]));
+    const sels = repo.listSelections(project.id);
+    const selByPid = new Map(sels.map((s) => [String(s.productId), s]));
+
+    if (gate === 'step3') {
+      const ids = Array.isArray(flow?.candidateProductIds) && flow.candidateProductIds.length
+        ? flow.candidateProductIds
+        : [...mrows.values()].filter((r) => r.status === 'candidate').map((r) => String(r.id));
+      const items = ids.map((pid) => {
+        const p = products.get(String(pid)) || {};
+        const m = mrows.get(String(pid)) || {};
+        return {
+          id: String(pid),
+          title: p.cn_name || p.title || String(pid),
+          url: p.url || '',
+          cover_file: p.cover_file || '',
+          cover_url: p.cover_url || '',
+          price: p.price ?? null,
+          gmv: m.gmv ?? p.gmv_30d ?? null,
+          tag: m.fallback ? `兜底 #${m.fallback.rank}` : (m.quota ? `${m.quota}位` : '候选'),
+          sub: `${brandNames.get(m.refBrandId) || m.lang?.best?.name || '—'} · lang_k=${m.langK || 0} · ${(m.cell3 || '').replaceAll('|', '·')}`,
+          checked: true,
+        };
+      });
+      return { flow, gates, gate, reportUrl: `/api/projects/${project.id}/step3/report`, xlsxUrl: `/api/projects/${project.id}/step3/export.xlsx`, aiAnalysis: project.stepState?.reportAnalysis?.step3 || null, items };
+    }
+    if (gate === 'step4') {
+      const { list } = loadEnrichedFunnel(project, MATRIX_BRAND, { fullProduct: true });
+      const allowed = Array.isArray(flow?.step3ApprovedIds) && flow.step3ApprovedIds.length ? new Set(flow.step3ApprovedIds.map(String)) : null;
+      const kept = new Set(['稳妥款', '可做款', '待供应链审查', '保留']);
+      const rows = list.filter((r) => (allowed ? allowed.has(String(r.productId)) : (kept.has(r.destination) || selByPid.has(String(r.productId)))));
+      const items = rows.slice(0, 30).map((r) => {
+        const p = r.product || products.get(String(r.productId)) || {};
+        const sel = selByPid.get(String(r.productId));
+        return {
+          id: String(r.productId),
+          code: sel?.styleCode || '',
+          title: p.cn_name || p.title || String(r.productId),
+          url: p.url || '',
+          cover_file: p.cover_file || '',
+          cover_url: p.cover_url || '',
+          price: p.price ?? null,
+          gmv: r.matrix?.gmv ?? p.gmv_30d ?? null,
+          tag: r.destination,
+          sub: `${r.matrix?.refBrand || '—'} · ${r.matrix?.element || '—'}${r.matrix?.fallback ? ' · 兜底' : ''}`,
+          checked: true,
+        };
+      });
+      return { flow, gates, gate, reportUrl: `/api/projects/${project.id}/step4/report?brandId=matrix`, xlsxUrl: `/api/projects/${project.id}/step4/export.xlsx?brandId=matrix`, aiAnalysis: project.stepState?.reportAnalysis?.step4 || null, items };
+    }
+    if (gate === 'step5') {
+      const sids = Array.isArray(flow?.selectionIds) && flow.selectionIds.length ? flow.selectionIds : sels.map((s) => s.id);
+      const items = sids.map((sid) => {
+        const sel = repo.getSelection(sid);
+        if (!sel) return null;
+        const p = products.get(String(sel.productId)) || {};
+        const wd = findLatestPricingWorkdir(paths.data, sel);
+        const ai = readCachedStep5Analysis(wd);
+        return {
+          id: sel.id,
+          code: sel.styleCode,
+          title: p.cn_name || p.title || sel.styleCode,
+          url: p.url || '',
+          cover_file: p.cover_file || '',
+          cover_url: p.cover_url || '',
+          price: sel.pricing?.suggestedPrice ?? p.price ?? null,
+          gmv: p.gmv_30d ?? null,
+          tag: sel.pricing?.decision?.go === false ? 'No-Go' : sel.pricing?.decision?.go === true ? 'Go' : (wd ? '已出报告' : '待核验'),
+          sub: `${sel.pricing?.suggestedPrice ? `建议价 $${sel.pricing.suggestedPrice}` : '待定'}${ai?.summary ? ` · ${ai.summary.slice(0, 48)}` : ''}`,
+          reportUrl: wd ? `/api/selections/${sel.id}/pricing/report` : '',
+          xlsxUrl: wd ? `/api/selections/${sel.id}/pricing/export.xlsx` : '',
+          checked: sel.pricing?.decision?.go !== false,
+        };
+      }).filter(Boolean);
+      return { flow, gates, gate, items };
+    }
+    return { flow, gates, gate, items: [] };
+  }, { write: false });
+
+  route('POST', '/api/projects/:id/workflow/approve', async (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const flow = project.stepState?.workflow12;
+    if (!flow) throw badRequest('当前项目还没有启动流程');
+    const body = await jsonBody(ctx.req);
+    const gate = body.gate || flow.gate;
+    if (!['step3', 'step4', 'step5'].includes(gate)) throw badRequest('无效的审核闸门');
+    const gates = body.gates ? normalizeGates(body.gates) : normalizeGates(flow.gates || projectGates(project));
+    if (body.gates) repo.updateProject(project.id, { params: { ...(project.params || {}), workflowGates: gates } });
+    const hasExplicit = Array.isArray(body.approvedIds);
+    const approvedIds = hasExplicit ? body.approvedIds.map(String).filter(Boolean) : [];
+    const at = new Date().toISOString();
+    const who = actor(ctx);
+
+    if (gate === 'step3') {
+      const pids = hasExplicit ? approvedIds : (flow.candidateProductIds || []);
+      if (!pids.length) throw badRequest('请至少勾选 1 款进入第 4 步');
+      const nextFlow = { ...flow, gates, step3ApprovedIds: pids, candidateProductIds: pids, updatedAt: at };
+      if (gates.step4 === 'manual') {
+        const paused = { ...nextFlow, status: 'waiting_approval', stage: 'gate.step4', gate: 'step4', message: `已确认 ${pids.length} 款进入第 4 步，正在生成第 4 步 AI 评审摘要，请查看打样报告并确认送进第 5 步的款` };
+        repo.setStepState(project.id, 'workflow12', paused);
+        ensureStep4Analysis(project, MATRIX_BRAND, { force: true }).then(() => {
+          const cur = repo.getProject(project.id)?.stepState?.workflow12;
+          if (cur?.runId === flow.runId && cur.gate === 'step4') {
+            repo.setStepState(project.id, 'workflow12', { ...cur, message: `第 4 步打样报告与 AI 评审摘要已就绪（${pids.length} 款），请勾选送进第 5 步查竞品的款`, updatedAt: new Date().toISOString() });
+          }
+        }).catch(() => {});
+        return { flow: paused };
+      }
+      ensureStep4Analysis(project, MATRIX_BRAND, { force: true }).catch(() => {});
+      const started = enterStep5ForProducts(project, nextFlow, pids, who);
+      return { flow: started?.flow || nextFlow, job: started?.job || null };
+    }
+
+    if (gate === 'step4') {
+      const pids = hasExplicit ? approvedIds : (flow.step3ApprovedIds || flow.candidateProductIds || []);
+      if (!pids.length) throw badRequest('请至少勾选 1 款进入第 5 步竞品定价');
+      const started = enterStep5ForProducts(project, { ...flow, gates }, pids, who);
+      return { flow: started?.flow || flow, job: started?.job || null };
+    }
+
+    if (gate === 'step5') {
+      const sids = hasExplicit ? approvedIds : (flow.selectionIds || []);
+      if (!sids.length) {
+        const doneFlow = { ...flow, gates, status: 'done', stage: 'complete', gate: '', message: '第 5 步复核完成：本轮 0 款 Go，未进入第 6 步素材整理', finishedAt: at, updatedAt: at };
+        repo.setStepState(project.id, 'workflow12', doneFlow);
+        return { flow: doneFlow };
+      }
+      const nextFlow = { ...flow, gates, selectionIds: sids, selectionIdx: 0, phase: 'step6', gate: '', status: 'running', updatedAt: at };
+      advanceNextStep6(project, nextFlow, who);
+      return { flow: repo.getProject(project.id)?.stepState?.workflow12 || nextFlow };
+    }
+    return { flow };
   });
 
   // ----- 品类标签库 -----
@@ -315,7 +910,26 @@ export function createApp(config, overrides = {}) {
     const stats = brandStats();
     const lastRun = {};
     for (const r of repo.listBrandRuns({ limit: 500 })) if (!lastRun[r.brandId]) lastRun[r.brandId] = r;
-    return { brands: repo.listBrands().map((b) => ({ ...brandSummary(b, stats), lastRun: lastRun[b.id] || null })), threshold: threshold(), monitor: monitorSettings() };
+    // 汇总每个品牌最近一次 brand.* 任务状态：如果最新任务失败/阻塞，界面直接展示原因和「重试」按钮
+    const lastJob = {};
+    for (const j of store.listJobs({ limit: 120 })) {
+      if (!/^brand\.(collect|tag|language|probe)$/.test(j.type || '')) continue;
+      const ids = Array.isArray(j.params?.brandIds) ? j.params.brandIds : [];
+      if (ids.length !== 1) continue;
+      const bid = ids[0];
+      if (!lastJob[bid]) lastJob[bid] = j;
+    }
+    return {
+      brands: repo.listBrands().map((b) => {
+        const j = lastJob[b.id];
+        const lastError = j && ['failed', 'blocked', 'interrupted'].includes(j.status)
+          ? { type: j.type, status: j.status, message: j.error || j.message || '执行失败', at: j.updatedAt || j.createdAt }
+          : null;
+        return { ...brandSummary(b, stats), lastRun: lastRun[b.id] || null, lastError };
+      }),
+      threshold: threshold(),
+      monitor: monitorSettings(),
+    };
   }, { write: false });
 
   // ----- 品牌官网：识别、采集、监控（步骤 1 前置） -----
@@ -338,13 +952,21 @@ export function createApp(config, overrides = {}) {
   });
   route('POST', '/api/brands/collect', async (ctx) => {
     const body = await jsonBody(ctx.req);
-    const params = { brandIds: brandIdsFrom(body), tag: Boolean(body.tag), bestSellers: body.bestSellers !== false, reprobe: Boolean(body.reprobe), ...(body.tagLimit ? { tagLimit: Number(body.tagLimit) } : {}) };
+    const params = { brandIds: brandIdsFrom(body), tag: Boolean(body.tag), tagUntagged: Boolean(body.tagUntagged), bestSellers: body.bestSellers !== false, reprobe: Boolean(body.reprobe), ...(body.tagLimit ? { tagLimit: Number(body.tagLimit) } : {}) };
     const job = jobs.enqueue('brand.collect', { projectId: body.projectId || '', params, createdBy: actor(ctx), dedupe: true, title: `采集品牌官网：${params.brandIds.length === 1 ? repo.getBrand(params.brandIds[0]).name : `${params.brandIds.length} 个品牌`}` });
     return { job };
   });
   // ---------- 找新品牌 ----------
-  const SOURCES = ['pool', 'model', 'paste'];
-  const discoverSettings = () => ({ ...DEFAULT_DISCOVER, ...store.getSetting('brands:discover', {}) });
+  const SOURCES = ['pool', 'model', 'paste', 'tavily', 'exa', 'online_llm'];
+  const SOURCE_LABELS = { pool: '候选池', model: '大模型推荐', paste: '粘贴名单', tavily: 'Tavily 搜索', exa: 'Exa 同类发现', online_llm: 'Perplexity/豆包联网', perplexity: 'Perplexity 联网', ark: '豆包联网', bocha: '博查搜索' };
+  const discoverSettings = () => {
+    const saved = store.getSetting('brands:discover', {});
+    return {
+      ...DEFAULT_DISCOVER,
+      ...saved,
+      schedule: { ...DEFAULT_DISCOVER.schedule, ...(saved.schedule || {}) },
+    };
+  };
   const leadView = (l, cfg = discoverSettings(), t = threshold()) => {
     const category = l.info?.category || 'dresses';
     return { ...l, category, threshold: thresholdFor(category, { threshold: t, thresholds: cfg.thresholds }), ...judgeLead(l.info, { threshold: thresholdFor(category, { threshold: t, thresholds: cfg.thresholds }), minDresses: cfg.minDresses }), ageFit: ageFit(l.info.age, cfg), rankLabel: rankLabel(l.info.rank), canAdd: categoryOf(category).library };
@@ -353,9 +975,9 @@ export function createApp(config, overrides = {}) {
   route('GET', '/api/brands/leads', () => {
     const cfg = discoverSettings();
     const t = threshold();
-    return { leads: sortLeads(repo.listLeads().map((l) => leadView(l, cfg, t))), threshold: t, settings: cfg, categories: categoryList(cfg, t), poolSize: LEAD_POOL.length, llm: { configured: llm.configured, model: config.llm.model } };
+    return { leads: sortLeads(repo.listLeads().map((l) => leadView(l, cfg, t))), threshold: t, settings: cfg, categories: categoryList(cfg, t), poolSize: LEAD_POOL.length, llm: { configured: llm.configured, model: config.llm.model }, aiSearch: aiSearch.status() };
   });
-  /** 找新品牌的设置：选的品类、各品类门槛（连衣裙的门槛就是品牌库的门槛，在上面改）。改门槛不用重核，读的时候重判。 */
+  /** 找新品牌的设置：选的品类、各品类门槛、搜索词/对标品牌、以及定时巡检开关。 */
   route('PUT', '/api/brands/discover/settings', async (ctx) => {
     const body = await jsonBody(ctx.req);
     const cfg = discoverSettings();
@@ -370,18 +992,36 @@ export function createApp(config, overrides = {}) {
         else if (Number(v) > 0) cfg.thresholds = { ...cfg.thresholds, [k]: Math.round(Number(v) * 100) / 100 };
       }
     }
+    if (body.query != null) cfg.query = String(body.query).trim().slice(0, 300);
+    if (body.seedBrands != null) cfg.seedBrands = String(body.seedBrands).trim().slice(0, 500);
+    if (Array.isArray(body.sources)) cfg.sources = body.sources.filter((x) => SOURCES.includes(x) && x !== 'paste');
+    if (body.schedule && typeof body.schedule === 'object') {
+      const s = body.schedule;
+      const time = s.time != null ? String(s.time) : cfg.schedule.time;
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) throw badRequest('定时时间要写成 HH:MM，例如 10:00');
+      const intervalDays = Math.max(1, Math.min(90, Number(s.intervalDays) || cfg.schedule.intervalDays || 7));
+      cfg.schedule = {
+        ...cfg.schedule,
+        enabled: s.enabled != null ? Boolean(s.enabled) : cfg.schedule.enabled,
+        intervalDays,
+        time,
+      };
+      store.event('BRAND_DISCOVER_SCHEDULE', `AI 找新品牌定时巡检${cfg.schedule.enabled ? `：每 ${intervalDays} 天 ${time}` : '已关闭'}`, { actor: actor(ctx) });
+    }
     store.setSetting('brands:discover', cfg);
-    return { settings: cfg, categories: categoryList(cfg) };
+    return { settings: discoverSettings(), categories: categoryList(cfg), aiSearch: aiSearch.status() };
   });
   route('POST', '/api/brands/discover', async (ctx) => {
     const body = await jsonBody(ctx.req);
     const text = String(body.text || '').slice(0, 20_000);
     const sources = (Array.isArray(body.sources) ? body.sources : DEFAULT_DISCOVER.sources).filter((x) => SOURCES.includes(x) && (x !== 'paste' || text.trim()));
-    if (!sources.length) throw badRequest('至少选一个候选来源（候选池 / 大模型推荐 / 粘贴名单）');
+    if (!sources.length) throw badRequest('至少选一个候选来源（Tavily / Exa / Perplexity·豆包联网 / 候选池 / 大模型推荐 / 粘贴名单）');
     const ageMin = Math.max(14, Math.min(80, Number(body.ageMin) || DEFAULT_DISCOVER.ageMin));
     const ageMax = Math.max(ageMin + 1, Math.min(90, Number(body.ageMax) || DEFAULT_DISCOVER.ageMax));
     const category = body.category === 'all' || CATEGORIES[body.category] ? body.category : discoverSettings().category;
-    const cfg = { ...discoverSettings(), sources, ageMin, ageMax, category, count: Math.max(5, Math.min(60, Number(body.count) || DEFAULT_DISCOVER.count)), browser: body.browser !== false };
+    const query = body.query != null ? String(body.query).trim().slice(0, 300) : discoverSettings().query;
+    const seedBrands = body.seedBrands != null ? String(body.seedBrands).trim().slice(0, 500) : discoverSettings().seedBrands;
+    const cfg = { ...discoverSettings(), sources, ageMin, ageMax, category, query, seedBrands, count: Math.max(5, Math.min(60, Number(body.count) || DEFAULT_DISCOVER.count)), browser: body.browser !== false };
     store.setSetting('brands:discover', cfg);
     const job = jobs.enqueue('brand.discover', { params: { ...cfg, text, recheck: Boolean(body.recheck), threshold: threshold() }, createdBy: actor(ctx), dedupe: true });
     return { job, settings: cfg };
@@ -411,7 +1051,7 @@ export function createApp(config, overrides = {}) {
       const listing = i.route === 'browser' && i.listUrl ? { listUrl: i.listUrl, pageParam: '', pages: 1, scrolls: 12, ...(i.platform === 'shopify' ? { shopifyHandle: i.collection || 'dresses' } : {}) } : null;
       const brand = repo.upsertBrand({
         name: lead.name, url: lead.url, medianPrice: median, audience: i.audience || '', tier: i.family || '', status: 'candidate',
-        source: `找新品牌（${(i.sources || [lead.source]).map((x) => ({ pool: '候选池', model: '大模型推荐', paste: '粘贴名单' }[x] || x)).join(' + ')}）`, notes: i.note || '',
+        source: `找新品牌（${(i.sources || [lead.source]).map((x) => SOURCE_LABELS[x] || x).join(' + ')}）`, notes: i.note || '',
         meta: {
           family: i.family || '', category: i.category || 'dresses', medianSource: j.medianUsd != null ? (usd ? 'site' : 'estimate') : median != null ? 'guess' : '',
           discover: { leadId: lead.id, age: i.age || null, rank: i.rank || null, dresses: i.dresses || 0, median: i.median ?? null, currency: i.currency || '', method: i.method || '', checkedAt: lead.checkedAt },
@@ -812,27 +1452,128 @@ export function createApp(config, overrides = {}) {
     return { total: rows.length, rows: rows.slice(0, limit).map((r) => ({ ...r, product: compactProduct(repo.getProduct(r.id) || { id: r.id }) })) };
   }, { write: false });
 
-  // ----- 漏斗（步骤 4） -----
+  // ----- 漏斗（步骤 4）与第 3/4 步报告导出 -----
   const QUOTA_ORDER = { 正式: 0, 探索: 1, 落选: 2 };
-  route('GET', '/api/projects/:id/funnel', (ctx) => {
-    const project = need(repo.getProject(ctx.params.id), '项目不存在');
-    const brandId = ctx.query.get('brandId') || MATRIX_BRAND;
+  const DEST_ORDER = { 稳妥款: 0, 可做款: 1, 待供应链审查: 2, 保留: 3, 观察池: 4, 淘汰: 5, 出局: 6 };
+  const stampDate = () => new Date().toISOString().slice(0, 10);
+
+  function loadMatrixBundle(projectId) {
+    const data = repo.getMatrix(projectId);
+    if (!data || !data.cells) throw badRequest('还没有建矩阵，请先在步骤 3 点「重建矩阵」');
+    return { data, rows: repo.listMatrixRows(projectId) };
+  }
+
+  function loadBrandProductsMap(brandIds) {
+    const map = new Map();
+    for (const bid of new Set([...brandIds].filter(Boolean))) {
+      map.set(bid, repo.listBrandProducts(bid));
+    }
+    return map;
+  }
+
+  function loadEnrichedFunnel(project, brandId, { destination = '', fullProduct = false } = {}) {
     const isMatrix = brandId === MATRIX_BRAND;
-    const rows = repo.listFunnel(project.id, { brandId, destination: ctx.query.get('destination') || '' });
-    const all = ctx.query.get('destination') ? repo.listFunnel(project.id, { brandId }) : rows;
+    const rows = repo.listFunnel(project.id, { brandId, destination });
+    const all = destination ? repo.listFunnel(project.id, { brandId }) : rows;
     const matches = isMatrix ? new Map() : new Map(repo.listMatches(project.id, { brandId }).map((m) => [m.productId, m]));
     const mrows = isMatrix ? new Map(repo.listMatrixRows(project.id).map((r) => [r.id, r])) : new Map();
-    const selections = new Map(repo.listSelections(project.id).map((s) => [s.productId, s]));
-    const order = { 稳妥款: 0, 可做款: 1, 待供应链审查: 2, 保留: 3, 观察池: 4, 淘汰: 5, 出局: 6 };
-    const brandNames = new Map(repo.listBrands().map((b) => [b.id, b.name]));
+    const selections = repo.listSelections(project.id);
+    const selByPid = new Map(selections.map((s) => [s.productId, s]));
+    const brands = repo.listBrands();
+    const brandNames = new Map(brands.map((b) => [b.id, b.name]));
     const list = rows.map((r) => {
       const p = repo.getProduct(r.productId);
       const m = mrows.get(r.productId);
-      const mx = m ? { status: m.status, quota: m.quota || '', quotaNote: m.quotaNote || '', pick: m.pick || '', pickRank: m.pickRank || null, pickNote: m.pickNote || '', lane: m.lane || '', potential: Boolean(m.potential), langK: m.langK || 0, cell3: m.cell3 || '', element: m.element || '', listedDays: m.listedDays ?? null, lang: m.lang?.best ? { name: m.lang.best.name, tier: m.lang.best.tier, score: m.lang.best.score, elements: m.lang.best.elements } : null, styleRef: m.styleRef?.best ? { name: m.styleRef.best.name } : null, refBrandId: m.refBrandId || '', refBrand: brandNames.get(m.refBrandId) || '', gmv: m.gmv, gmvBasis: m.gmvBasis, conf: m.conf, low: m.low, gate: m.gate, reason: m.reason } : null;
-      return { ...r, product: p && compactProduct(p), match: matches.get(r.productId) || null, matrix: mx, selectionId: selections.get(r.productId)?.id || '' };
-    }).sort((a, b) => (order[a.destination] ?? 9) - (order[b.destination] ?? 9) || (isMatrix ? (QUOTA_ORDER[a.matrix?.quota] ?? 9) - (QUOTA_ORDER[b.matrix?.quota] ?? 9) || (b.matrix?.langK || 0) - (a.matrix?.langK || 0) || (b.matrix?.gmv || 0) - (a.matrix?.gmv || 0) : (b.match?.score || 0) - (a.match?.score || 0)));
+      const mx = m ? { status: m.status, fallback: m.fallback || null, quota: m.quota || '', quotaNote: m.quotaNote || '', pick: m.pick || '', pickRank: m.pickRank || null, pickNote: m.pickNote || '', lane: m.lane || '', potential: Boolean(m.potential), langK: m.langK || 0, cell3: m.cell3 || '', element: m.element || '', listedDays: m.listedDays ?? null, lang: m.lang?.best ? { name: m.lang.best.name, tier: m.lang.best.tier, score: m.lang.best.score, elements: m.lang.best.elements } : null, styleRef: m.styleRef?.best ? { name: m.styleRef.best.name } : null, refBrandId: m.refBrandId || '', refBrand: brandNames.get(m.refBrandId) || '', gmv: m.gmv, gmvBasis: m.gmvBasis, conf: m.conf, low: m.low, gate: m.gate, reason: m.reason } : null;
+      return { ...r, product: p ? (fullProduct ? p : compactProduct(p)) : null, match: matches.get(r.productId) || null, matrix: mx, selectionId: selByPid.get(r.productId)?.id || '' };
+    }).sort((a, b) => (DEST_ORDER[a.destination] ?? 9) - (DEST_ORDER[b.destination] ?? 9) || (isMatrix ? (QUOTA_ORDER[a.matrix?.quota] ?? 9) - (QUOTA_ORDER[b.matrix?.quota] ?? 9) || (b.matrix?.langK || 0) - (a.matrix?.langK || 0) || (b.matrix?.gmv || 0) - (a.matrix?.gmv || 0) : (b.match?.score || 0) - (a.match?.score || 0)));
+    return { list, summary: funnelSummary(all, isMatrix ? MATRIX_ROUNDS : ROUNDS), selections, brands, isMatrix };
+  }
+
+  route('POST', '/api/projects/:id/step3/analyze', async (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    loadMatrixBundle(project.id);
+    const analysis = await ensureStep3Analysis(project, { force: true });
+    return { analysis };
+  });
+
+  route('GET', '/api/projects/:id/step3/report', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const matrix = loadMatrixBundle(project.id);
+    const products = repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    const brands = repo.listBrands();
+    const refBrandIds = matrix.rows.map((r) => r.refBrandId || r.lang?.best?.brandId).filter(Boolean);
+    const brandProductsById = loadBrandProductsMap(refBrandIds);
+    const aiAnalysis = project.stepState?.reportAnalysis?.step3 || null;
+    const { html } = buildStep3GridReport({ project, matrix, products, brands, brandProductsById, dataDir: paths.data, aiAnalysis });
+    const download = ctx.query.get('download') === '1';
+    sendFile(ctx.res, 200, Buffer.from(html, 'utf8'), {
+      type: 'text/html; charset=utf-8',
+      filename: download ? `${project.name}_第3步格子矩阵报告_${stampDate()}.html` : '',
+      fallback: `step3-grid-report-${stampDate()}.html`,
+    });
+  }, { write: false });
+
+  route('GET', '/api/projects/:id/step3/export.xlsx', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const matrix = loadMatrixBundle(project.id);
+    const products = repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    const brands = repo.listBrands();
+    const xlsx = buildStep3Xlsx({ project, matrix, products, brands });
+    sendFile(ctx.res, 200, xlsx, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      filename: `${project.name}_第3步格子矩阵_${stampDate()}.xlsx`,
+      fallback: `step3-grid-${stampDate()}.xlsx`,
+    });
+  }, { write: false });
+
+  route('POST', '/api/projects/:id/step4/analyze', async (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const brandId = ctx.query.get('brandId') || MATRIX_BRAND;
+    const analysis = await ensureStep4Analysis(project, brandId, { force: true });
+    return { analysis };
+  });
+
+  route('GET', '/api/projects/:id/step4/report', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const brandId = ctx.query.get('brandId') || MATRIX_BRAND;
+    const { list, summary, selections, brands, isMatrix } = loadEnrichedFunnel(project, brandId, { fullProduct: true });
+    const mData = repo.getMatrix(project.id);
+    const matrix = mData ? { data: mData, rows: repo.listMatrixRows(project.id) } : null;
+    const products = repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    const refIds = list.map((r) => r.matrix?.refBrandId).filter(Boolean);
+    if (!isMatrix) refIds.push(brandId);
+    const brandProductsById = loadBrandProductsMap(refIds);
+    const cached4 = project.stepState?.reportAnalysis?.step4 || null;
+    const aiAnalysis = cached4 && (!cached4.brandId || cached4.brandId === brandId) ? cached4 : null;
+    const { html } = buildStep4FunnelReport({ project, matrix, funnelRows: list, summary, selections, products, brands, brandProductsById, brandId, dataDir: paths.data, aiAnalysis });
+    const download = ctx.query.get('download') === '1';
+    sendFile(ctx.res, 200, Buffer.from(html, 'utf8'), {
+      type: 'text/html; charset=utf-8',
+      filename: download ? `${project.name}_第4步漏斗与打样名单报告_${stampDate()}.html` : '',
+      fallback: `step4-funnel-report-${stampDate()}.html`,
+    });
+  }, { write: false });
+
+  route('GET', '/api/projects/:id/step4/export.xlsx', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const brandId = ctx.query.get('brandId') || MATRIX_BRAND;
+    const { list, summary, selections, brands } = loadEnrichedFunnel(project, brandId, { fullProduct: true });
+    const products = repo.listProjectProducts(project.id, { included: null, limit: 100000 });
+    const xlsx = buildStep4Xlsx({ project, funnelRows: list, summary, selections, products, brands });
+    sendFile(ctx.res, 200, xlsx, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      filename: `${project.name}_第4步漏斗与打样名单_${stampDate()}.xlsx`,
+      fallback: `step4-funnel-${stampDate()}.xlsx`,
+    });
+  }, { write: false });
+
+  route('GET', '/api/projects/:id/funnel', (ctx) => {
+    const project = need(repo.getProject(ctx.params.id), '项目不存在');
+    const brandId = ctx.query.get('brandId') || MATRIX_BRAND;
+    const { list, summary, isMatrix } = loadEnrichedFunnel(project, brandId, { destination: ctx.query.get('destination') || '' });
     const limit = Math.min(1000, Number(ctx.query.get('limit')) || 300);
-    return { brandId, matrix: isMatrix ? { version: repo.getMatrix(project.id)?.version || '', summary: project.stepState?.matrix?.summary || null } : null, summary: funnelSummary(all, isMatrix ? MATRIX_ROUNDS : ROUNDS), total: list.length, rows: list.slice(0, limit), byBrand: project.stepState?.funnel?.summaries || {} };
+    return { brandId, matrix: isMatrix ? { version: repo.getMatrix(project.id)?.version || '', summary: project.stepState?.matrix?.summary || null } : null, summary, total: list.length, rows: list.slice(0, limit), byBrand: project.stepState?.funnel?.summaries || {} };
   }, { write: false });
   route('PUT', '/api/projects/:id/funnel/:brandId/:productId', async (ctx) => {
     const project = need(repo.getProject(ctx.params.id), '项目不存在');
@@ -891,9 +1632,34 @@ export function createApp(config, overrides = {}) {
     // 已保存的档案：自动字段和 TK 评论（采到详情页评论后补空白项，人工改过的不动）按最新数据重算
     const rebuilt = context.selection.copy?.dossier ? buildDossier({ ...context, existing: context.selection.copy.dossier }) : null;
     const dossier = rebuilt ? { ...context.selection.copy.dossier, auto: rebuilt.auto, reviews: rebuilt.reviews } : buildDossier(context);
+    const pricingWorkdir = findLatestPricingWorkdir(paths.data, context.selection);
+    let pricingExports = null;
+    if (pricingWorkdir) {
+      try {
+        const lw = JSON.parse(readFileSync(join(pricingWorkdir, 'longwindow.json'), 'utf8'));
+        const rows = lw.rows || [];
+        const tkPdpPath = join(pricingWorkdir, 'tk_pdp.json');
+        const tkPdpCount = existsSync(tkPdpPath) ? Object.keys(JSON.parse(readFileSync(tkPdpPath, 'utf8')) || {}).length : 0;
+        const paidPath = join(pricingWorkdir, 'paid_ids.json');
+        const paidIds = existsSync(paidPath) ? JSON.parse(readFileSync(paidPath, 'utf8')) : (context.selection.pricing?.paidIds || []);
+        pricingExports = {
+          available: true,
+          workdir: pricingWorkdir,
+          n: rows.length,
+          window: lw.window_366d || null,
+          baseDate: lw.base_date || '',
+          shippingMeasured: rows.filter((r) => r.ship_amount != null).length,
+          skipped: (lw.skipped_candidates || []).length,
+          tkVerifiedCount: tkPdpCount,
+          paidIds,
+          hasPricingReport: existsSync(join(pricingWorkdir, 'pricing_report.html')),
+          hasFunnelVisual: existsSync(join(pricingWorkdir, 'funnel_visual.html')),
+        };
+      } catch {}
+    }
     return {
       ...context, brand: { ...context.brand, language: undefined, languageText: describeLanguage(context.brand.language || {}) },
-      assets, generations, dossier, copyMeta: { source: context.selection.copy?.source || '', warnings: context.selection.copy?.warnings || [], generatedAt: context.selection.copy?.generatedAt || '' },
+      assets, generations, dossier, pricingExports, copyMeta: { source: context.selection.copy?.source || '', warnings: context.selection.copy?.warnings || [], generatedAt: context.selection.copy?.generatedAt || '' },
       readiness: fusionReadiness({ generations, brandRefs: context.brandRefs }),
       fusionDefaults: fusionDefaults(context),
     };
@@ -960,6 +1726,69 @@ export function createApp(config, overrides = {}) {
     const warnings = complianceCheck(dossier.sellingPoints, { brandNames: repo.listBrands().map((b) => b.name) });
     return { selection: repo.updateSelection(sel.id, { copy: { ...sel.copy, dossier, warnings, editedBy: actor(ctx), editedAt: new Date().toISOString() } }), warnings };
   });
+  function loadSelectionStep5Input(sel) {
+    const workdir = findLatestPricingWorkdir(paths.data, sel);
+    if (!workdir) throw notFound('该款尚无第 5 步定价数据，请先运行「② 366天补数 + 清洗 + 出报告」');
+    const product = repo.getProduct(sel.productId);
+    const prepared = join(paths.data, 'pricing-inputs', sel.id);
+    const stylePath = existsSync(join(workdir, '..', 'style_tags.json')) ? join(workdir, '..', 'style_tags.json') : join(prepared, 'style_tags.json');
+    const targetImage = existsSync(join(workdir, 'images', `${sel.productId}.webp`))
+      ? join(workdir, 'images', `${sel.productId}.webp`)
+      : (product?.cover_file ? safeJoin(paths.data, product.cover_file) : '');
+    const input = loadPricingReportInput(workdir, {
+      styleCode: sel.styleCode,
+      productTitle: product?.cn_name || product?.title || sel.styleCode,
+      targetId: String(sel.productId),
+      targetImage,
+      stylePath,
+      product,
+    });
+    return { workdir, input };
+  }
+
+  route('POST', '/api/selections/:id/pricing/analyze', async (ctx) => {
+    const sel = need(repo.getSelection(ctx.params.id), '打样名单里没有这款');
+    const analysis = await ensureStep5Analysis(sel, { force: true });
+    return { analysis };
+  });
+
+  route('GET', '/api/selections/:id/pricing/report', (ctx) => {
+    const sel = need(repo.getSelection(ctx.params.id), '打样名单里没有这款');
+    const type = ctx.query.get('type') || 'pricing';
+    const download = ctx.query.get('download') === '1';
+    const { workdir, input } = loadSelectionStep5Input(sel);
+    if (type === 'funnel') {
+      const target = join(workdir, 'funnel_visual.html');
+      if (!existsSync(target)) throw notFound('尚未生成全漏斗可视化，请先点击「本地重算并生成报告」');
+      sendFile(ctx.res, 200, readFileSync(target), {
+        type: 'text/html; charset=utf-8',
+        filename: download ? `${sel.styleCode}_第5步全漏斗可视化_${stampDate()}.html` : '',
+        fallback: `${sel.styleCode}-step5-funnel-${stampDate()}.html`,
+      });
+      return null;
+    }
+    const aiAnalysis = readCachedStep5Analysis(workdir);
+    const { html } = buildCombinedPricingReport({ ...input, aiAnalysis });
+    try { writeFileSync(join(workdir, 'pricing_report.html'), html, 'utf8'); } catch {}
+    sendFile(ctx.res, 200, Buffer.from(html, 'utf8'), {
+      type: 'text/html; charset=utf-8',
+      filename: download ? `${sel.styleCode}_第5步定价决策报告_${stampDate()}.html` : '',
+      fallback: `${sel.styleCode}-step5-pricing-report-${stampDate()}.html`,
+    });
+    return null;
+  }, { write: false });
+
+  route('GET', '/api/selections/:id/pricing/export.xlsx', (ctx) => {
+    const sel = need(repo.getSelection(ctx.params.id), '打样名单里没有这款');
+    const { input } = loadSelectionStep5Input(sel);
+    const xlsx = buildStep5PricingXlsx(input);
+    sendFile(ctx.res, 200, xlsx, {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      filename: `${sel.styleCode}_第5步定价决策_${stampDate()}.xlsx`,
+      fallback: `${sel.styleCode}-step5-pricing-${stampDate()}.xlsx`,
+    });
+    return null;
+  }, { write: false });
   route('GET', '/api/selections/:id/dossier.xlsx', (ctx) => {
     const context = need(selectionContext(repo, ctx.params.id, taxonomies), '打样名单里没有这款');
     const dossier = buildDossier({ ...context, existing: context.selection.copy?.dossier || {} });
@@ -1158,15 +1987,42 @@ export function createApp(config, overrides = {}) {
     store.event('BRAND_MONITOR', `每日品牌官网监控：${ids.length} 个品牌`, { actor: 'scheduler' });
     return jobs.enqueue('brand.collect', { params: { brandIds: ids, scheduled: true, tag: Boolean(cfg.tag) }, createdBy: 'scheduler', dedupe: true, title: `每日品牌官网监控：${ids.length} 个品牌` });
   }
+  // AI 找新品牌定时巡检：按间隔天数（默认每 7 天）到点自动跑一次选中的 AI 搜索 + 官网实测落库
+  function tickBrandDiscover(now = new Date()) {
+    const cfg = discoverSettings();
+    const sc = cfg.schedule || {};
+    if (!sc.enabled) return null;
+    const [hh, mm] = String(sc.time || '10:00').split(':').map(Number);
+    if (now.getHours() * 60 + now.getMinutes() < hh * 60 + mm) return null;
+    const intervalMs = Math.max(1, Number(sc.intervalDays) || 7) * 86_400_000;
+    const lastMs = sc.lastRunAt ? Date.parse(sc.lastRunAt) : 0;
+    if (lastMs && now.getTime() - lastMs < intervalMs - 3600_000) return null;
+    const aiAvail = aiSearch.status();
+    const defaultAi = ['tavily', 'exa', 'online_llm'].filter((k) => aiAvail[k]);
+    const activeSources = (cfg.sources || []).filter((x) => x !== 'paste');
+    const sources = activeSources.length ? activeSources : (defaultAi.length ? defaultAi : ['model']);
+    const nextCfg = { ...cfg, schedule: { ...sc, lastRunAt: now.toISOString() } };
+    store.setSetting('brands:discover', nextCfg);
+    store.event('BRAND_DISCOVER_SCHEDULE', `定时 AI 找新品牌（${sources.join(' + ')}）`, { actor: 'scheduler' });
+    return jobs.enqueue('brand.discover', {
+      params: { ...nextCfg, sources, scheduled: true, recheck: false, threshold: threshold() },
+      createdBy: 'scheduler',
+      dedupe: true,
+      title: `定时 AI 找新品牌（每 ${sc.intervalDays || 7} 天）`,
+    });
+  }
   let monitorTimer = null;
 
   const server = http.createServer((req, res) => { handle(req, res).catch((error) => { diag.log('server-error', { error: error.message, stack: error.stack }, 'ERROR'); if (!res.headersSent) json(res, 500, { error: '服务内部出错' }); }); });
 
   return {
-    server, store, repo, jobs, monitor, ego, seedream, llm, diag, paths, helpers, tickBrandMonitor,
+    server, store, repo, jobs, monitor, ego, seedream, llm, aiSearch, diag, paths, helpers, tickBrandMonitor, tickBrandDiscover,
     start() {
       jobs.start(); monitor.start(); diag.prune();
-      monitorTimer = setInterval(() => { try { tickBrandMonitor(); } catch (error) { diag.log('brand-monitor', { error: error.message }, 'WARN'); } }, 60_000);
+      monitorTimer = setInterval(() => {
+        try { tickBrandMonitor(); } catch (error) { diag.log('brand-monitor', { error: error.message }, 'WARN'); }
+        try { tickBrandDiscover(); } catch (error) { diag.log('brand-discover-schedule', { error: error.message }, 'WARN'); }
+      }, 60_000);
     },
     stop() {
       jobs.stop(); monitor.stop(); clearInterval(ping); clearInterval(monitorTimer);

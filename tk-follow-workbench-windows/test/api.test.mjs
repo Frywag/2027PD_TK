@@ -1,7 +1,7 @@
 // 整条链路的接口测试：假的 Ego 浏览器 + 模拟方舟上游，不碰真实网站、不花钱。
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadConfig } from '../src/config.mjs';
@@ -273,4 +273,81 @@ test('整条流程：品牌语言 → Echotik 采集自动推进到漏斗 → �
   assert.equal(host.seedream.configured, true);
   const diag = await (await admin('/api/diag/export?hours=1', { raw: true })).text();
   assert.ok(!diag.includes('test-key-1'));
+});
+
+test('入选款补图：缺地址/过期地址、缓存复用、登录续跑、20款上限及错误商品图拒收', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'tkf-selection-covers-'));
+  const config = loadConfig({ DATA_DIR: dir, LOG_DIR: join(dir, 'logs'), PORT: '0', TRUST_LOOPBACK: '1' });
+  let failId = '', mismatch = false;
+  const calls = [];
+  const png = makePng(300, 400);
+  const ego = createEgoAdapter({ execute: async (action, payload) => {
+    calls.push({ action, id: payload.productId });
+    if (action === 'status') return { ok: true };
+    if (action === 'echotik-cover') {
+      if (payload.productId === failId) throw new Error('ECHOTIK_LOGIN_REQUIRED');
+      return { productId: mismatch ? '1732000000099999999' : payload.productId, coverUrl: `https://cdn.echotik.live/test/product-cover/1/${payload.productId}_0.webp`, base64: png.toString('base64') };
+    }
+    if (action === 'echotik-image-search') return { pages: [] };
+    throw new Error(`unexpected ${action}`);
+  } });
+  const app = createApp(config, { ego, notify: () => {}, downloadImage: async () => { throw new Error('HTTP 403'); } });
+  t.after(async () => { app.stop(); await new Promise((resolve) => setImmediate(resolve)); app.store.close(); });
+  app.jobs.start();
+  const project = app.repo.createProject({ name: '补图隔离测试', category: '连衣裙', brandIds: [] });
+  const add = (n, cover_url = '') => {
+    const id = `17320000000000${String(n).padStart(5, '0')}`;
+    app.repo.upsertProduct({ id, title: `Dress ${n}`, price: 33, sales_30d: 99, cover_url });
+    app.repo.setProductTags(id, { axes: { length: { value: '及膝' } } }, 'imported');
+    return app.repo.createSelection({ projectId: project.id, productId: id });
+  };
+  const a = add(1), b = add(2, 'https://expired.example/cover.webp');
+  const before = app.repo.getProduct(a.productId);
+  const run = async (type, ids) => {
+    const job = app.jobs.enqueue(type, { projectId: project.id, params: { selectionIds: ids } });
+    for (let i = 0; i < 300; i += 1) {
+      const current = app.store.getJob(job.id);
+      if (['done', 'blocked', 'failed'].includes(current.status)) return current;
+      await wait(10);
+    }
+    throw new Error('test job timeout');
+  };
+  let result = await run('selections.covers', [a.id, a.id, b.id]);
+  assert.equal(result.status, 'done', result.error);
+  assert.equal(result.result.saved, 2);
+  const after = app.repo.getProduct(a.productId);
+  assert.ok(existsSync(join(dir, after.cover_file)));
+  assert.deepEqual(after.tags, before.tags);
+  assert.equal(after.sales_30d, before.sales_30d);
+  assert.equal(after.taggedAt, before.taggedAt);
+  result = await run('selections.covers', [a.id, b.id]);
+  assert.equal(result.result.saved, 0);
+  assert.equal(result.result.reused, 2);
+  assert.equal(calls.filter(c => c.action === 'echotik-cover').length, 2);
+  const c = add(3), e = add(4);
+  failId = e.productId;
+  result = await run('selections.covers', [c.id, e.id]);
+  assert.equal(result.status, 'blocked');
+  assert.ok(app.repo.getProduct(c.productId).cover_file);
+  assert.equal(app.repo.getProduct(e.productId).cover_file, '');
+  failId = '';
+  app.jobs.resume(result.id);
+  for (let i = 0; i < 300 && app.store.getJob(result.id).status !== 'done'; i += 1) await wait(10);
+  assert.equal(app.store.getJob(result.id).status, 'done');
+  assert.equal(calls.filter(x => x.id === c.productId).length, 1, '续跑复用已经完成的图');
+  const wrong = add(5); mismatch = true;
+  result = await run('competitors.collect', [wrong.id]);
+  assert.equal(result.status, 'blocked');
+  assert.equal(app.repo.getProduct(wrong.productId).cover_url, '');
+  assert.ok(!calls.some(c => c.action === 'echotik-image-search'), '补图失败不能进入以图搜索');
+  mismatch = false;
+  const many = Array.from({ length: 21 }, (_, i) => add(10 + i));
+  const count = calls.length;
+  result = await run('selections.covers', many.map(s => s.id));
+  assert.equal(result.status, 'blocked');
+  assert.match(result.message, /最多 20/);
+  assert.equal(calls.length, count, '超过上限时不能启动部分采集');
+  result = await run('competitors.collect', [wrong.id]);
+  assert.equal(result.status, 'done', result.error);
+  assert.ok(calls.some(c => c.action === 'echotik-image-search'), '主图准备完成后才搜索竞品');
 });
